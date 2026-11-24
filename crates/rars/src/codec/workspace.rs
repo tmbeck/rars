@@ -6,6 +6,14 @@ pub(crate) mod coordinator;
 mod ledger;
 pub(crate) use ledger::{Charge, Limited, Reservation, RESERVATION_BYTES};
 
+/// Whether `error` is a codec workspace refusal.
+pub(crate) fn is_refusal(error: &crate::Error) -> bool {
+    matches!(
+        error.root_cause(),
+        crate::Error::Codec(Error::WorkspaceLimitExceeded(_))
+    )
+}
+
 /// A zero-sized policy: its buffers have exactly Vec's layout and no ledger
 /// branch in their hot operations. Limited buffers are a separate instantiation.
 #[derive(Clone, Debug, Default)]
@@ -18,8 +26,8 @@ impl Allowance {
     }
 }
 
-pub(crate) trait Budget: Clone + std::fmt::Debug {
-    type Charge: std::fmt::Debug;
+pub(crate) trait Budget: Clone + std::fmt::Debug + Send + Sync {
+    type Charge: std::fmt::Debug + Send + Sync;
     type Failure: Into<Error>;
     fn grow<T>(
         values: &mut Vec<T>,
@@ -279,6 +287,21 @@ impl<T, B: Budget> Buffer<T, B> {
     fn reserve(&mut self, additional: usize) -> Result<()> {
         B::grow(&mut self.values, &mut self.charge, additional).map_err(Into::into)
     }
+    /// Grows to hold `total` values, doubling as usual but never past
+    /// `ceiling` unless `total` itself needs more. A window that settles at a
+    /// known size then never pays for a doubling beyond it.
+    pub(crate) fn reserve_up_to(&mut self, total: usize, ceiling: usize) -> Result<()> {
+        let capacity = self.values.capacity();
+        if total <= capacity {
+            return Ok(());
+        }
+        let capacity = capacity.saturating_mul(2).min(ceiling).max(total);
+        let mut replacement = Self::with_capacity(capacity, &self.allowance())?;
+        replacement.values.append(&mut self.values);
+        *self = replacement;
+        Ok(())
+    }
+    #[cfg(feature = "write")]
     pub(crate) fn reserve_total_capacity(&mut self, total: usize) -> Result<()> {
         if total > self.values.capacity() {
             self.reserve(total.saturating_sub(self.values.len()))?;
@@ -314,7 +337,33 @@ impl<T, B: Budget> Buffer<T, B> {
     pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.values.retain(keep);
     }
-    #[cfg(any(feature = "write", feature = "encryption"))]
+    /// Grows the allocation in place to exactly `capacity` values. The
+    /// allocator can often extend a large block without copying it, where a
+    /// fresh buffer always holds the old and new storage at once. Some
+    /// allocators do copy, so the charge covers both until growth is done.
+    pub(crate) fn grow_exact(&mut self, capacity: usize) -> Result<()> {
+        if capacity <= self.values.capacity() {
+            return Ok(());
+        }
+        let old = allocation_size::<T>(self.values.capacity())?;
+        let new = allocation_size::<T>(capacity)?;
+        let peak = old
+            .checked_add(new)
+            .ok_or(Error::InvalidData("codec capacity overflows"))?;
+        B::resize(&mut self.charge, peak)?;
+        self.values.reserve_exact(capacity - self.values.len());
+        B::resize(
+            &mut self.charge,
+            allocation_size::<T>(self.values.capacity())?,
+        )
+    }
+    pub(crate) fn shrink_to(&mut self, capacity: usize) -> Result<()> {
+        self.values.shrink_to(capacity);
+        B::resize(
+            &mut self.charge,
+            allocation_size::<T>(self.values.capacity())?,
+        )
+    }
     pub(crate) fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
     }
@@ -349,6 +398,7 @@ impl<T, B: Budget> Buffer<T, B> {
         }
         Ok(out)
     }
+    #[cfg(any(test, feature = "write"))]
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.values.pop()
     }
@@ -395,51 +445,6 @@ impl<T, B: Budget> Buffer<T, B> {
         let inserted = self.values.len() - old_len;
         self.values.rotate_right(inserted);
         Ok(())
-    }
-}
-/// A charged ring keeps its allocation ownership when converted to or from a
-/// contiguous history. Neither conversion allocates new storage.
-#[derive(Debug)]
-pub(crate) struct Deque<T, B: Budget = Allowance> {
-    values: std::collections::VecDeque<T>,
-    charge: B::Charge,
-}
-impl<T, B: Budget> Deque<T, B> {
-    pub(crate) fn from_buffer(buffer: Buffer<T, B>) -> Self {
-        Self {
-            values: buffer.values.into(),
-            charge: buffer.charge,
-        }
-    }
-    pub(crate) fn into_buffer(self) -> Buffer<T, B> {
-        Buffer {
-            values: self.values.into(),
-            charge: self.charge,
-        }
-    }
-    pub(crate) fn with_capacity(capacity: usize, allowance: &B) -> Result<Self> {
-        Ok(Self::from_buffer(Buffer::with_capacity(
-            capacity, allowance,
-        )?))
-    }
-    pub(crate) fn allowance(&self) -> B {
-        B::allowance(&self.charge)
-    }
-    pub(crate) fn capacity(&self) -> usize {
-        self.values.capacity()
-    }
-    pub(crate) fn discard_prefix(&mut self, count: usize) {
-        self.values.drain(..count);
-    }
-    pub(crate) fn extend_admitted(&mut self, values: impl ExactSizeIterator<Item = T>) {
-        assert!(values.len() <= self.values.capacity() - self.values.len());
-        self.values.extend(values);
-    }
-}
-impl<T, B: Budget> std::ops::Deref for Deque<T, B> {
-    type Target = std::collections::VecDeque<T>;
-    fn deref(&self) -> &Self::Target {
-        &self.values
     }
 }
 pub(crate) struct BufferIter<T, B: Budget> {
@@ -657,29 +662,6 @@ mod tests {
     }
 
     #[test]
-    fn reader_ring_preserves_capacity_charge_through_wrapped_conversion() {
-        let ledger = Allowance::limited(8);
-        let buffer = Buffer::copied(b"ABCDEFGH", &ledger).unwrap();
-        let storage = buffer.as_ptr();
-        let mut ring = Deque::from_buffer(buffer);
-        ring.discard_prefix(5);
-        ring.extend_admitted(b"12345".iter().copied());
-        assert!(!ring.as_slices().1.is_empty());
-        assert_eq!(ledger.used(), 8);
-        let buffer = ring.into_buffer();
-        assert_eq!(&*buffer, b"FGH12345");
-        assert_eq!(buffer.as_ptr(), storage);
-        assert_eq!(buffer.capacity(), 8);
-        assert_eq!(ledger.used(), 8);
-        drop(buffer);
-        assert_eq!(ledger.used(), 0);
-        assert_eq!(
-            std::mem::size_of::<Deque<u8>>(),
-            std::mem::size_of::<std::collections::VecDeque<u8>>()
-        );
-    }
-
-    #[test]
     fn history_admits_before_mutation_and_only_copies_the_retained_tail() {
         for limit in [10, 11] {
             let allowance = Allowance::limited(limit);
@@ -833,5 +815,26 @@ mod tests {
         assert_eq!(second.used(), 0);
         drop(kept);
         assert_eq!(first.used(), 0);
+    }
+
+    #[test]
+    fn growing_in_place_admits_both_copies_then_settles_at_the_new_capacity() {
+        let allowance = Allowance::limited(48);
+        let mut bytes = Buffer::filled(16, 7u8, &allowance).unwrap();
+        bytes.grow_exact(32).unwrap();
+        assert_eq!(bytes.capacity(), 32);
+        assert_eq!(allowance.used(), 32);
+        assert!(bytes.iter().all(|&byte| byte == 7) && bytes.len() == 16);
+        bytes.grow_exact(8).unwrap();
+        assert_eq!(allowance.used(), 32);
+
+        // 32 held and 48 more would be 80 at the move: refused, and unchanged.
+        assert!(matches!(
+            bytes.grow_exact(48),
+            Err(Error::WorkspaceLimitExceeded(_))
+        ));
+        assert_eq!((bytes.capacity(), allowance.used()), (32, 32));
+        drop(bytes);
+        assert_eq!(allowance.used(), 0);
     }
 }

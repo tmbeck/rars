@@ -1,14 +1,16 @@
 use super::{Error, Result};
 
-#[cfg(any(test, feature = "write"))]
-use aes::cipher::BlockCipherEncrypt;
-use aes::cipher::{BlockCipherDecrypt, KeyInit};
+use aes::cipher::KeyInit;
 use aes::Aes128;
 use sha1::{Digest, Sha1 as FastSha1};
 use std::str;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const HASH_ROUNDS: u32 = 0x40000;
+
+thread_local! {
+    pub(crate) static DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Rar30Cipher {
@@ -18,6 +20,7 @@ pub struct Rar30Cipher {
 
 impl Rar30Cipher {
     pub fn new(password: &[u8], salt: Option<[u8; 8]>) -> Result<Self> {
+        DERIVATIONS.with(|count| count.set(count.get() + 1));
         let (mut key, iv) = derive_key_iv(password, salt)?;
         let cipher = Aes128::new(&key.into());
         key.zeroize();
@@ -28,9 +31,7 @@ impl Rar30Cipher {
         if !data.len().is_multiple_of(16) {
             return Err(Error::UnalignedInput);
         }
-        for block in data.as_chunks_mut::<16>().0.iter_mut() {
-            self.decrypt_block(block);
-        }
+        crate::crypto::cbc_decrypt(&self.cipher, &mut self.iv, data.as_chunks_mut().0);
         Ok(())
     }
 
@@ -39,29 +40,12 @@ impl Rar30Cipher {
         if !data.len().is_multiple_of(16) {
             return Err(Error::UnalignedInput);
         }
-        for block in data.as_chunks_mut::<16>().0.iter_mut() {
-            self.encrypt_block(block);
-        }
+        crate::crypto::cbc_encrypt(&self.cipher, &mut self.iv, data.as_chunks_mut().0);
         Ok(())
     }
 
-    #[cfg(any(test, feature = "write"))]
-    fn encrypt_block(&mut self, block: &mut [u8]) {
-        for (byte, iv_byte) in block.iter_mut().zip(self.iv) {
-            *byte ^= iv_byte;
-        }
-        let block: &mut [u8; 16] = block.try_into().expect("AES block size");
-        self.cipher.encrypt_block(block.into());
-        self.iv.copy_from_slice(block);
-    }
-
     pub(crate) fn decrypt_block(&mut self, block: &mut [u8; 16]) {
-        let ciphertext = *block;
-        self.cipher.decrypt_block(block.into());
-        for (byte, iv_byte) in block.iter_mut().zip(self.iv) {
-            *byte ^= iv_byte;
-        }
-        self.iv = ciphertext;
+        crate::crypto::cbc_decrypt(&self.cipher, &mut self.iv, std::slice::from_mut(block));
     }
 }
 
@@ -149,20 +133,32 @@ fn update_password_data_sha1(data: &mut [u8]) {
 }
 
 fn derive_key_iv_fast(raw: &[u8]) -> ([u8; 16], [u8; 16]) {
+    // Raw never changes on this path, so one SHA-1 update can absorb many rounds.
+    let record = raw.len() + 3;
+    let mut staging = Zeroizing::new([0u8; 1024]);
+    let records_per_buffer = staging.len() / record;
+    for slot in staging[..records_per_buffer * record].chunks_exact_mut(record) {
+        slot[..raw.len()].copy_from_slice(raw);
+    }
+
     let mut sha1 = FastSha1::new();
     let mut iv = [0; 16];
+    let mut staged = 0;
     for i in 0..HASH_ROUNDS {
-        sha1.update(raw);
-        sha1.update([
-            (i & 0xff) as u8,
-            ((i >> 8) & 0xff) as u8,
-            ((i >> 16) & 0xff) as u8,
-        ]);
-        if i.is_multiple_of(HASH_ROUNDS / 16) {
+        let counter_at = staged * record + raw.len();
+        staging[counter_at..counter_at + 3].copy_from_slice(&i.to_le_bytes()[..3]);
+        staged += 1;
+        let sample = i.is_multiple_of(HASH_ROUNDS / 16);
+        if sample || staged == records_per_buffer {
+            sha1.update(&staging[..staged * record]);
+            staged = 0;
+        }
+        if sample {
             let digest = sha1.clone().finalize();
             iv[(i / (HASH_ROUNDS / 16)) as usize] = digest[19];
         }
     }
+    sha1.update(&staging[..staged * record]);
 
     let digest = sha1.finalize();
     let mut key = [0; 16];
@@ -177,22 +173,31 @@ fn derive_key_iv_fast(raw: &[u8]) -> ([u8; 16], [u8; 16]) {
 mod tests {
     use super::*;
 
+    /// Key and IV for the longest password the reference tools keep, all of
+    /// it supplementary characters, salted with `longsalt`. Each derivation of
+    /// it takes most of a second, so the tests share the answer instead of
+    /// deriving it again to compare against.
+    const MAXIMUM_PASSWORD_KEY_IV: ([u8; 16], [u8; 16]) = (
+        [
+            0x73, 0xb0, 0xc0, 0x1f, 0x35, 0xff, 0x15, 0xca, 0xd9, 0xae, 0xbf, 0x9f, 0xca, 0xa6,
+            0x6e, 0xa8,
+        ],
+        [
+            0x44, 0xd9, 0x4e, 0x6c, 0xa0, 0xfe, 0xfe, 0x85, 0xc9, 0xfa, 0xe7, 0x4f, 0x19, 0x41,
+            0x43, 0xc0,
+        ],
+    );
+
     #[test]
     fn maximum_supplementary_unicode_password_fits_bounded_kdf_scratch() {
-        let password = "🙂".repeat(crate::crypto::MAX_PASSWORD_CHARS);
-        let longer = format!("{password}🙂");
-        let mut exact = *b"0123456789abcdef";
-        let mut clamped = exact;
-        let salt = Some(*b"longsalt");
-        Rar30Cipher::new(password.as_bytes(), salt)
-            .unwrap()
-            .encrypt_in_place(&mut exact)
-            .unwrap();
-        Rar30Cipher::new(longer.as_bytes(), salt)
-            .unwrap()
-            .encrypt_in_place(&mut clamped)
-            .unwrap();
-        assert_eq!(exact, clamped);
+        // One character over is clamped back to the longest password, so it
+        // has to fill the bounded scratch and come out with that password's
+        // key, which `kdf_keys_and_ivs_match_known_vectors` pins.
+        let longer = "🙂".repeat(crate::crypto::MAX_PASSWORD_CHARS + 1);
+        assert_eq!(
+            derive_key_iv(longer.as_bytes(), Some(*b"longsalt")).unwrap(),
+            MAXIMUM_PASSWORD_KEY_IV
+        );
     }
 
     fn raw_kdf_material(password: &[u8], salt: Option<[u8; 8]>) -> Vec<u8> {
@@ -264,6 +269,25 @@ mod tests {
     }
 
     #[test]
+    fn rar30_aes_decrypts_long_buffers_in_uneven_pieces() {
+        let salt = Some(*b"rarsalt!");
+        let plain: Vec<u8> = (0..16 * 203).map(|i| (i * 7 + i / 251) as u8).collect();
+        let mut encrypting = Rar30Cipher::new(b"password", salt).unwrap();
+        let mut decrypting = encrypting.clone();
+        let mut data = plain.clone();
+        encrypting.encrypt_in_place(&mut data).unwrap();
+
+        let mut rest = data.as_mut_slice();
+        for blocks in [1, 33, 64, 2, 103] {
+            let (piece, tail) = rest.split_at_mut(blocks * 16);
+            decrypting.decrypt_in_place(piece).unwrap();
+            rest = tail;
+        }
+        assert!(rest.is_empty());
+        assert_eq!(data, plain);
+    }
+
+    #[test]
     fn rar30_aes_rejects_partial_tail() {
         let mut data = *b"partial block!!";
 
@@ -290,6 +314,71 @@ mod tests {
     }
 
     #[test]
+    fn kdf_keys_and_ivs_match_known_vectors() {
+        let max = "🙂".repeat(crate::crypto::MAX_PASSWORD_CHARS);
+        type Case<'a> = (&'a [u8], Option<[u8; 8]>, [u8; 16], [u8; 16]);
+        let cases: [Case; 5] = [
+            (
+                b"",
+                None,
+                [
+                    0x1c, 0xa3, 0xe7, 0xbf, 0x37, 0xbd, 0x39, 0x5f, 0xb3, 0x3d, 0x33, 0x91, 0x34,
+                    0x4b, 0x44, 0x66,
+                ],
+                [
+                    0x7d, 0xaa, 0x41, 0xef, 0x28, 0xe1, 0x2a, 0xf5, 0x20, 0xdc, 0x5b, 0x9e, 0x0e,
+                    0x33, 0x17, 0xe5,
+                ],
+            ),
+            (
+                b"password",
+                Some(*b"rarsalt!"),
+                [
+                    0x83, 0x23, 0x26, 0x91, 0x20, 0xf7, 0x6f, 0xcb, 0x29, 0x95, 0xbd, 0xdf, 0x24,
+                    0xc3, 0xbb, 0x4a,
+                ],
+                [
+                    0xef, 0x87, 0x2f, 0xb1, 0xe2, 0xef, 0x91, 0x7d, 0x20, 0x24, 0x52, 0x8e, 0x6d,
+                    0x38, 0x5e, 0xbf,
+                ],
+            ),
+            (
+                b"abcdefghijklmnopqrstuvwxyz01234",
+                None,
+                [
+                    0xde, 0x5b, 0x6b, 0xfb, 0x0d, 0xdf, 0x08, 0x0e, 0x16, 0x4e, 0x39, 0x47, 0xbf,
+                    0x6b, 0xb6, 0x92,
+                ],
+                [
+                    0xf6, 0xd2, 0x14, 0x4c, 0x96, 0xe0, 0xfc, 0xd4, 0xb7, 0x13, 0xe3, 0x43, 0xd6,
+                    0xe8, 0x6c, 0x73,
+                ],
+            ),
+            (
+                b"abcdefghijklmnopqrstuvwxyz012345",
+                None,
+                [
+                    0x03, 0x6f, 0x38, 0xca, 0xeb, 0x01, 0x07, 0xc1, 0x90, 0x6c, 0xe2, 0x4c, 0xf8,
+                    0xb5, 0x3c, 0xc3,
+                ],
+                [
+                    0x8e, 0x7b, 0xa4, 0xb5, 0xe2, 0xe5, 0x15, 0x38, 0x74, 0x15, 0xa6, 0xc0, 0x2a,
+                    0x87, 0x6a, 0x82,
+                ],
+            ),
+            (
+                max.as_bytes(),
+                Some(*b"longsalt"),
+                MAXIMUM_PASSWORD_KEY_IV.0,
+                MAXIMUM_PASSWORD_KEY_IV.1,
+            ),
+        ];
+        for (password, salt, key, iv) in cases {
+            assert_eq!(derive_key_iv(password, salt).unwrap(), (key, iv));
+        }
+    }
+
+    #[test]
     fn rar30_fast_kdf_matches_reference_path_for_short_material() {
         for (password, salt) in [
             (b"".as_slice(), None),
@@ -308,5 +397,11 @@ mod tests {
 
             assert_eq!(fast, reference);
         }
+
+        let raw: Vec<u8> = (0..63).collect();
+        assert_eq!(
+            derive_key_iv_fast(&raw),
+            derive_key_iv_slow(&mut raw.clone())
+        );
     }
 }

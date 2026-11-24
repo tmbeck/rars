@@ -27,6 +27,13 @@ fn public_decoder_clone_keeps_independent_lz_and_ppmd_solid_state() {
     }
 }
 
+/// Decodes with non-standard VM programs allowed, for tests of the interpreter.
+fn unpack29_decode_with_vm(input: &[u8], output_size: usize) -> Result<Vec<u8>> {
+    let mut decoder = super::Unpack29::new();
+    decoder.allow_vm_programs(true);
+    decoder.decode_non_solid_member(input, output_size)
+}
+
 fn refuse_each_rar29_allocation(
     mut run: impl FnMut(&crate::codec::workspace::RefusingBudget) -> Result<()>,
 ) {
@@ -99,6 +106,9 @@ fn reader_rar29_refusals_release_vm_code_records_globals_execution_and_filters()
     .unwrap();
     refuse_each_rar29_allocation(|budget| {
         let mut state = super::Reader29State::with_allowance(budget);
+        state
+            .read_control
+            .set_rar3_vm_programs(crate::read_control::Rar3VmPrograms::Run);
         let decoded = state.decode_member_owned(&packed, 2)?;
         assert_eq!(&decoded[..], b"AB");
         let checkpoint = state.try_clone()?;
@@ -168,11 +178,15 @@ fn ppmd_progress_preserves_bytes_and_interrupts_both_engines() {
         } else {
             super::unpack29_encode_ppmd_literals(&input).unwrap()
         };
-        let actual =
-            super::unpack29_encode_ppmd_with_progress(&input, escapes, None, 1 << 20, &mut |_| {
-                true
-            })
-            .unwrap();
+        let actual = super::unpack29_encode_ppmd_with_progress(
+            &input,
+            escapes,
+            None,
+            1 << 20,
+            super::PpmdModelSize::DEFAULT,
+            &mut |_| true,
+        )
+        .unwrap();
         assert_eq!(actual, expected);
         let mut stopped_at = 0;
         let result = super::unpack29_encode_ppmd_with_progress(
@@ -180,6 +194,7 @@ fn ppmd_progress_preserves_bytes_and_interrupts_both_engines() {
             escapes,
             None,
             1 << 20,
+            super::PpmdModelSize::DEFAULT,
             &mut |position| {
                 stopped_at = position;
                 position < 4096
@@ -201,6 +216,7 @@ fn ppmd_progress_covers_entry_filtered_preprocessing_and_completion() {
                 escapes,
                 None,
                 1 << 20,
+                super::PpmdModelSize::DEFAULT,
                 &mut |position| {
                     calls.push(position);
                     false
@@ -217,6 +233,7 @@ fn ppmd_progress_covers_entry_filtered_preprocessing_and_completion() {
                 escapes,
                 None,
                 1 << 20,
+                super::PpmdModelSize::DEFAULT,
                 &mut |position| {
                     if position == input.len() {
                         completions += 1;
@@ -233,10 +250,17 @@ fn ppmd_progress_covers_entry_filtered_preprocessing_and_completion() {
     let mut polls = 0;
     let filter = crate::FilterSpec::whole(crate::FilterKind::E8);
     assert_eq!(
-        super::unpack29_encode_ppmd_with_progress(&input, true, Some(filter), 1 << 20, &mut |_| {
-            polls += 1;
-            polls < 3
-        },),
+        super::unpack29_encode_ppmd_with_progress(
+            &input,
+            true,
+            Some(filter),
+            1 << 20,
+            super::PpmdModelSize::DEFAULT,
+            &mut |_| {
+                polls += 1;
+                polls < 3
+            },
+        ),
         Err(super::Error::Cancelled)
     );
     // Entry, the bounded filter record, then the PPMd block itself.
@@ -249,6 +273,7 @@ fn ppmd_progress_covers_entry_filtered_preprocessing_and_completion() {
             true,
             Some(crate::FilterSpec::whole(crate::FilterKind::E8)),
             1 << 20,
+            super::PpmdModelSize::DEFAULT,
             &mut |_| {
                 polls += 1;
                 polls < 2
@@ -339,6 +364,7 @@ fn cancellation_propagates_from_shared_standard_filter_decoders() {
     }
 }
 use super::rarvm::{Instruction, Opcode, Operand, Program};
+use crate::codec::packed_window::PACKED_WINDOW;
 use std::ops::Range;
 
 fn encode_tokens(input: &[u8], history: &[u8], options: EncodeOptions) -> Vec<EncodeToken> {
@@ -354,7 +380,17 @@ fn should_lazy_emit_literal(
     state: &EncoderMatchState,
     current: MatchCandidate,
 ) -> bool {
-    lazy_match_decision(input, pos, finder, options, state, current).0
+    lazy_match_decision(
+        input,
+        pos,
+        input.len(),
+        finder,
+        options,
+        state,
+        current,
+        None,
+    )
+    .0
 }
 
 use super::{
@@ -368,10 +404,10 @@ use super::{
     OwnedVmFilterRecord, PpmdEncodeToken, PpmdEncoder, Rar29MatchFinder, Result, StandardFilter,
     Unpack29Encoder, VmFilter, VmProgram, VmProgramKind, LENGTH_COUNT, LOW_OFFSET_COUNT,
     MAIN_COUNT, MAX_ENCODER_MATCH_LENGTH, MAX_ENCODER_MATCH_OFFSET, MAX_HISTORY,
-    MAX_MATCH_CANDIDATES, MAX_VM_AUDIO_FILTER_BLOCK_SIZE, MAX_VM_DELTA_FILTER_BLOCK_SIZE,
-    MAX_VM_FILTER_BLOCK_SIZE, OFFSET_COUNT, PPMD_DICTIONARY_MB, PPMD_ESC, PPMD_ORDER,
-    RAR3_AUDIO_FILTER_BYTECODE, RAR3_DELTA_FILTER_BYTECODE, RAR3_ITANIUM_FILTER_BYTECODE,
-    RAR3_RGB_FILTER_BYTECODE, STREAM_CHUNK, TABLE_COUNT,
+    MAX_MATCH_CANDIDATES, MAX_VM_AUDIO_FILTER_BLOCK_SIZE, MAX_VM_BLOCK_SIZE,
+    MAX_VM_DELTA_FILTER_BLOCK_SIZE, MAX_VM_FILTER_BLOCK_SIZE, OFFSET_COUNT, PPMD_DICTIONARY_MB,
+    PPMD_ESC, PPMD_ORDER, RAR3_AUDIO_FILTER_BYTECODE, RAR3_DELTA_FILTER_BYTECODE,
+    RAR3_ITANIUM_FILTER_BYTECODE, RAR3_RGB_FILTER_BYTECODE, STREAM_CHUNK, TABLE_COUNT,
 };
 
 /// A flat code charges the same for every symbol in play. The keep-tables
@@ -840,8 +876,13 @@ fn huffman_decoding_returns_the_index_from_its_constructor_alphabet() {
 }
 
 fn table_description(level_lengths: &[u8; 20], tokens: &[LevelToken]) -> Vec<u8> {
-    let codes = canonical_codes(level_lengths);
     let mut bits = BitWriter::default();
+    write_table_description(&mut bits, level_lengths, tokens);
+    bits.finish()
+}
+
+fn write_table_description(bits: &mut BitWriter, level_lengths: &[u8; 20], tokens: &[LevelToken]) {
+    let codes = canonical_codes(level_lengths);
     bits.write_bit(false);
     bits.write_bit(false);
     for &length in level_lengths {
@@ -852,7 +893,6 @@ fn table_description(level_lengths: &[u8; 20], tokens: &[LevelToken]) -> Vec<u8>
         bits.write_bits(u32::from(code.code), code.len);
         bits.write_bits(u32::from(token.extra_value), token.extra_bits);
     }
-    bits.finish()
 }
 
 fn encoded_table_description(levels: &[u8; TABLE_COUNT]) -> Vec<u8> {
@@ -1151,15 +1191,344 @@ fn rejects_an_lz_literal_after_the_declared_member_size() {
     ));
 }
 
+// 'A' has the all-zero code, so zero padding would read as more 'A's.
+fn literal_levels() -> [u8; TABLE_COUNT] {
+    let mut levels = [0; TABLE_COUNT];
+    levels[usize::from(b'A')] = 1;
+    levels[usize::from(b'B')] = 2;
+    levels[256] = 2;
+    levels
+}
+
+fn write_literals_without_end_marker(bits: &mut BitWriter, literals: &[u8]) {
+    let codes = canonical_codes(&literal_levels()[..MAIN_COUNT]);
+    for &literal in literals {
+        let code = codes[usize::from(literal)].unwrap();
+        bits.write_bits(u32::from(code.code), code.len);
+    }
+}
+
+fn literal_member_without_end_marker(literals: &[u8]) -> Vec<u8> {
+    let tokens = encode_table_level_tokens(&literal_levels());
+    let mut bits = BitWriter::default();
+    write_table_description(&mut bits, &level_code_lengths(&tokens), &tokens);
+    write_literals_without_end_marker(&mut bits, literals);
+    bits.finish()
+}
+
 #[test]
-fn truncates_an_lz_match_crossing_the_declared_member_size() {
-    let input = b"repeated tail ".repeat(256);
-    let packed = Unpack29Encoder::new().encode_member(&input).unwrap();
+fn an_lz_member_may_end_on_the_zero_padding_of_its_last_byte() {
+    // Each extra 'A' moves the last code's end one bit, through every padding width.
+    for count in 0..8 {
+        let mut input = b"B".to_vec();
+        input.extend(std::iter::repeat_n(b'A', count));
+        let packed = literal_member_without_end_marker(&input);
+
+        assert_eq!(unpack29_decode(&packed, input.len()).unwrap(), input);
+        let mut streamed = Vec::new();
+        Unpack29::new()
+            .decode_member_from_reader(&mut &packed[..], input.len(), &mut streamed)
+            .unwrap();
+        assert_eq!(streamed, input);
+    }
+}
+
+/// Issue #489: whole zero bytes after the last code are padding too, however
+/// many, including more than the packed window holds at once.
+#[test]
+fn whole_zero_bytes_after_the_last_lz_code_are_padding() {
+    let input = b"BAA";
+    for zeros in [1, 2, 16, 3 * PACKED_WINDOW] {
+        let mut packed = literal_member_without_end_marker(input);
+        packed.resize(packed.len() + zeros, 0);
+
+        assert_eq!(
+            unpack29_decode(&packed, input.len()).unwrap(),
+            input,
+            "{zeros}"
+        );
+        let mut streamed = Vec::new();
+        Unpack29::new()
+            .decode_member_from_reader(&mut &packed[..], input.len(), &mut streamed)
+            .unwrap();
+        assert_eq!(streamed, input, "{zeros}");
+    }
+}
+
+#[test]
+fn a_set_bit_after_the_last_lz_code_is_trailing_data() {
+    let input = b"BAA";
+    let window = PACKED_WINDOW;
+    for (zeros, last) in [(0, 1), (0, 0x80), (15, 1), (3 * window, 1)] {
+        let mut packed = literal_member_without_end_marker(input);
+        packed.resize(packed.len() + zeros, 0);
+        packed.push(last);
+
+        assert!(
+            matches!(
+                unpack29_decode(&packed, input.len()),
+                Err(Error::InvalidData("RAR 2.9 LZ member has trailing data"))
+            ),
+            "{zeros} {last}"
+        );
+        let mut streamed = Vec::new();
+        let result =
+            Unpack29::new().decode_member_from_reader(&mut &packed[..], input.len(), &mut streamed);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidData("RAR 2.9 LZ member has trailing data"))
+            ),
+            "{zeros} {last}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_solid_follower_of_an_lz_member_ended_on_padding_keeps_its_tables() {
+    let first = literal_member_without_end_marker(b"BA");
+    let mut second = BitWriter::default();
+    write_literals_without_end_marker(&mut second, b"AB");
+    let mut decoder = Unpack29::new();
 
     assert_eq!(
-        unpack29_decode(&packed, input.len() - 1).unwrap(),
-        &input[..input.len() - 1]
+        decoder.decode_member_owned(&first, 2).unwrap().into_vec(),
+        b"BA"
     );
+    assert_eq!(
+        decoder
+            .decode_member_owned(&second.finish(), 2)
+            .unwrap()
+            .into_vec(),
+        b"AB"
+    );
+}
+
+/// The second member of the pending-filter tests: E8 operands an x86 filter
+/// would rewrite if it reached them.
+const PAST_THE_BOUNDARY: &[u8] =
+    b"MARKER-E8-\xe8\x10\x00\x00\x00-PAYLOAD-\xe8\x20\x00\x00\x00-END\n";
+
+/// An E8 record for `PAST_THE_BOUNDARY.len()` bytes `block_start` bytes ahead.
+fn e8_record_for_the_next_member(block_start: usize) -> Vec<u8> {
+    super::encode_vm_filter_record_inner(
+        super::VmFilterRecord {
+            block_start,
+            block_size: PAST_THE_BOUNDARY.len(),
+            init_regs: &[],
+            code: super::RAR3_E8_FILTER_BYTECODE,
+            global_data: &[],
+        },
+        0,
+        true,
+    )
+    .unwrap()
+}
+
+/// Every literal, the end of block and a filter record, with the tables kept
+/// across the member boundary.
+fn every_literal_levels() -> [u8; TABLE_COUNT] {
+    let mut levels = [0; TABLE_COUNT];
+    levels[..256].fill(9);
+    levels[256] = 2;
+    levels[257] = 2;
+    levels
+}
+
+/// Writes main-table symbols: a byte, the end of block or a filter record.
+enum LzSymbol<'a> {
+    Literals(&'a [u8]),
+    Filter(&'a [u8]),
+    EndOfFileKeepTables,
+}
+
+fn write_lz_symbols(bits: &mut BitWriter, symbols: &[LzSymbol<'_>]) {
+    let codes = canonical_codes(&every_literal_levels()[..MAIN_COUNT]);
+    let write = |bits: &mut BitWriter, symbol: usize| {
+        let code = codes[symbol].unwrap();
+        bits.write_bits(u32::from(code.code), code.len);
+    };
+    for symbol in symbols {
+        match symbol {
+            LzSymbol::Literals(literals) => {
+                for &literal in *literals {
+                    write(bits, literal.into());
+                }
+            }
+            LzSymbol::Filter(record) => {
+                write(bits, 257);
+                for &byte in *record {
+                    bits.write_bits(byte.into(), 8);
+                }
+            }
+            LzSymbol::EndOfFileKeepTables => {
+                write(bits, 256);
+                bits.write_bit(false);
+                bits.write_bit(false);
+            }
+        }
+    }
+}
+
+/// A solid member may declare a filter in its last tokens for bytes past its
+/// own end, which no encoder of ours writes. Filters never span members, so
+/// the record is read and its filter dropped: both members extract, the second
+/// untouched by the filter.
+#[test]
+fn a_filter_pending_at_the_end_of_a_solid_lz_member_does_not_reach_the_next() {
+    let first = b"benign first entry\n";
+    let mut filtered = PAST_THE_BOUNDARY.to_vec();
+    apply_standard_filter(StandardFilter::E8, &mut filtered, 0, &[0; 7]).unwrap();
+    assert_ne!(
+        filtered, PAST_THE_BOUNDARY,
+        "the filter must change the bytes"
+    );
+
+    let (last, head) = first.split_last().unwrap();
+    let after_last_byte = e8_record_for_the_next_member(0);
+    let before_last_byte = e8_record_for_the_next_member(1);
+    let layouts: [&[LzSymbol<'_>]; 2] = [
+        // The record follows the member's last byte, after its output is complete.
+        &[
+            LzSymbol::Literals(first),
+            LzSymbol::Filter(&after_last_byte),
+            LzSymbol::EndOfFileKeepTables,
+        ],
+        // The record precedes the last byte and starts just past it.
+        &[
+            LzSymbol::Literals(head),
+            LzSymbol::Filter(&before_last_byte),
+            LzSymbol::Literals(std::slice::from_ref(last)),
+            LzSymbol::EndOfFileKeepTables,
+        ],
+    ];
+    for (layout, symbols) in layouts.iter().enumerate() {
+        let tokens = encode_table_level_tokens(&every_literal_levels());
+        let mut packed_first = BitWriter::default();
+        write_table_description(&mut packed_first, &level_code_lengths(&tokens), &tokens);
+        write_lz_symbols(&mut packed_first, symbols);
+        let packed_first = packed_first.finish();
+        let mut packed_second = BitWriter::default();
+        write_lz_symbols(
+            &mut packed_second,
+            &[
+                LzSymbol::Literals(PAST_THE_BOUNDARY),
+                LzSymbol::EndOfFileKeepTables,
+            ],
+        );
+        let packed_second = packed_second.finish();
+
+        let mut whole = Unpack29::new();
+        assert_eq!(
+            whole.decode_member(&packed_first, first.len()).unwrap(),
+            first,
+            "layout {layout}"
+        );
+        assert_eq!(
+            whole
+                .decode_member(&packed_second, PAST_THE_BOUNDARY.len())
+                .unwrap(),
+            PAST_THE_BOUNDARY,
+            "layout {layout}"
+        );
+
+        let mut streamed = Unpack29::new();
+        let mut out = Vec::new();
+        streamed
+            .decode_member_from_reader(&mut &packed_first[..], first.len(), &mut out)
+            .unwrap();
+        assert_eq!(out, first, "layout {layout}");
+        out.clear();
+        streamed
+            .decode_member_from_reader(&mut &packed_second[..], PAST_THE_BOUNDARY.len(), &mut out)
+            .unwrap();
+        assert_eq!(out, PAST_THE_BOUNDARY, "layout {layout}");
+    }
+}
+
+/// The PPMd form of the test above: the record follows the last byte.
+#[test]
+fn a_filter_pending_at_the_end_of_a_solid_ppmd_member_does_not_reach_the_next() {
+    let first = b"benign first entry\n";
+    let mut packed_first = vec![
+        0x80 | 0x20 | ((PPMD_ORDER as u8) - 1),
+        PPMD_DICTIONARY_MB - 1,
+    ];
+    let mut encoder =
+        PpmdEncoder::new(PPMD_ORDER, PPMD_ESC, usize::from(PPMD_DICTIONARY_MB)).unwrap();
+    for &byte in first {
+        encoder.encode_literal(byte).unwrap();
+    }
+    encoder
+        .encode_vm_filter_record(&e8_record_for_the_next_member(0))
+        .unwrap();
+    let (block, model) = encoder.finish_keeping_model().unwrap();
+    packed_first.extend_from_slice(&block);
+    // The follower keeps the model, so its block header has no reset flag.
+    let mut packed_second = vec![0x80 | ((PPMD_ORDER as u8) - 1)];
+    let mut encoder = PpmdEncoder::continuing(model, PPMD_ESC);
+    for &byte in PAST_THE_BOUNDARY {
+        encoder.encode_literal(byte).unwrap();
+    }
+    packed_second.extend_from_slice(&encoder.finish_keeping_model().unwrap().0);
+
+    let mut whole = Unpack29::new();
+    assert_eq!(
+        whole.decode_member(&packed_first, first.len()).unwrap(),
+        first
+    );
+    assert_eq!(
+        whole
+            .decode_member(&packed_second, PAST_THE_BOUNDARY.len())
+            .unwrap(),
+        PAST_THE_BOUNDARY
+    );
+
+    let mut streamed = Unpack29::new();
+    let mut out = Vec::new();
+    streamed
+        .decode_member_from_reader(&mut &packed_first[..], first.len(), &mut out)
+        .unwrap();
+    assert_eq!(out, first);
+    out.clear();
+    streamed
+        .decode_member_from_reader(&mut &packed_second[..], PAST_THE_BOUNDARY.len(), &mut out)
+        .unwrap();
+    assert_eq!(out, PAST_THE_BOUNDARY);
+}
+
+#[test]
+fn an_lz_match_crossing_the_declared_size_truncates_and_keeps_the_overrun() {
+    let first = b"repeated tail ".repeat(256);
+    let second = b"repeated tail, then a fresh ending".to_vec();
+    let mut encoder = Unpack29Encoder::new();
+    let first_packed = encoder.encode_member(&first).unwrap();
+    let second_packed = encoder.encode_member(&second).unwrap();
+    let declared = first.len() - 5;
+
+    let mut from_slice = Unpack29::new();
+    assert_eq!(
+        from_slice.decode_member(&first_packed, declared).unwrap(),
+        first[..declared]
+    );
+    assert_eq!(
+        from_slice
+            .decode_member(&second_packed, second.len())
+            .unwrap(),
+        second
+    );
+
+    let mut from_reader = Unpack29::new();
+    for (packed, size, expected) in [
+        (&first_packed, declared, &first[..declared]),
+        (&second_packed, second.len(), &second[..]),
+    ] {
+        let mut out = Vec::new();
+        from_reader
+            .decode_member_from_reader(&mut packed.as_slice(), size, &mut out)
+            .unwrap();
+        assert_eq!(out, expected);
+    }
 }
 
 #[test]
@@ -1259,7 +1628,7 @@ fn solid_follower_can_match_the_oldest_retained_history() {
         let follower_tokens = encode_tokens(&marker, &encoder.history, options);
         assert!(follower_tokens.iter().any(|token| matches!(
             token,
-            EncodeToken::Match { offset, .. } if *offset == MAX_HISTORY
+            EncodeToken::Match { offset, .. } if *offset as usize == MAX_HISTORY
         )));
         let follower_packed = encoder.encode_member(&marker).unwrap();
 
@@ -1473,12 +1842,11 @@ fn solid_ppmd_match_rejects_distance_beyond_retained_history() {
     );
 }
 
-#[test]
-fn ppmd_member_rejects_a_vm_filter_range_beyond_native_output() {
+fn decode_ppmd_member_with_filter_block(block_size: usize, output_size: usize) -> Result<Vec<u8>> {
     let record = super::encode_vm_filter_record_inner(
         super::VmFilterRecord {
             block_start: 0,
-            block_size: u32::MAX as usize,
+            block_size,
             init_regs: &[],
             code: super::RAR3_E8_FILTER_BYTECODE,
             global_data: &[],
@@ -1488,21 +1856,60 @@ fn ppmd_member_rejects_a_vm_filter_range_beyond_native_output() {
     )
     .unwrap();
     let mut encoder = PpmdEncoder::new(PPMD_ORDER, PPMD_ESC, 1).unwrap();
-    encoder.encode_literal(b'A').unwrap();
     encoder.encode_vm_filter_record(&record).unwrap();
-    encoder.encode_literal(b'B').unwrap();
+    for _ in 0..64 {
+        encoder.encode_literal(b'A').unwrap();
+    }
     let (body, _) = encoder.finish_keeping_model().unwrap();
     let mut packed = vec![0x80 | 0x20 | (PPMD_ORDER as u8 - 1), 0];
     packed.extend_from_slice(&body);
-    let message = if cfg!(target_pointer_width = "32") {
-        "RAR 2.9 VM filter size overflows"
-    } else {
-        "RAR 2.9 VM filter extends beyond output"
-    };
+    unpack29_decode(&packed, output_size)
+}
+
+#[test]
+fn vm_filter_block_larger_than_rarvm_memory_is_rejected_before_it_holds_output() {
+    let too_large = Err(Error::InvalidData("RAR 2.9 VM filter block is too large"));
     assert_eq!(
-        unpack29_decode(&packed, 2),
-        Err(Error::InvalidData(message))
+        decode_ppmd_member_with_filter_block(0x40001, 64 * 1024 * 1024),
+        too_large
     );
+    assert_eq!(
+        decode_ppmd_member_with_filter_block(0x40000, 64),
+        Err(Error::InvalidData(
+            "RAR 2.9 VM filter extends beyond output"
+        ))
+    );
+}
+
+#[test]
+fn ppmd_member_rejects_a_vm_filter_range_beyond_native_output() {
+    assert_eq!(
+        decode_ppmd_member_with_filter_block(1024, 2),
+        Err(Error::InvalidData(
+            "RAR 2.9 VM filter extends beyond output"
+        ))
+    );
+}
+
+#[test]
+fn filter_ending_past_the_address_space_is_never_in_range() {
+    let decoded = MAX_HISTORY + MAX_HISTORY / 4;
+    let mut decoder = Unpack29::new();
+    decoder.output.resize(decoded, 0x5a).unwrap();
+    decoder
+        .filters
+        .push(VmFilter {
+            program: usize::MAX,
+            start: usize::MAX - 1,
+            size: MAX_VM_BLOCK_SIZE,
+            regs: [0; 7],
+            global_data: Vec::new().into(),
+        })
+        .unwrap();
+
+    assert_eq!(decoder.filtered_range(0, 32, 0).unwrap(), vec![0x5a; 32]);
+    decoder.trim_history(decoded, decoded);
+    assert_eq!(decoder.filters.len(), 1);
 }
 
 #[test]
@@ -1538,7 +1945,9 @@ fn table_level_encoder_uses_rar29_run_symbols() {
 
 #[test]
 fn lazy_lz_parser_defers_short_match_for_longer_next_match() {
-    let input = b"abcdXbcdYYYYYYYYYYYYabcdYYYYYYYYYYYY";
+    // Repeated, so the block's matches pay for their table and it is not
+    // coded as literals alone.
+    let input = &b"abcdXbcdYYYYYYYYYYYYabcdYYYYYYYYYYYY".repeat(8)[..];
     let greedy = encode_tokens(input, &[], EncodeOptions::new(MAX_MATCH_CANDIDATES));
     let lazy = encode_tokens(
         input,
@@ -1743,7 +2152,7 @@ fn match_field_encoders_reject_values_outside_the_wire_ranges() {
             Err(Error::InvalidData(message))
         );
         let mut candidate = None;
-        super::consider_match_candidate(&mut candidate, &state, length, offset);
+        super::consider_match_candidate(&mut candidate, &state, length, offset, 4);
         assert_eq!(candidate, None);
     }
 }
@@ -1758,6 +2167,23 @@ fn match_length_and_offset_slots_have_no_gaps() {
             assert_eq!(bases[index], bases[index - 1] + (1usize << bits[index - 1]));
         }
     }
+}
+
+#[test]
+fn every_offset_lands_in_the_slot_that_covers_it() {
+    let mut slot = 0;
+    for offset in 1..=super::MAX_HISTORY {
+        let adjusted = offset - 1;
+        while adjusted >= super::OFFSET_BASES[slot] + (1usize << super::OFFSET_BITS[slot]) {
+            slot += 1;
+        }
+        assert_eq!(
+            super::offset_slot_for_match(offset),
+            Ok((slot, adjusted - super::OFFSET_BASES[slot])),
+            "offset {offset}"
+        );
+    }
+    assert_eq!(slot, OFFSET_COUNT - 1);
 }
 
 #[test]
@@ -1879,12 +2305,12 @@ fn match_finder_respects_configured_maximum_distance() {
         EncodeOptions::new(MAX_MATCH_CANDIDATES).with_max_match_distance(1024 * 1024),
     );
 
-    assert!(!bounded
-        .iter()
-        .any(|token| matches!(token, EncodeToken::Match { offset, .. } if *offset > 128 * 1024)));
-    assert!(unbounded
-        .iter()
-        .any(|token| matches!(token, EncodeToken::Match { offset, .. } if *offset > 128 * 1024)));
+    assert!(!bounded.iter().any(
+        |token| matches!(token, EncodeToken::Match { offset, .. } if *offset as usize > 128 * 1024)
+    ));
+    assert!(unbounded.iter().any(
+        |token| matches!(token, EncodeToken::Match { offset, .. } if *offset as usize > 128 * 1024)
+    ));
 }
 
 #[test]
@@ -1944,13 +2370,66 @@ fn ppmd_match_finder_uses_the_declared_dictionary_past_one_megabyte() {
     let mut input = vec![0u8; distance + phrase.len()];
     input[..phrase.len()].copy_from_slice(phrase);
     input[distance..].copy_from_slice(phrase);
-    let mut finder = Rar29MatchFinder::new(input.len());
+    let mut finder = super::PpmdMatchFinder::new(input.len());
     finder.insert(&input, 0);
 
     assert_eq!(
         best_ppmd_match(&input, distance, &finder, MAX_HISTORY),
         Some((phrase.len(), distance))
     );
+}
+
+/// Escape searches walk several chains in turn, a few positions ahead alone
+/// and a batch ahead on the pool. Each must find what a search there alone
+/// finds, so a member codes to the same bytes on any thread count.
+#[test]
+#[cfg(feature = "parallel")]
+fn ppmd_escape_searches_find_alike_together_and_on_any_thread_count() {
+    // Members of a few seeds, cut at varying lengths: repeats from 32 bytes to
+    // past 255, near and far, among lines that match nothing.
+    let mut input = Vec::new();
+    for i in 0..900u64 {
+        let member = related_text_member(i % 5, 3 + (i % 11) as usize);
+        input.extend_from_slice(&member[..member.len() - (i % 7) as usize]);
+        input.extend_from_slice(&related_text_member(1000 + i, 2));
+    }
+    // Past a batch at eight threads, so batches meet inside it.
+    assert!(input.len() > 256 * 1024, "{}", input.len());
+
+    let mut finder = super::PpmdMatchFinder::new(input.len());
+    for pos in 0..input.len() {
+        finder.insert(&input, pos);
+    }
+    let finder = super::FilledAhead(&finder);
+    let alone: Vec<_> = (0..input.len())
+        .map(|pos| {
+            best_ppmd_match(&input, pos, &finder, MAX_HISTORY)
+                .map(|(length, offset)| (length as u8, offset as u32))
+        })
+        .collect();
+    assert!(alone.iter().filter(|found| found.is_some()).count() > 1000);
+    let mut together = vec![Some((0, 0)); input.len()];
+    let searched = super::best_ppmd_matches(&input, 0, &finder, MAX_HISTORY, &mut together, false);
+    assert_eq!(searched, input.len());
+    assert!(together == alone);
+    // Stopping at the first match leaves every slot before it searched.
+    let first = alone.iter().position(Option::is_some).unwrap();
+    let searched = super::best_ppmd_matches(&input, 0, &finder, MAX_HISTORY, &mut together, true);
+    assert_eq!(searched, first + 1);
+    assert!(together[..searched] == alone[..searched]);
+
+    let pool = crate::parallel::private_pool(8);
+    let packed: Vec<_> = [1, 2, 8]
+        .into_iter()
+        .map(|threads| {
+            pool.install(|| {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                unpack29_encode_ppmd(&input, MAX_HISTORY).unwrap()
+            })
+        })
+        .collect();
+    assert!(packed[0] == packed[1] && packed[0] == packed[2]);
+    assert!(unpack29_decode(&packed[0], input.len()).unwrap() == input);
 }
 
 #[test]
@@ -2008,7 +2487,7 @@ fn an_undefined_repeat_distance_zero_fills_like_reference_readers() {
     }
     decoder.bits = BitReader::from_bytes(&bits.finish());
 
-    decoder.decode_lz(5).unwrap();
+    decoder.decode_lz(5, &mut std::io::empty()).unwrap();
 
     assert_eq!(&decoder.output[..], b"Z\0\0\0\0");
 }
@@ -2030,7 +2509,7 @@ fn an_undefined_last_match_repeat_is_a_noop_like_reference_readers() {
     }
     decoder.bits = BitReader::from_bytes(&bits.finish());
 
-    decoder.decode_lz(2).unwrap();
+    decoder.decode_lz(2, &mut std::io::empty()).unwrap();
 
     assert_eq!(&decoder.output[..], b"XY");
     assert_eq!(decoder.last_length, 0);
@@ -2544,6 +3023,7 @@ fn filtered_progress_polls_preprocessing_and_keeps_cancelled_state_transactional
     assert_eq!(
         at_entry.encode_member_with_filters_and_progress(
             &input,
+            0,
             std::slice::from_ref(&filter),
             Some(&mut |_| false),
         ),
@@ -2556,6 +3036,7 @@ fn filtered_progress_polls_preprocessing_and_keeps_cancelled_state_transactional
     let mut polls = 0;
     let result = preprocessing.encode_member_with_filters_and_progress(
         &input,
+        0,
         std::slice::from_ref(&filter),
         Some(&mut |_| {
             polls += 1;
@@ -2573,6 +3054,7 @@ fn filtered_progress_polls_preprocessing_and_keeps_cancelled_state_transactional
     let original_levels = between_blocks.levels;
     let result = between_blocks.encode_member_with_filters_and_progress(
         &input[..8192],
+        0,
         &[filter],
         Some(&mut |position| position <= 4096),
     );
@@ -3642,7 +4124,11 @@ fn generic_vm_filter_uses_explicit_then_retained_user_globals() {
     )
     .unwrap();
 
-    assert_eq!(unpack29_decode(&packed, 2).unwrap(), b"AB");
+    assert_eq!(unpack29_decode_with_vm(&packed, 2).unwrap(), b"AB");
+    assert_eq!(
+        unpack29_decode(&packed, 2),
+        Err(Error::Rar3VmProgramRefused)
+    );
 }
 
 #[test]
@@ -4110,7 +4596,7 @@ fn archive_decoder_rejects_invalid_vm_program_records() {
             None,
         )
         .unwrap();
-        assert_eq!(unpack29_decode(&packed, 1), Err(expected));
+        assert_eq!(unpack29_decode_with_vm(&packed, 1), Err(expected));
     }
 }
 
@@ -4139,7 +4625,7 @@ fn archive_decoder_rejects_generic_vm_block_larger_than_work_memory() {
     .unwrap();
 
     assert_eq!(
-        unpack29_decode(&packed, TOO_LARGE),
+        unpack29_decode_with_vm(&packed, TOO_LARGE),
         Err(Error::InvalidData("RARVM filter input is too large"))
     );
 }
@@ -4182,26 +4668,43 @@ fn vm_code_size_is_capped_before_allocation() {
     );
 }
 
+/// A record declaring E8 as program `index`, new when it is the next one.
+fn new_e8_program_record(index: usize) -> Vec<u8> {
+    let mut record = BitWriter::default();
+    record.write_encoded_u32(index as u32 + 1);
+    record.write_encoded_u32(1);
+    record.write_encoded_u32(super::RAR3_E8_FILTER_BYTECODE.len() as u32);
+    for &byte in super::RAR3_E8_FILTER_BYTECODE {
+        record.write_bits(u32::from(byte), 8);
+    }
+    record.finish()
+}
+
+/// Issue #489: as in unrar, 8,193 programs and 8,193 queued filters are
+/// accepted and the 8,194th of either is refused.
 #[test]
 fn vm_program_and_filter_counts_are_capped() {
+    assert_eq!(
+        (super::MAX_VM_PROGRAMS, super::MAX_VM_FILTERS),
+        (8193, 8193)
+    );
     let mut decoder = Unpack29::new();
     decoder
         .programs
-        .resize_with(super::MAX_VM_PROGRAMS, || VmProgram {
+        .resize_with(super::MAX_VM_PROGRAMS - 1, || VmProgram {
             kind: VmProgramKind::Standard(StandardFilter::E8),
             block_size: 1,
             exec_count: 0,
             globals: Vec::new().into(),
         })
         .unwrap();
-
-    let mut new_program = BitWriter::default();
-    new_program.write_encoded_u32((super::MAX_VM_PROGRAMS + 1) as u32);
-    new_program.write_encoded_u32(1);
-    new_program.write_encoded_u32(1);
-    new_program.write_bits(0, 8);
+    decoder.filters.clear();
+    decoder
+        .parse_vm_code(0x80, new_e8_program_record(super::MAX_VM_PROGRAMS - 1))
+        .unwrap();
+    assert_eq!(decoder.programs.len(), super::MAX_VM_PROGRAMS);
     assert_eq!(
-        decoder.parse_vm_code(0x80, new_program.finish()),
+        decoder.parse_vm_code(0x80, new_e8_program_record(super::MAX_VM_PROGRAMS)),
         Err(Error::InvalidData("RAR 2.9 VM program limit exceeded"))
     );
 
@@ -4209,7 +4712,7 @@ fn vm_program_and_filter_counts_are_capped() {
     decoder.last_filter = 0;
     decoder
         .filters
-        .resize_with(super::MAX_VM_FILTERS, || VmFilter {
+        .resize_with(super::MAX_VM_FILTERS - 1, || VmFilter {
             program: 0,
             start: 0,
             size: 1,
@@ -4217,10 +4720,15 @@ fn vm_program_and_filter_counts_are_capped() {
             global_data: Vec::new().into(),
         })
         .unwrap();
-    let mut reused_program = BitWriter::default();
-    reused_program.write_encoded_u32(0);
+    let reused_program = || {
+        let mut record = BitWriter::default();
+        record.write_encoded_u32(0);
+        record.finish()
+    };
+    decoder.parse_vm_code(0, reused_program()).unwrap();
+    assert_eq!(decoder.filters.len(), super::MAX_VM_FILTERS);
     assert_eq!(
-        decoder.parse_vm_code(0, reused_program.finish()),
+        decoder.parse_vm_code(0, reused_program()),
         Err(Error::InvalidData("RAR 2.9 VM filter limit exceeded"))
     );
 }
@@ -4243,4 +4751,1240 @@ fn itanium_filter_round_trips_with_high_file_offset() {
 
 fn expected_text() -> Vec<u8> {
     "Hello, RAR 3.x fixture world.\n".repeat(80).into_bytes()
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+struct DribbleReader<'a> {
+    data: &'a [u8],
+    consumed: std::rc::Rc<std::cell::Cell<usize>>,
+    max_read: usize,
+}
+
+impl std::io::Read for DribbleReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.consumed.get();
+        let len = buf.len().min(self.max_read).min(self.data.len() - at);
+        buf[..len].copy_from_slice(&self.data[at..at + len]);
+        self.consumed.set(at + len);
+        Ok(len)
+    }
+}
+
+struct FirstWriteSink {
+    consumed: std::rc::Rc<std::cell::Cell<usize>>,
+    at_first_write: Option<usize>,
+    data: Vec<u8>,
+}
+
+impl std::io::Write for FirstWriteSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.at_first_write.get_or_insert(self.consumed.get());
+        self.data.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn order_two_ppmd_literals(input: &[u8]) -> Vec<u8> {
+    const ORDER: u8 = 2;
+    let mut packed = vec![0x80 | 0x20 | (ORDER - 1), PPMD_DICTIONARY_MB - 1];
+    let mut encoder = PpmdEncoder::new(
+        usize::from(ORDER),
+        PPMD_ESC,
+        usize::from(PPMD_DICTIONARY_MB),
+    )
+    .unwrap();
+    for &byte in input {
+        encoder.encode_literal(byte).unwrap();
+    }
+    packed.extend_from_slice(&encoder.finish_keeping_model().unwrap().0);
+    packed
+}
+
+#[test]
+fn reader_decoding_holds_a_bounded_window_of_packed_input() {
+    let noise_bytes = noise(5, 9 << 18);
+    // Nibbles keep PPMd contexts small; byte noise scans 256 entries per symbol.
+    let nibbles: Vec<u8> = noise(5, 9 << 19).iter().map(|byte| byte & 0x0f).collect();
+    for (engine, input, packed) in [
+        (
+            "lz",
+            &noise_bytes,
+            unpack29_encode_literals(&noise_bytes).unwrap(),
+        ),
+        ("ppmd", &nibbles, order_two_ppmd_literals(&nibbles)),
+    ] {
+        assert!(
+            packed.len() > 2 * PACKED_WINDOW,
+            "{engine} packed {}",
+            packed.len()
+        );
+        let consumed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut reader = DribbleReader {
+            data: &packed,
+            consumed: consumed.clone(),
+            max_read: 4093,
+        };
+        let mut sink = FirstWriteSink {
+            consumed: consumed.clone(),
+            at_first_write: None,
+            data: Vec::new(),
+        };
+        let mut decoder = Unpack29::new();
+        decoder
+            .decode_non_solid_member_from_reader(&mut reader, input.len(), &mut sink)
+            .unwrap();
+
+        assert!(sink.data == *input, "{engine} output differs");
+        let at_first_write = sink.at_first_write.unwrap();
+        assert!(
+            at_first_write <= STREAM_CHUNK + 2 * PACKED_WINDOW && at_first_write < packed.len(),
+            "{engine} read {at_first_write} of {} packed bytes before its first output",
+            packed.len()
+        );
+        assert!(decoder.bits.input.capacity() <= 2 * PACKED_WINDOW);
+    }
+}
+
+fn assert_same_carried_state(slice: &Unpack29, reader: &Unpack29) {
+    assert_eq!(slice.levels, reader.levels);
+    assert_eq!(slice.old_offsets, reader.old_offsets);
+    assert_eq!(slice.last_offset, reader.last_offset);
+    assert_eq!(slice.last_length, reader.last_length);
+    assert_eq!(slice.last_low_offset, reader.last_low_offset);
+    assert_eq!(slice.low_offset_repeats, reader.low_offset_repeats);
+    assert_eq!(slice.pending_match, reader.pending_match);
+    assert_eq!(slice.in_lz_block, reader.in_lz_block);
+    assert_eq!(slice.block_mode, reader.block_mode);
+    assert_eq!(slice.ppmd_esc, reader.ppmd_esc);
+    assert_eq!(slice.last_filter, reader.last_filter);
+    assert_eq!(slice.filters.len(), reader.filters.len());
+    assert_eq!(slice.programs.len(), reader.programs.len());
+    assert_eq!(slice.base_offset, reader.base_offset);
+    assert!(slice.output[..] == reader.output[..]);
+}
+
+#[test]
+fn solid_reader_decoding_carries_the_same_state_as_slice_decoding() {
+    let members = [
+        (noise(1, 5 << 18), ChainEngine::Lz),
+        (related_text_member(2, 4000), ChainEngine::Ppmd),
+        (related_text_member(3, 4000), ChainEngine::Ppmd),
+        (noise(4, 5 << 18), ChainEngine::Lz),
+        (related_text_member(5, 4000), ChainEngine::Lz),
+    ];
+    let mut chain = Unpack29Encoder::with_options(EncodeOptions::default());
+    let mut from_slice = Unpack29::new();
+    let mut from_reader = Unpack29::new();
+    for (member, engine) in &members {
+        let packed = chain
+            .encode_member_with_engine(member, *engine, &[], &mut |_| true)
+            .unwrap();
+        assert!(packed.len() > PACKED_WINDOW || member.len() < PACKED_WINDOW);
+        assert!(from_slice.decode_member(&packed, member.len()).unwrap() == *member);
+
+        let mut reader = DribbleReader {
+            data: &packed,
+            consumed: Default::default(),
+            max_read: 4093,
+        };
+        let mut out = Vec::new();
+        from_reader
+            .decode_member_from_reader(&mut reader, member.len(), &mut out)
+            .unwrap();
+        assert!(out == *member);
+        assert_same_carried_state(&from_slice, &from_reader);
+    }
+}
+
+#[test]
+fn reader_decoding_holds_its_history_at_the_window_size() {
+    // Growing a 4 MiB history by doubling would need 12 MiB at the copy.
+    let input = noise(9, 6 << 20);
+    let packed = unpack29_encode_literals(&input).unwrap();
+    let budget = crate::codec::workspace::Allowance::limited(8 << 20);
+    let mut state = super::Reader29State::with_allowance(&budget);
+    let mut out = Vec::new();
+    state
+        .decode_non_solid_member_from_reader(&mut packed.as_slice(), input.len(), &mut out)
+        .unwrap();
+    assert!(out == input);
+    drop(state);
+    assert_eq!(budget.used(), 0);
+}
+
+fn mixed_member(len: usize) -> Vec<u8> {
+    let words = [
+        &b"alpha "[..],
+        b"bravo ",
+        b"charlie ",
+        b"delta ",
+        b"echo\n",
+        b"foxtrot ",
+    ];
+    let mut state = 0x2545_f491_u32;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        if state.is_multiple_of(7) {
+            out.extend_from_slice(&state.to_le_bytes());
+        } else {
+            out.extend_from_slice(words[state as usize % words.len()]);
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+fn packed_fingerprint(packed: &[u8]) -> (usize, u32) {
+    (packed.len(), crate::crc32::crc32(packed))
+}
+
+#[test]
+fn block_parsed_members_code_to_the_serial_parse_bytes() {
+    let input = mixed_member(600 * 1024);
+    let options = EncodeOptions::new(64)
+        .with_lazy_matching(true)
+        .with_max_match_distance(256 * 1024)
+        .with_block_size(4096);
+
+    let plain = Unpack29Encoder::with_options(options)
+        .encode_member(&input)
+        .unwrap();
+    assert_eq!(super::unpack29_decode(&plain, input.len()).unwrap(), input);
+
+    let mut chain = Unpack29Encoder::with_options(options);
+    chain.encode_member(&input[..300 * 1024]).unwrap();
+    let continued = chain.encode_member(&input[300 * 1024..]).unwrap();
+
+    let filtered = Unpack29Encoder::with_options(options)
+        .encode_member_with_filter(
+            &input,
+            crate::FilterSpec::whole(crate::FilterKind::Delta { channels: 2 }),
+        )
+        .unwrap();
+    assert_eq!(
+        super::unpack29_decode(&filtered, input.len()).unwrap(),
+        input
+    );
+
+    let ppmd = super::unpack29_encode_ppmd(&input, 256 * 1024).unwrap();
+    assert_eq!(super::unpack29_decode(&ppmd, input.len()).unwrap(), input);
+
+    // Captured from the serial parse, one block after another on one finder.
+    assert_eq!(packed_fingerprint(&plain), (148_381, 3_735_200_713));
+    assert_eq!(packed_fingerprint(&continued), (74_257, 1_312_368_026));
+    assert_eq!(packed_fingerprint(&filtered), (239_799, 1_353_944_033));
+    // The PPMd search keys on whole matches now; it must not lose to the
+    // four-byte key it replaced, which packed this member to 109,636 bytes.
+    assert!(ppmd.len() <= 109_636, "{}", ppmd.len());
+}
+
+#[test]
+fn members_parsed_in_segments_code_to_the_serial_parse_bytes() {
+    let input = mixed_member(600 * 1024);
+    let options = EncodeOptions::new(64)
+        .with_lazy_matching(true)
+        .with_max_match_distance(16 * 1024)
+        .with_block_size(4096);
+
+    let plain = Unpack29Encoder::with_options(options)
+        .encode_member(&input)
+        .unwrap();
+    assert_eq!(super::unpack29_decode(&plain, input.len()).unwrap(), input);
+    let mut chain = Unpack29Encoder::with_options(options);
+    chain.encode_member(&input[..300 * 1024]).unwrap();
+    let continued = chain.encode_member(&input[300 * 1024..]).unwrap();
+    let one_thread = {
+        let _cap = crate::parallel::ThreadCap::set(Some(1));
+        Unpack29Encoder::with_options(options)
+            .encode_member(&input)
+            .unwrap()
+    };
+    assert_eq!(one_thread, plain);
+    assert_eq!(packed_fingerprint(&plain), (146_951, 4_071_059_742));
+    assert_eq!(packed_fingerprint(&continued), (73_398, 3_211_860_258));
+}
+
+/// Chains keyed on four bytes fill with the newest positions sharing a
+/// phrase's first bytes, and a walk of 16 never gets past them to the copy that
+/// runs on. Keyed on six, the decoys share no chain with it.
+#[test]
+fn a_long_key_reaches_the_copy_that_runs_on() {
+    let phrase = b"fn decode_member_to(&mut self, input: &[u8], size: usize) -> Result<()>\n";
+    let mut input = phrase.to_vec();
+    for index in 0..200u32 {
+        // The phrase's first five bytes, then something else. Five, so that
+        // looking one byte ahead meets decoys too.
+        input.extend_from_slice(format!("fn de{index:04}#").as_bytes());
+    }
+    // Nothing before the second copy matches into it.
+    input.push(b'@');
+    let at = input.len();
+    input.extend_from_slice(phrase);
+    let options = EncodeOptions::new(16).with_lazy_matching(true);
+    assert!(super::walks_few(options));
+
+    let parsed_at = |long: bool| {
+        let pieces = match long {
+            true => super::parse_block(
+                &input,
+                0,
+                input.len(),
+                &mut super::Rar29LongMatchFinder::for_reach(input.len(), input.len()),
+                options,
+                None,
+            ),
+            false => super::parse_block(
+                &input,
+                0,
+                input.len(),
+                &mut Rar29MatchFinder::for_reach(input.len(), input.len()),
+                options,
+                None,
+            ),
+        }
+        .unwrap();
+        let mut pos = 0usize;
+        for token in pieces.into_iter().flat_map(|piece| piece.tokens) {
+            if pos == at {
+                return token;
+            }
+            pos += match token {
+                EncodeToken::Literal(_) => 1,
+                EncodeToken::Match { length, .. } => length as usize,
+            };
+        }
+        panic!("no token starts at the second copy");
+    };
+    assert!(
+        matches!(parsed_at(false), EncodeToken::Match { length, .. } if (length as usize) < 16),
+        "four-byte chains found the phrase"
+    );
+    let long = parsed_at(true);
+    assert!(
+        matches!(long, EncodeToken::Match { length, offset }
+            if length as usize == phrase.len() && offset as usize == at),
+        "{long:?}"
+    );
+
+    let packed = Unpack29Encoder::with_options(options)
+        .encode_member(&input)
+        .unwrap();
+    assert_eq!(super::unpack29_decode(&packed, input.len()).unwrap(), input);
+}
+
+/// The fast levels' parses, keyed on six bytes with near matches, code a
+/// member to the same bytes at any thread count, read whole or in segments.
+#[test]
+#[cfg(feature = "parallel")]
+fn long_key_parses_code_the_same_at_every_thread_count_and_cut() {
+    let mut input = mixed_member(700 * 1024);
+    input.extend(phrase_member(300 * 1024));
+    // Noise, for the blocks that look random.
+    let mut state = 0x1234_5678_u32;
+    input.extend((0..100 * 1024).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as u8
+    }));
+    let pool = crate::parallel::private_pool(8);
+    for options in [
+        EncodeOptions::new(8).with_skip_literal_runs(Some(16)),
+        EncodeOptions::new(16)
+            .with_lazy_matching(true)
+            .with_skip_literal_runs(Some(128)),
+    ] {
+        let options = options
+            .with_max_match_distance(64 * 1024)
+            .with_block_size(4096);
+        assert!(super::keys_long(options, input.len(), false));
+        let encode = |threads: Option<usize>| {
+            pool.install(|| {
+                let _cap = crate::parallel::ThreadCap::set(threads);
+                Unpack29Encoder::with_options(options)
+                    .encode_member(&input)
+                    .unwrap()
+            })
+        };
+        let one = encode(Some(1));
+        assert_eq!(super::unpack29_decode(&one, input.len()).unwrap(), input);
+        assert!(encode(Some(2)) == one, "two threads, {options:?}");
+        assert!(encode(None) == one, "eight threads, {options:?}");
+
+        let mut streamed = Vec::new();
+        let flow = super::unpack29_encode_literals_streamed(
+            &mut &input[..],
+            input.len(),
+            options,
+            None,
+            &mut |_| true,
+            &mut |block, _| {
+                streamed.extend_from_slice(block);
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+        assert_eq!(flow, std::ops::ControlFlow::Continue(()));
+        assert!(streamed == one, "streamed, {options:?}");
+    }
+}
+
+/// A parser keeps links for a reach and a batch, and a batch is megabytes at
+/// any thread count. A member of a few kilobytes used to have all of them
+/// cleared for it, which took longer than compressing it.
+#[test]
+fn a_small_member_keeps_links_for_its_own_length_and_parses_the_same() {
+    let input = mixed_member(5000);
+    let options = EncodeOptions::new(8).with_max_match_distance(4 * 1024 * 1024);
+    let block_size = 64 * 1024;
+    let batch = super::LzParser::batch_bytes(block_size);
+    assert!(batch > 16 * input.len());
+
+    let mut parser = super::LzParser::new(&input, 0, options, block_size, false);
+    assert_eq!(parser.finder.window(), input.len().next_power_of_two());
+    let tokens = parser.parse_blocks(&[input.len()]).unwrap();
+
+    // The links it would have kept are the same links: nothing in a member
+    // this short is far enough back to be overwritten either way.
+    let mut roomy = super::LzParser::new(&input, 0, options, block_size, false);
+    roomy.finder = super::ChainFinder::for_reach(
+        options.max_match_distance + batch,
+        options.max_match_distance,
+        false,
+    );
+    assert!(roomy.finder.window() > 16 * parser.finder.window());
+    assert_eq!(
+        format!("{:?}", roomy.parse_blocks(&[input.len()]).unwrap()),
+        format!("{tokens:?}")
+    );
+    assert!(tokens[0][0]
+        .tokens
+        .iter()
+        .any(|token| matches!(token, super::EncodeToken::Match { .. })));
+
+    // A member longer than a reach and a batch still gets both.
+    let long = vec![0u8; 3 * 64 * 1024];
+    let near = EncodeOptions::new(8).with_max_match_distance(64 * 1024);
+    let batch = super::LzParser::batch_bytes(4096);
+    let parser = super::LzParser::new(&long, 0, near, 4096, false);
+    assert_eq!(
+        parser.finder.window(),
+        (64 * 1024 + batch).min(long.len()).next_power_of_two()
+    );
+}
+
+/// A member's encode is charged its finder, a batch of tokens, a filtered copy
+/// of the member, its packed bytes and the best packed bytes before it, at
+/// every thread count the batch follows.
+#[test]
+#[cfg(feature = "parallel")]
+fn a_member_encode_is_charged_for_what_its_parser_holds() {
+    let block_size = 64 * 1024;
+    let pool = crate::parallel::private_pool(16);
+    for (len, reach, split) in [
+        (5000, 4 << 20, false),
+        (8 << 20, 4 << 20, false),
+        (8 << 20, 4 << 20, true),
+        (8 << 20, 128 << 10, true),
+    ] {
+        let input = vec![0u8; len];
+        let options = EncodeOptions::new(8)
+            .with_max_match_distance(reach)
+            .with_block_size(block_size)
+            .with_split_blocks(split);
+        for threads in [1, 4, 16] {
+            let (charge, finder, batch) = pool.install(|| {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                let parser = super::LzParser::new(&input, 0, options, block_size, false);
+                (
+                    super::member_encode_workspace(len, options),
+                    super::Rar29MatchFinder::bytes_for_reach(parser.finder.window(), reach),
+                    super::LzParser::batch_bytes(block_size).min(len),
+                )
+            });
+            // Cutting a block holds its tokens twice over for a moment.
+            let tokens =
+                batch * std::mem::size_of::<super::EncodeToken>() * (1 + usize::from(split));
+            let held = finder + (tokens + 3 * len) as u64;
+            assert!(charge >= held, "{len} {reach} {threads}: {charge} < {held}");
+        }
+    }
+}
+
+/// A batch of blocks is coded side by side, which only works because each
+/// block's table depends on its own tokens alone. The table before it still
+/// decides how the table is written, so each block has to be coded against its
+/// own predecessor's and not the one the batch started with.
+#[test]
+#[cfg(feature = "parallel")]
+fn a_batch_of_blocks_codes_as_it_does_one_block_at_a_time() {
+    let options = EncodeOptions::new(8).with_max_match_distance(1 << 20);
+    let tokens_of = |data: &[u8]| super::encode_tokens_with_progress(data, &[], options, None);
+    let sources = [
+        mixed_member(20_000),
+        mixed_member(24_000),
+        phrase_member(20_000),
+        phrase_member(16_000),
+        (0..20_000u32).map(|i| (i % 251) as u8).collect(),
+    ];
+    // Every block carries in repeat offsets, as cut pieces do: those its own
+    // tokens leave, so its recurring offsets code as repeats from the start
+    // and a table counted without the state would differ.
+    let states: Vec<super::EncoderMatchState> = sources
+        .iter()
+        .map(|data| {
+            let mut state = super::EncoderMatchState::default();
+            for token in tokens_of(data).unwrap() {
+                if let super::EncodeToken::Match { length, offset } = token {
+                    state.remember(length as usize, offset as usize);
+                }
+            }
+            state
+        })
+        .collect();
+    let blocks = || {
+        sources
+            .iter()
+            .enumerate()
+            .map(|(index, data)| super::BlockToCode {
+                tokens: tokens_of(data).unwrap(),
+                state: states[index],
+                counted: None,
+                // Filter records only count towards the table and are copied out.
+                filters: match index {
+                    2 => vec![vec![0x12, 0x34, 0x56]],
+                    _ => Vec::new(),
+                },
+                more_blocks_follow: true,
+            })
+            // The state decides this block's table: carried in, every match
+            // repeats the last one; without it the first needs its length and
+            // offset coded.
+            .chain(std::iter::once(super::BlockToCode {
+                tokens: std::iter::once(super::EncodeToken::Literal(b'x'))
+                    .chain(std::iter::repeat_n(
+                        super::EncodeToken::Match {
+                            length: 4,
+                            offset: 1,
+                        },
+                        50,
+                    ))
+                    .collect(),
+                state: {
+                    let mut state = super::EncoderMatchState::default();
+                    state.remember(4, 1);
+                    state
+                },
+                counted: None,
+                filters: Vec::new(),
+                more_blocks_follow: false,
+            }))
+            .collect::<Vec<_>>()
+    };
+    let mut start = [0; TABLE_COUNT];
+    super::code_block(
+        &tokens_of(&phrase_member(8_000)).unwrap(),
+        super::EncoderMatchState::default(),
+        &[],
+        true,
+        &mut start,
+    )
+    .unwrap();
+
+    let mut levels = start;
+    let one_at_a_time: Vec<Vec<u8>> = blocks()
+        .iter()
+        .map(|block| {
+            super::code_block(
+                &block.tokens,
+                block.state,
+                &block.filters,
+                block.more_blocks_follow,
+                &mut levels,
+            )
+            .unwrap()
+        })
+        .collect();
+    let after_all = levels;
+    // Some block must write its table as a delta, or the predecessor is never read.
+    assert!(one_at_a_time.iter().any(|packed| packed[0] & 0x40 != 0));
+
+    let pool = crate::parallel::private_pool(4);
+    for threads in [Some(1), None] {
+        let (packed, failure, levels) = pool.install(|| {
+            let _cap = crate::parallel::ThreadCap::set(threads);
+            assert_eq!(crate::parallel::may_nest(), threads.is_none());
+            let mut levels = start;
+            let (packed, failure) = super::code_blocks(blocks(), &mut levels);
+            (packed, failure, levels)
+        });
+        assert!(failure.is_none());
+        assert!(packed == one_at_a_time, "threads {threads:?}");
+        assert_eq!(levels, after_all);
+
+        // A block that cannot be coded stops the batch after those before it.
+        let (packed, failure, levels) = pool.install(|| {
+            let _cap = crate::parallel::ThreadCap::set(threads);
+            let mut broken = blocks();
+            broken[3].tokens[0] = super::EncodeToken::Match {
+                length: 1,
+                offset: 5,
+            };
+            let mut levels = start;
+            let (packed, failure) = super::code_blocks(broken, &mut levels);
+            (packed, failure, levels)
+        });
+        assert!(matches!(failure, Some(Error::InvalidData(_))));
+        assert!(packed[..] == one_at_a_time[..3], "threads {threads:?}");
+        let mut third = start;
+        for block in &blocks()[..3] {
+            super::code_block(
+                &block.tokens,
+                block.state,
+                &block.filters,
+                block.more_blocks_follow,
+                &mut third,
+            )
+            .unwrap();
+        }
+        assert_eq!(levels, third);
+    }
+}
+
+fn phrase_member(len: usize) -> Vec<u8> {
+    let phrases = [
+        &b"the model predicts each byte from the bytes before it, "[..],
+        b"an escape copies a long match the model would code slowly; ",
+        b"short words ",
+        b"and a run of spaces:                                         ",
+        b"or a line of dashes -------------------------------------\n",
+    ];
+    let mut state = 0x9e37_79b9_u32;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        match state % 5 {
+            0 => out.extend_from_slice(phrases[(state >> 8) as usize % phrases.len()]),
+            1 => out.extend_from_slice(&state.to_le_bytes()),
+            _ => {
+                for _ in 0..=state % 3 {
+                    out.push(b'a' + (state >> 3) as u8 % 26);
+                    state = state.rotate_left(7);
+                }
+                out.push(b' ');
+            }
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn ppmd_members_code_to_the_bytes_before_the_search_ran_ahead() {
+    let fixture = |name: &str| {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/rar15_40/ppmd")
+                .join(name),
+        )
+        .unwrap()
+    };
+    let text = phrase_member(1200 * 1024);
+    let mut packed = Vec::new();
+    for distance in [16 * 1024, 256 * 1024, 4 * 1024 * 1024] {
+        packed.push(super::unpack29_encode_ppmd(&text, distance).unwrap());
+    }
+    let one_thread = {
+        let _cap = crate::parallel::ThreadCap::set(Some(1));
+        super::unpack29_encode_ppmd(&text, 16 * 1024).unwrap()
+    };
+    assert_eq!(one_thread, packed[0]);
+    packed.push(super::unpack29_encode_ppmd_literals(&text).unwrap());
+    packed.push(
+        super::unpack29_encode_ppmd_with_filter(
+            &text,
+            crate::FilterSpec::whole(crate::FilterKind::Delta { channels: 2 }),
+            64 * 1024,
+        )
+        .unwrap(),
+    );
+    for name in [
+        "lorem_127k.txt",
+        "escape_64k.bin",
+        "binary_64k.bin",
+        "ppmd_lz_match.txt",
+    ] {
+        packed.push(super::unpack29_encode_ppmd(&fixture(name), 4 * 1024 * 1024).unwrap());
+    }
+    let mut chain = Unpack29Encoder::new();
+    for part in text.chunks(300 * 1024) {
+        packed.push(
+            chain
+                .encode_member_with_engine(part, super::ChainEngine::Ppmd, &[], &mut |_| true)
+                .unwrap(),
+        );
+    }
+    for member in &packed[..3] {
+        assert_eq!(super::unpack29_decode(member, text.len()).unwrap(), text);
+    }
+    let fingerprints: Vec<_> = packed
+        .iter()
+        .map(|member| packed_fingerprint(member))
+        .collect();
+    // Captured from master, where the search ran in step with the model.
+    assert_eq!(
+        fingerprints,
+        [
+            (228_677, 1_472_184_063),
+            (230_348, 1_494_863_526),
+            (231_226, 2_092_742_637),
+            (209_736, 3_414_149_300),
+            // Its eleven delta records are declared as the coder reaches each
+            // one now, not all before the first byte; that was 301,487 bytes.
+            (301_429, 2_669_515_988),
+            (13_268, 4_063_589_940),
+            (60, 1_624_776_514),
+            (67_188, 3_120_010_630),
+            (74, 4_256_341_906),
+            (57_718, 1_290_491_000),
+            (58_049, 3_776_985_692),
+            (57_229, 2_861_356_758),
+            (57_757, 2_262_218_879),
+        ]
+    );
+}
+
+#[test]
+fn a_member_read_in_segments_codes_to_the_in_memory_bytes() {
+    let input = mixed_member(600 * 1024);
+    let options = EncodeOptions::new(64)
+        .with_lazy_matching(true)
+        .with_max_match_distance(16 * 1024)
+        .with_block_size(4096);
+    let mut streamed = Vec::new();
+    let mut blocks = 0;
+    let flow = super::unpack29_encode_literals_streamed(
+        &mut &input[..],
+        input.len(),
+        options,
+        None,
+        &mut |_| true,
+        &mut |block, _| {
+            blocks += 1;
+            streamed.extend_from_slice(block);
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )
+    .unwrap();
+
+    assert_eq!(flow, std::ops::ControlFlow::Continue(()));
+    assert_eq!(blocks, input.len().div_ceil(4096));
+    assert_eq!(packed_fingerprint(&streamed), (146_951, 4_071_059_742));
+}
+
+#[test]
+fn a_streamed_member_stops_at_the_block_its_sink_refuses() {
+    let input = mixed_member(64 * 1024);
+    let options = EncodeOptions::new(8).with_block_size(4096);
+    let mut blocks = 0;
+    let flow = super::unpack29_encode_literals_streamed(
+        &mut &input[..],
+        input.len(),
+        options,
+        None,
+        &mut |_| true,
+        &mut |_, _| {
+            blocks += 1;
+            Ok(if blocks == 3 {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(flow, std::ops::ControlFlow::Break(()));
+    assert_eq!(blocks, 3);
+}
+
+#[test]
+fn a_ppmd_member_read_in_segments_codes_to_the_in_memory_bytes() {
+    let text = phrase_member(1200 * 1024);
+    for (escapes, fingerprint) in [
+        (Some(16 * 1024), (228_677, 1_472_184_063)),
+        (None, (209_736, 3_414_149_300)),
+    ] {
+        let mut streamed = Vec::new();
+        let mut writes = 0;
+        let flow = super::unpack29_encode_ppmd_streamed(
+            &mut &text[..],
+            text.len(),
+            escapes,
+            None,
+            &mut |_| true,
+            &mut |bytes, _| {
+                writes += 1;
+                streamed.extend_from_slice(bytes);
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(flow, std::ops::ControlFlow::Continue(()));
+        // The header, five segments and the end of the block.
+        assert_eq!(
+            writes, 7,
+            "the packed bytes were not written as they were coded"
+        );
+        assert_eq!(packed_fingerprint(&streamed), fingerprint);
+    }
+}
+
+fn stereo_member(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut phase = 0u32;
+    while out.len() < len {
+        phase = phase.wrapping_add(0x0123_4567);
+        let left = ((phase >> 20) as i16).wrapping_mul(3);
+        let right = left.wrapping_sub((phase >> 26) as i16);
+        out.extend_from_slice(&left.to_le_bytes());
+        out.extend_from_slice(&right.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn a_filtered_ppmd_member_read_in_segments_codes_to_the_in_memory_bytes() {
+    use crate::{FilterKind, FilterSpec};
+
+    let input = stereo_member(700 * 1024 + 6);
+    for (escapes, filter) in [
+        // 120,000-byte records, so most of them straddle a 256 KiB read.
+        (
+            Some(16 * 1024),
+            FilterSpec::whole(FilterKind::Delta { channels: 4 }),
+        ),
+        (
+            Some(16 * 1024),
+            FilterSpec::range(FilterKind::E8, 1000..600 * 1024),
+        ),
+        (None, FilterSpec::whole(FilterKind::Audio { channels: 2 })),
+    ] {
+        let mut streamed = Vec::new();
+        let mut writes = 0;
+        let flow = super::unpack29_encode_ppmd_streamed(
+            &mut &input[..],
+            input.len(),
+            escapes,
+            Some(filter.clone()),
+            &mut |_| true,
+            &mut |bytes, _| {
+                writes += 1;
+                streamed.extend_from_slice(bytes);
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+        let whole = super::unpack29_encode_ppmd_with_progress(
+            &input,
+            escapes.is_some(),
+            Some(filter.clone()),
+            escapes.unwrap_or(0),
+            super::PpmdModelSize::DEFAULT,
+            &mut |_| true,
+        )
+        .unwrap();
+
+        assert_eq!(flow, std::ops::ControlFlow::Continue(()));
+        assert!(writes > 3, "{filter:?}: written in {writes} pieces");
+        assert_eq!(streamed, whole, "{filter:?}");
+        assert_eq!(
+            unpack29_decode(&streamed, input.len()).unwrap(),
+            input,
+            "{filter:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_filtered_a_segment_at_a_time_codes_to_the_in_memory_bytes() {
+    use crate::{FilterKind, FilterSpec};
+
+    let input = stereo_member(1024 * 1024 + 6);
+    let options = EncodeOptions::new(16)
+        .with_max_match_distance(64 * 1024)
+        .with_block_size(16 * 1024);
+    let mut chosen = Vec::new();
+    let mut streamed = Vec::new();
+    let flow = super::unpack29_encode_literals_streamed(
+        &mut &input[..],
+        input.len(),
+        options,
+        Some(&mut |segment: &[u8], start: usize| {
+            // E8 on every other segment, so its file offset has to be the member's.
+            let kind = match chosen.len() % 2 {
+                0 => FilterKind::Delta { channels: 4 },
+                _ => FilterKind::E8,
+            };
+            chosen.push(FilterSpec::range(kind, start..start + segment.len()));
+            Ok(vec![FilterSpec::whole(kind)])
+        }),
+        &mut |_| true,
+        &mut |block, _| {
+            streamed.extend_from_slice(block);
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )
+    .unwrap();
+
+    assert_eq!(flow, std::ops::ControlFlow::Continue(()));
+    assert!(
+        chosen.len() > 2,
+        "the member was read in {} segments",
+        chosen.len()
+    );
+    let in_memory = Unpack29Encoder::with_options(options)
+        .encode_member_with_filters(&input, &chosen)
+        .unwrap();
+    assert_eq!(streamed, in_memory);
+    assert_eq!(unpack29_decode(&streamed, input.len()).unwrap(), input);
+}
+
+#[test]
+fn x86_filters_leave_operands_a_decoder_cannot_restore_unfiltered() {
+    use crate::{FilterKind, FilterSpec};
+    // Calls one byte forward. Once a member is 2^31 + 2^24 bytes in, no
+    // encoding of one decodes back.
+    let mut original = vec![0x90u8; 64];
+    for at in (0..56).step_by(8) {
+        original[at..at + 5].copy_from_slice(&[0xe8, 1, 0, 0, 0]);
+    }
+    let half = 1usize << 31;
+    let mut lost = original.clone();
+    crate::codec::filters::e8e9_encode(&mut lost, (half + (1 << 24)) as u32, false);
+    crate::codec::filters::e8e9_decode(&mut lost, (half + (1 << 24)) as u32, false);
+    assert_ne!(lost, original, "filtered there, the calls come back");
+    let mut cases = vec![
+        (half - 64, true),
+        // Its last opcodes are past 2^31.
+        (half - 32, false),
+        (half + (1 << 24), false),
+    ];
+    // Positions are taken mod 2^32, so the next 2 GiB filter again.
+    if let Ok(four) = usize::try_from(1u64 << 32) {
+        cases.push((four, true));
+    }
+    for (offset, filtered) in cases {
+        let mut data = original.clone();
+        let spec = FilterSpec::range(FilterKind::E8, offset..offset + original.len());
+        let records = super::filter_window(&mut data, offset, &[spec], None).unwrap();
+        assert_eq!(!records.is_empty(), filtered, "{offset:#x}");
+        if filtered {
+            assert_ne!(data, original, "{offset:#x}");
+            crate::codec::filters::e8e9_decode(&mut data, offset as u32, false);
+        }
+        assert_eq!(data, original, "{offset:#x}");
+    }
+}
+
+/// A chain keeps the PPMd model its first PPMd member starts, so the size is
+/// chosen there: whichever codes that member smallest, which every member
+/// after continues.
+#[test]
+fn a_chain_starts_its_ppmd_model_at_the_size_its_first_member_codes_smallest() {
+    use super::PpmdModelSize;
+    static SIZES: [PpmdModelSize; 3] = [
+        PpmdModelSize::DEFAULT,
+        PpmdModelSize {
+            order: 16,
+            memory_mb: 64,
+        },
+        PpmdModelSize {
+            order: 25,
+            memory_mb: 128,
+        },
+    ];
+    let members = [related_text_member(2, 3000), related_text_member(3, 3000)];
+    let alone: Vec<usize> = SIZES
+        .iter()
+        .map(|&size| {
+            super::unpack29_encode_ppmd_with_progress(
+                &members[0],
+                true,
+                None,
+                MAX_HISTORY,
+                size,
+                &mut |_| true,
+            )
+            .unwrap()
+            .len()
+        })
+        .collect();
+    let smallest = *alone.iter().min().unwrap();
+    let winner = SIZES[alone.iter().position(|&len| len == smallest).unwrap()];
+
+    let mut chain = Unpack29Encoder::with_options(EncodeOptions::default()).with_ppmd_sizes(&SIZES);
+    let mut decoder = super::Unpack29::new();
+    for (index, member) in members.iter().enumerate() {
+        let packed = chain
+            .encode_member_with_engine(member, ChainEngine::Ppmd, &[], &mut |_| true)
+            .unwrap();
+        if index == 0 {
+            assert_eq!(packed.len(), smallest);
+            // A reset, then the model's memory in megabytes less one.
+            assert_ne!(packed[0] & 0x20, 0);
+            assert_eq!(packed[1], winner.memory_mb - 1);
+        } else {
+            assert_eq!(packed[0] & 0x20, 0, "the second member restarted the model");
+        }
+        assert!(decoder.decode_member(&packed, member.len()).unwrap() == *member);
+    }
+}
+
+/// A PPMd block codes both ways from the same model and keeps the smaller,
+/// escapes on a tie, with the model the winner leaves behind.
+#[test]
+fn a_long_ppmd_member_codes_once_the_way_its_start_chooses() {
+    let size = super::PpmdModelSize::DEFAULT;
+    let sample = 65_536;
+    let coded = |data: &[u8], escapes: bool| {
+        super::encode_ppmd_block_with_model(data, escapes, None, 1 << 22, None, size, None)
+            .unwrap()
+            .0
+    };
+    // Each member's start and its whole disagree, so only a choice made from
+    // the start codes it the start's way.
+    let rare = phrase_member(sample);
+    let repeated = mixed_member(16_384).repeat(16);
+    let rare_first = [&rare[..], &repeated[..]].concat();
+    let repeated_first = [&repeated[..sample], &phrase_member(4 * sample)[..]].concat();
+    for (data, literals_start) in [(&rare_first, true), (&repeated_first, false)] {
+        let (start_escaped, start_literals) =
+            (coded(&data[..sample], true), coded(&data[..sample], false));
+        assert_eq!(start_literals.len() < start_escaped.len(), literals_start);
+        let (escaped, literals) = (coded(data, true), coded(data, false));
+        assert_eq!(
+            literals.len() < escaped.len(),
+            !literals_start,
+            "the whole member must disagree with its start"
+        );
+        let (packed, _) =
+            super::encode_ppmd_either_way_sampled(data, 1 << 22, None, size, sample, &mut |_| true)
+                .unwrap();
+        let chosen = if literals_start { literals } else { escaped };
+        assert!(
+            packed == chosen,
+            "coded as its whole chooses, not its start"
+        );
+        let decoded = super::Unpack29::new().decode_non_solid_member(&packed, data.len());
+        assert_eq!(&decoded.unwrap(), data);
+    }
+}
+
+#[test]
+fn a_ppmd_member_codes_with_escapes_or_as_literals_whichever_is_smaller() {
+    let size = super::PpmdModelSize::DEFAULT;
+    // Text that rarely repeats far back codes smaller as literals; a block
+    // repeated whole codes smaller with matches.
+    let rare = phrase_member(65_536);
+    let repeated = mixed_member(16_384).repeat(4);
+    let coded = |data: &[u8], escapes: bool| {
+        super::encode_ppmd_block_with_model(data, escapes, None, 1 << 22, None, size, None)
+            .unwrap()
+            .0
+    };
+    let mut winners = Vec::new();
+    for data in [&rare, &repeated] {
+        let (escaped, literals) = (coded(data, true), coded(data, false));
+        let (packed, _) =
+            super::encode_ppmd_either_way(data, 1 << 22, None, size, &mut |_| true).unwrap();
+        let literals_win = literals.len() < escaped.len();
+        assert_eq!(packed, if literals_win { literals } else { escaped });
+        winners.push(literals_win);
+    }
+    assert_eq!(winners, [true, false], "each case must exercise its side");
+
+    // A chain carries the winner's model on, and the reader agrees with it.
+    let members = [
+        phrase_member(98_304)[..65_536].to_vec(),
+        repeated.clone(),
+        phrase_member(98_304)[32_768..].to_vec(),
+    ];
+    // The chain's own engine trial codes both ways; forced PPMd, which a
+    // streamed member must match, keeps escapes.
+    let mut encoder = super::Unpack29Encoder::new();
+    let packed: Vec<Vec<u8>> = members
+        .iter()
+        .map(|member| {
+            let (packed, model) = encoder
+                .encode_ppmd_member(member, true, &mut |_| true)
+                .unwrap();
+            encoder.ppmd = Some(model);
+            encoder.remember(member);
+            packed
+        })
+        .collect();
+    let forced = super::Unpack29Encoder::new()
+        .encode_member_with_engine(&members[0], super::ChainEngine::Ppmd, &[], &mut |_| true)
+        .unwrap();
+    assert_eq!(forced, coded(&members[0], true));
+    // The first member starts the model and codes as literals here.
+    assert_eq!(packed[0].len(), coded(&members[0], false).len());
+    let mut decoder = super::Unpack29::new();
+    for (index, (member, packed)) in members.iter().zip(&packed).enumerate() {
+        let decoded = match index {
+            0 => decoder.decode_non_solid_member(packed, member.len()),
+            _ => decoder.decode_member(packed, member.len()),
+        };
+        assert_eq!(&decoded.unwrap(), member, "member {index}");
+    }
+}
+
+/// Three-byte words from a small vocabulary, each followed by a byte of
+/// noise, so the words repeat close by while no four bytes do.
+fn three_byte_words(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let words: Vec<[u8; 3]> = (0..32)
+        .map(|_| {
+            let bits = next();
+            [bits as u8, (bits >> 8) as u8, (bits >> 16) as u8]
+        })
+        .collect();
+    let mut out = Vec::with_capacity(len + 4);
+    while out.len() < len {
+        out.extend_from_slice(&words[next() as usize % words.len()]);
+        out.push(next() as u8);
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn the_lazy_parse_takes_three_byte_matches_when_asked() {
+    let input = three_byte_words(64 * 1024);
+    let options = EncodeOptions::new(64)
+        .with_lazy_matching(true)
+        .with_block_size(16 * 1024);
+    let without = Unpack29Encoder::with_options(options)
+        .encode_member(&input)
+        .unwrap();
+    let with = Unpack29Encoder::with_options(options.with_near_matches(true))
+        .encode_member(&input)
+        .unwrap();
+    assert_eq!(super::unpack29_decode(&with, input.len()).unwrap(), input);
+    assert!(
+        with.len() * 10 < without.len() * 9,
+        "{} with near matches against {} without",
+        with.len(),
+        without.len()
+    );
+    // A greedy parse ignores the option.
+    let greedy = EncodeOptions::new(64).with_block_size(16 * 1024);
+    assert_eq!(
+        Unpack29Encoder::with_options(greedy.with_near_matches(true))
+            .encode_member(&input)
+            .unwrap(),
+        Unpack29Encoder::with_options(greedy)
+            .encode_member(&input)
+            .unwrap()
+    );
+}
+
+#[test]
+fn skipping_literal_runs_still_finds_a_repeat_in_noise() {
+    // The same 48 KiB of noise twice: nothing to find for 48 KiB, then one
+    // long repeat, which a parse skipping ahead has to land in.
+    let once = noise(0x9e37_79b9, 48 * 1024);
+    let input = [once.as_slice(), once.as_slice()].concat();
+    let options = EncodeOptions::new(8).with_block_size(16 * 1024);
+    let every = Unpack29Encoder::with_options(options)
+        .encode_member(&input)
+        .unwrap();
+    let skipping = Unpack29Encoder::with_options(options.with_skip_literal_runs(Some(16)))
+        .encode_member(&input)
+        .unwrap();
+    assert_eq!(
+        super::unpack29_decode(&skipping, input.len()).unwrap(),
+        input
+    );
+    assert!(
+        skipping.len() <= every.len() + 64,
+        "{} skipping against {} looking everywhere",
+        skipping.len(),
+        every.len()
+    );
+    assert!(skipping.len() < once.len() + once.len() / 20);
+    // Data that does not look random is parsed at every byte either way.
+    let words = three_byte_words(64 * 1024);
+    assert_eq!(
+        Unpack29Encoder::with_options(options.with_skip_literal_runs(Some(1)))
+            .encode_member(&words)
+            .unwrap(),
+        Unpack29Encoder::with_options(options)
+            .encode_member(&words)
+            .unwrap()
+    );
+}
+
+#[test]
+fn the_bit_writer_packs_bits_in_the_order_written() {
+    let mut state = 0x1234_5678u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let mut bits = BitWriter::default();
+    let mut expected: Vec<bool> = Vec::new();
+    for _ in 0..4096 {
+        let count = (next() % 33) as u8;
+        let value = next();
+        bits.write_bits(value, count);
+        expected.extend((0..count).rev().map(|bit| value >> bit & 1 != 0));
+        if next() % 7 == 0 {
+            let bit = next() & 1 != 0;
+            bits.write_bit(bit);
+            expected.push(bit);
+        }
+    }
+    let packed = bits.finish();
+    assert_eq!(packed.len(), expected.len().div_ceil(8));
+    let mut unpacked: Vec<bool> = packed
+        .iter()
+        .flat_map(|&byte| (0..8).rev().map(move |bit| byte >> bit & 1 != 0))
+        .collect();
+    // The last byte is padded with zeroes.
+    assert!(unpacked[expected.len()..].iter().all(|&bit| !bit));
+    unpacked.truncate(expected.len());
+    assert_eq!(unpacked, expected);
 }

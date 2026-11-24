@@ -65,9 +65,12 @@ pub(crate) struct ReadOptionsArgs {
     /// Source encoding for legacy names without Unicode (e.g. cp850)
     #[arg(long, value_name = "ENCODING")]
     pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
-    /// Maximum RAR 5 member size to decode in memory; larger ones stream (e.g. 512m, 1g)
+    /// Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub rar50_buffered_decode_limit: Option<usize>,
+    /// Threads decoding one streamed RAR5/7 member's blocks; 0 decodes serially (default: up to 8)
+    #[arg(long, value_name = "N")]
+    pub rar50_decode_workers: Option<usize>,
     /// Maximum declared RAR5/7 dictionary size (not total memory)
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub rar50_dictionary_size_limit: Option<usize>,
@@ -95,6 +98,14 @@ pub(crate) struct ReadOptionsArgs {
     /// Maximum workspace per RAR5 scratch filter
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string, requires = "rar50_scratch_dir")]
     pub rar50_filter_memory_limit: Option<usize>,
+    /// Run RAR 3 VM filter programs other than the six standard ones. Off by
+    /// default: they are arbitrary bytecode from the archive and can use a lot
+    /// of CPU time. Enable only for archives you trust.
+    #[arg(long)]
+    pub allow_rar3_vm: bool,
+    /// Read past damage instead of refusing it: set by `x --keep-broken`.
+    #[arg(skip)]
+    pub salvage: bool,
 }
 
 impl ReadOptionsArgs {
@@ -127,9 +138,24 @@ impl ReadOptionsArgs {
             self.rar50_dictionary_size_limit.map(|value| value as u64);
         options.rar50_buffered_decode_limit =
             self.rar50_buffered_decode_limit.map(|value| value as u64);
+        options.rar50_decode_workers = self.rar50_decode_workers;
         options.rar50_scratch = scratch;
+        options.allow_rar3_vm_programs = self.allow_rar3_vm;
         options
+            .with_salvage(self.salvage)
+            .with_member_error_handler(&stop_at_damaged_member)
     }
+}
+
+/// With a member error handler set, the library reads an archive cut short
+/// inside a member up to that member, so `info`, `test` and `x` can still list
+/// and read what is before it. This one stops at the first damaged member, as
+/// no handler would; `test` and `x` swap in one that carries on.
+fn stop_at_damaged_member(
+    _: &rars::ArchiveMember,
+    _: &rars::Error,
+) -> rars::Result<rars::ExtractionErrorAction> {
+    Ok(rars::ExtractionErrorAction::Abort)
 }
 
 #[derive(Args)]
@@ -166,6 +192,15 @@ pub(crate) struct ExtractArgs {
     /// Behaviour when an extracted file already exists on disk
     #[arg(long, value_enum, default_value_t = OverwriteCli::Never)]
     pub overwrite: OverwriteCli,
+    /// Write each file at its destination instead of staging it; a failed member leaves a partial file
+    #[arg(long)]
+    pub in_place: bool,
+    /// Keep a damaged member's file with what could be read of it, like unrar -kb; implies --in-place
+    #[arg(long)]
+    pub keep_broken: bool,
+    /// Write every file straight into the output directory under its base name, creating no directories
+    #[arg(long)]
+    pub flatten: bool,
     /// Archive (and optional sibling parts) followed by an output directory
     #[arg(value_name = "PATH", required = true, num_args = 2..)]
     pub paths: Vec<std::path::PathBuf>,
@@ -201,7 +236,10 @@ pub(crate) struct AddArgs {
     /// time and memory to search.
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub dict_size: Option<usize>,
-    /// Maximum total compression working memory (default: 256m)
+    /// Maximum total compression working memory (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)
+    ///
+    /// Raising it lets more work run at once and never changes the archive.
+    /// Below 256m it also plans smaller jobs, which can.
     ///
     /// Left unset rather than defaulted here, so a volume set below RAR 5, which
     /// is still built in memory, can tell an explicit request from a default and
@@ -223,6 +261,9 @@ pub(crate) struct AddArgs {
     /// Emit a quick-open service block (RAR 5+ only)
     #[arg(long = "quick-open")]
     pub quick_open: bool,
+    /// Store a BLAKE2sp hash of each file beside its CRC32 (RAR 5+ only)
+    #[arg(long)]
+    pub blake2sp: bool,
     /// Archive-level comment
     #[arg(long, value_name = "TEXT")]
     pub comment: Option<String>,
@@ -327,6 +368,8 @@ impl TargetFormat {
 pub(crate) enum OverwriteCli {
     Never,
     Always,
+    /// Write beside an existing file as name(N).ext
+    Rename,
 }
 
 impl From<OverwriteCli> for crate::output::OverwritePolicy {
@@ -334,6 +377,7 @@ impl From<OverwriteCli> for crate::output::OverwritePolicy {
         match value {
             OverwriteCli::Never => Self::Never,
             OverwriteCli::Always => Self::Always,
+            OverwriteCli::Rename => Self::Rename,
         }
     }
 }
@@ -397,6 +441,7 @@ mod tests {
     fn reader_policy_forwards_all_limits_and_optional_password_without_loss() {
         let args = ReadOptionsArgs {
             rar50_buffered_decode_limit: Some(0),
+            rar50_decode_workers: Some(3),
             rar50_dictionary_size_limit: Some(11),
             max_member_output_bytes: Some(12),
             max_total_output_bytes: Some(13),
@@ -405,12 +450,14 @@ mod tests {
             max_header_bytes: Some(16),
             rar50_scratch_dir: Some("scratch".into()),
             rar50_scratch_bytes: Some(17),
+            allow_rar3_vm: true,
             ..Default::default()
         };
         let scratch = args.scratch().unwrap();
         let options = args.options(Some(b""), Some(&scratch));
         assert_eq!(options.password, Some(b"".as_slice()));
         assert_eq!(options.rar50_buffered_decode_limit, Some(0));
+        assert_eq!(options.rar50_decode_workers, Some(3));
         assert_eq!(options.rar50_dictionary_size_limit, Some(11));
         assert_eq!(options.max_member_output_bytes, Some(12));
         assert_eq!(options.max_total_output_bytes, Some(13));
@@ -418,7 +465,9 @@ mod tests {
         assert_eq!(options.max_header_count, Some(15));
         assert_eq!(options.max_header_bytes, Some(16));
         assert!(std::ptr::eq(options.rar50_scratch.unwrap(), &scratch));
+        assert!(options.allow_rar3_vm_programs);
         let defaults = ReadOptionsArgs::default();
+        assert!(!defaults.options(None, None).allow_rar3_vm_programs);
         assert!(defaults.scratch().is_none());
         assert!(defaults.options(None, None).password.is_none());
         assert!(defaults.options(None, None).rar50_scratch.is_none());

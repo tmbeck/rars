@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
 use rars::rar50::{Archive, ArchiveEntry, Rar50Writer, WriterOptions};
 use rars::{ArchiveReadOptions, ArchiveVersion, Builder, EntrySource, FeatureSet, WriterResources};
-use std::hint::black_box;
+use std::{cell::OnceCell, hint::black_box};
 
 const MEMBER_COUNT: usize = 8;
 const MEMBER_SIZE: usize = 64 * 1024;
@@ -159,9 +159,10 @@ fn bench_parallel_compression(c: &mut Criterion) {
 
 fn bench_parallel_extraction(c: &mut Criterion) {
     let fixture = ArchiveFixture::new(MEMBER_COUNT, MEMBER_SIZE);
-    let archive_bytes = write_rar50_archive(&fixture);
-    let archive = Archive::parse(&archive_bytes).expect("benchmark archive should parse");
-    extract_rar50_archive(&archive);
+    // Written, parsed and checked when a case first runs, so a filtered run
+    // of another case (nextest runs each in its own process) skips it.
+    let archive_bytes = OnceCell::new();
+    let archive = OnceCell::new();
 
     let mut group = c.benchmark_group("parallel_rar50_extraction");
     group.throughput(Throughput::Bytes(fixture.total_unpacked_size()));
@@ -172,15 +173,81 @@ fn bench_parallel_extraction(c: &mut Criterion) {
             BenchmarkId::from_parameter(thread_label(threads)),
             &threads,
             |b, _| {
+                let archive = archive.get_or_init(|| {
+                    let bytes = archive_bytes.get_or_init(|| write_rar50_archive(&fixture));
+                    let archive = Archive::parse(bytes).expect("benchmark archive should parse");
+                    extract_rar50_archive(&archive);
+                    archive
+                });
                 b.iter(|| {
                     pool.install(|| {
-                        extract_rar50_archive(black_box(&archive));
+                        extract_rar50_archive(black_box(archive));
                     });
                 });
             },
         );
     }
 
+    group.finish();
+}
+
+#[cfg(not(feature = "encryption"))]
+fn bench_parallel_encrypted_open(_: &mut Criterion) {}
+
+#[cfg(feature = "encryption")]
+fn bench_parallel_encrypted_open(c: &mut Criterion) {
+    // A write shares one salt across its members, so splice 200 one-member
+    // writes together to make opening derive one key per member. Building it
+    // derives 200 keys too, so it waits until a case of this group runs.
+    let build = || {
+        let single = |index: u32| {
+            let mut builder = Builder::new(ArchiveVersion::Rar50)
+                .store(true)
+                .password(Some(b"password".to_vec()));
+            builder
+                .add_bytes(
+                    format!("file-{index:03}.bin").into_bytes(),
+                    payload(4096, index),
+                    None,
+                    None,
+                )
+                .unwrap();
+            builder.to_bytes().unwrap()
+        };
+        let span = |bytes: &[u8]| {
+            let archive = Archive::parse(bytes).unwrap();
+            let file = archive.files().next().unwrap();
+            file.block.offset..file.block.data_range.end
+        };
+        let first = single(0);
+        let end = span(&first).end;
+        let mut archive_bytes = first[..end].to_vec();
+        for index in 1..200 {
+            let part = single(index);
+            archive_bytes.extend_from_slice(&part[span(&part)]);
+        }
+        archive_bytes.extend_from_slice(&first[end..]);
+        archive_bytes
+    };
+    let archive_bytes = OnceCell::new();
+    let options = ArchiveReadOptions::with_password(b"password");
+
+    let mut group = c.benchmark_group("parallel_rar50_encrypted_open");
+    for threads in thread_counts() {
+        let pool = thread_pool(threads);
+        group.bench_with_input(
+            BenchmarkId::from_parameter(thread_label(threads)),
+            &threads,
+            |b, _| {
+                let archive_bytes = archive_bytes.get_or_init(build);
+                b.iter(|| {
+                    pool.install(|| {
+                        black_box(Archive::parse_with_options(archive_bytes, options).unwrap())
+                    })
+                });
+            },
+        );
+    }
     group.finish();
 }
 
@@ -238,9 +305,42 @@ fn bench_candidate_pricing(c: &mut Criterion) {
     group.finish();
 }
 
+// A stored member keeps the time on recovery parity rather than compression.
+fn bench_parallel_recovery_record(c: &mut Criterion) {
+    const SIZE: usize = 64 * 1024 * 1024;
+    let resources = WriterResources::new(1024 * 1024 * 1024);
+    let mut group = c.benchmark_group("parallel_rar50_recovery_record");
+    group.throughput(Throughput::Bytes(SIZE as u64));
+    for percent in [0, 1, 5] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .recovery_percent((percent != 0).then_some(percent));
+        builder
+            .add_bytes(b"body.bin".to_vec(), payload(SIZE, 7), None, None)
+            .expect("benchmark member should be accepted");
+        for threads in thread_counts() {
+            let pool = thread_pool(threads);
+            group.bench_with_input(
+                BenchmarkId::new(format!("{percent}_percent"), thread_label(threads)),
+                &threads,
+                |b, _| {
+                    b.iter(|| {
+                        pool.install(|| {
+                            builder
+                                .write_to(&mut std::io::sink(), &resources, None)
+                                .expect("benchmark archive writing should succeed");
+                        });
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default().sample_size(10);
-    targets = bench_parallel_compression, bench_parallel_extraction, bench_candidate_pricing, bench_setup
+    targets = bench_parallel_compression, bench_parallel_extraction, bench_parallel_encrypted_open, bench_parallel_recovery_record, bench_candidate_pricing, bench_setup
 );
 criterion_main!(benches);

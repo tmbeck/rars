@@ -1,7 +1,7 @@
 use super::*;
 use crate::codec::workspace::RefusingBudget;
 
-// Original eager policy, independent of the new batching helpers.
+// The eager policy, independent of the batching helpers.
 fn eager<B: Budget>(state: &mut Reader20State<B>) {
     let drain = state.output.len().saturating_sub(MAX_HISTORY);
     state.output.discard_prefix(drain);
@@ -256,7 +256,7 @@ fn bounded_growth_refusals_and_failure_prefixes_are_unchanged() {
 
 #[cfg(feature = "write")]
 #[test]
-fn solid_members_survive_deferred_history_checkpoints_and_sink_failure() {
+fn solid_members_survive_deferred_history_checkpoints_until_a_sink_failure() {
     struct Fail;
     impl Write for Fail {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -291,6 +291,8 @@ fn solid_members_survive_deferred_history_checkpoints_and_sink_failure() {
             for (index, (data, packed)) in frames.iter().enumerate() {
                 for state in [&mut actual, &mut expected] {
                     if streaming && index == 4 {
+                        // A refused write stops the member at its first
+                        // chunk. Extraction then gives up on the solid chain.
                         let before = state.current_pos();
                         assert!(state
                             .decode_member_from_reader(
@@ -299,7 +301,7 @@ fn solid_members_survive_deferred_history_checkpoints_and_sink_failure() {
                                 &mut Fail
                             )
                             .is_err());
-                        assert_eq!(state.current_pos(), before + data.len());
+                        assert_eq!(state.current_pos(), before + STREAM_CHUNK);
                     } else if streaming {
                         let mut out = Vec::new();
                         state
@@ -314,11 +316,7 @@ fn solid_members_survive_deferred_history_checkpoints_and_sink_failure() {
                     }
                 }
                 if streaming && index == 4 {
-                    actual = actual.try_clone().unwrap();
-                    if !B::LIMITED {
-                        assert_eq!(actual.output.len(), MAX_HISTORY);
-                    }
-                    continue;
+                    break;
                 }
                 eager(&mut expected);
                 assert_window(&actual, &expected);

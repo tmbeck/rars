@@ -172,6 +172,66 @@ fn preserving_builder_keeps_rar20_unpacker_26() {
     assert_eq!(output.read_member_at(0, None).unwrap().unwrap(), payload);
 }
 
+#[cfg(feature = "encryption")]
+#[test]
+fn rar29_comment_and_header_encryption_rewrite_as_rar29() {
+    for header_encryption in [false, true] {
+        let password = header_encryption.then(|| b"secret".to_vec());
+        let mut builder = Builder::new(ArchiveVersion::Rar29)
+            .store(true)
+            .password(password.clone())
+            .header_encryption(header_encryption)
+            .comment(Some(b"archive note".to_vec()));
+        builder
+            .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+        let source = ArchiveReader::read_owned_with_options(
+            builder.to_bytes().unwrap(),
+            rars::ArchiveReadOptions::with_optional_password(password.as_deref()),
+        )
+        .unwrap();
+        assert!(source.rewrite_preservation_issues().is_empty());
+
+        let mut preserving = source
+            .preserving_builder(password.as_deref())
+            .unwrap()
+            .comment(Some(b"archive note".to_vec()));
+        assert_eq!(
+            preserving.format(),
+            ArchiveVersion::Rar29,
+            "hp={header_encryption}"
+        );
+        preserving
+            .add_bytes(b"added".to_vec(), b"more".to_vec(), None, None)
+            .unwrap();
+        let output = ArchiveReader::read_owned_with_options(
+            preserving.to_bytes().unwrap(),
+            rars::ArchiveReadOptions::with_optional_password(password.as_deref()),
+        )
+        .unwrap();
+        let raw = output.as_rar15_40().unwrap();
+        let Some(rars::rar15_40::Block::NewSub(cmt)) = raw.blocks.first() else {
+            panic!(
+                "hp={header_encryption}: CMT must lead, found {:?}",
+                raw.blocks.first()
+            );
+        };
+        assert_eq!(cmt.file.name, b"CMT");
+        assert_eq!(cmt.file.salt.is_some(), header_encryption);
+        assert_eq!(
+            output.comment(password.as_deref()).unwrap(),
+            Some(b"archive note".to_vec())
+        );
+        assert_eq!(
+            output
+                .read_member(b"added", password.as_deref())
+                .unwrap()
+                .unwrap(),
+            b"more"
+        );
+    }
+}
+
 #[test]
 fn retained_legacy_comment_metadata_requires_the_comment_to_be_copied() {
     let mut builder = Builder::new(ArchiveVersion::Rar30)
@@ -190,7 +250,7 @@ fn retained_legacy_comment_metadata_requires_the_comment_to_be_copied() {
     assert!(matches!(
         preserving.to_bytes(),
         Err(rars::Error::InvalidArgument(
-            "retained archive comment metadata requires a RAR3/4 archive comment"
+            "retained archive comment metadata requires a CMT archive comment"
         ))
     ));
     let output = ArchiveReader::read_owned(
@@ -207,6 +267,7 @@ fn retained_legacy_comment_metadata_requires_the_comment_to_be_copied() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn preserving_builder_requires_password_for_encrypted_legacy_archive_comment() {
     let mut builder = Builder::new(ArchiveVersion::Rar30)
         .store(true)
@@ -283,6 +344,7 @@ fn preserving_builder_keeps_rar7_compression_version() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn preserving_builder_requires_password_for_encrypted_legacy_members() {
     for version in [
         ArchiveVersion::Rar14,
@@ -333,7 +395,8 @@ fn preserving_builder_refuses_an_sfx_prefix_it_cannot_preserve() {
     let source = ArchiveReader::read_owned(prefixed).unwrap();
     assert!(source
         .rewrite_preservation_issues()
-        .contains(&"SFX executable prefix".to_string()));
+        .iter()
+        .any(|issue| issue == "SFX executable prefix"));
     assert!(matches!(
         source.preserving_builder(None),
         Err(rars::Error::InvalidArgument(
@@ -571,6 +634,7 @@ fn preservation_preflight_refuses_metadata_it_cannot_rewrite() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn preservation_preflight_checks_derived_service_and_locator_consistency() {
     use rars::{rar50, Archive};
 
@@ -635,8 +699,10 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn preservation_preflight_checks_every_derived_service_field() {
-    use rars::{rar50, Archive, FileTimes, FileTimestamp};
+    use rars::rar50::{self, RecordTime, TimeRecord};
+    use rars::Archive;
 
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -673,12 +739,12 @@ fn preservation_preflight_checks_every_derived_service_field() {
     check(q, |service| service.encrypted = true);
     check(q, |service| service.mtime = Some(1));
     check(q, |service| {
-        service.file_times = Some(FileTimes {
-            modified: Some(FileTimestamp::Unix {
+        service.file_times = Some(TimeRecord {
+            modified: Some(RecordTime::Unix {
                 seconds: 1,
                 nanoseconds: 0,
             }),
-            ..FileTimes::default()
+            ..TimeRecord::default()
         });
     });
     check(q, |service| service.file_flags |= 8);
@@ -704,7 +770,8 @@ fn preservation_preflight_checks_every_derived_service_field() {
 
 #[test]
 fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
-    use rars::{rar50, Archive, FileTimes, FileTimestamp};
+    use rars::rar50::{self, RecordTime, TimeRecord};
+    use rars::Archive;
 
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -739,12 +806,12 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
     check(|service| service.name = b"OTHER".to_vec());
     check(|service| service.mtime = Some(1));
     check(|service| {
-        service.file_times = Some(FileTimes {
-            modified: Some(FileTimestamp::Unix {
+        service.file_times = Some(TimeRecord {
+            modified: Some(RecordTime::Unix {
                 seconds: 1,
                 nanoseconds: 0,
             }),
-            ..FileTimes::default()
+            ..TimeRecord::default()
         });
     });
     check(|service| service.file_flags |= 8);
@@ -778,7 +845,7 @@ fn legacy_rewrite_helpers_leave_regular_files_without_link_or_modern_metadata() 
     assert_eq!(archive.member_comment_encryption(), [false]);
     assert_eq!(archive.legacy_symlink_targets(None).unwrap(), [None]);
     let member = archive.members().next().unwrap();
-    assert!(member.file_times().unwrap().is_none());
+    assert_eq!(member.times().unwrap().created, None);
     assert!(member.unix_symlink().is_none());
 }
 
@@ -810,6 +877,7 @@ fn link_target_scan_skips_corrupt_regular_payloads_in_every_family() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn preserving_builder_retains_encrypted_rar5_archive_comment_settings() {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -846,7 +914,7 @@ fn preserving_builder_retains_encrypted_rar5_archive_comment_settings() {
 fn preservation_preflight_refuses_volume_layout() {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
-        .volume_size(Some(64));
+        .volume_size(Some(512));
     builder
         .add_bytes(b"file".to_vec(), vec![42; 1024], None, None)
         .unwrap();
@@ -861,6 +929,7 @@ fn preservation_preflight_refuses_volume_layout() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn mixed_data_and_comment_encryption_are_independent() {
     for solid in [false, true] {
         let mut builder = Builder::new(ArchiveVersion::Rar50)
@@ -900,6 +969,7 @@ fn mixed_data_and_comment_encryption_are_independent() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn metadata_lock_indexes_and_recovery_are_retained_and_regenerated() {
     use rars::rar50::{
         ArchiveEntry, ArchiveMetadataEntry, MainExtraRecord, Rar50Writer, WriterOptions,

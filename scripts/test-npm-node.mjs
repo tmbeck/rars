@@ -5,9 +5,11 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const sources = new URL("../npm-src/", import.meta.url);
+// The built engine, whose volume naming the stub below forwards to.
+const builtWasm = new URL("../npm/node/wasm/rars_wasm.js", import.meta.url);
 const temporary = await mkdtemp(path.join(os.tmpdir(), "rars-node-adapters-"));
 
 async function stageNodeAdapter(directory, worker) {
@@ -59,6 +61,8 @@ try {
   // The stub supplies one distinct byte per volume. Only the codec is replaced:
   // the public API, worker engine, path planning and writes are production code.
   await writeFile(path.join(node, "wasm", "rars_wasm.js"), `
+    // Volume names come from the core, through the built engine.
+    exports.volumeNames = require(${JSON.stringify(fileURLToPath(builtWasm))}).volumeNames;
     exports.RarBuilder = class {
       constructor(options) { this.total = options.volumeSize; }
       addBytes() {}
@@ -70,8 +74,8 @@ try {
 
   async function writeVolumes(directory, firstName, total, format = "rar29") {
     await mkdir(directory, { recursive: true });
-    return new RarWriter({ format, level: 0 }).add("file.txt", "data")
-      .writeVolumesTo(path.join(directory, firstName), total);
+    return new RarWriter({ version: format, level: 0, volumeSize: total }).add("file.txt", "data")
+      .writeTo(path.join(directory, firstName));
   }
 
   for (const firstName of ["archive", "archive.rar"]) {
@@ -82,14 +86,33 @@ try {
     for (const [index, file] of actual.entries()) assert.deepEqual(await readFile(file), Buffer.of(index));
   }
 
+  // RAR follows the case of the first extension, and unrar looks only for that name.
+  // Directories are numbered, as names differing only in case are one directory on macOS.
+  const cases = [["archive.RAR", "R"], ["archive.Rar", "R"], ["archive.rAR", "r"]];
+  for (const [index, [firstName, later]] of cases.entries()) {
+    const directory = path.join(temporary, `legacy-case-${index}`);
+    const actual = await writeVolumes(directory, firstName, 3);
+    assert.deepEqual(actual, [firstName, `archive.${later}00`, `archive.${later}01`].map((name) => path.join(directory, name)));
+  }
+  {
+    const directory = path.join(temporary, "rar50-upper");
+    const actual = await writeVolumes(directory, "archive.RAR", 2, "rar50");
+    assert.deepEqual(actual, [1, 2].map((index) => path.join(directory, `archive.part0${index}.RAR`)));
+  }
+
+  // RAR 4 rolls .r99 on to .s00, and so on up to .z99.
   const maximum = path.join(temporary, "legacy-maximum");
-  const paths = await writeVolumes(maximum, "archive.rar", 101);
-  assert.equal(paths.at(-1), path.join(maximum, "archive.r99"));
-  assert.equal((await readdir(maximum)).length, 101);
-  assert.deepEqual(await readFile(paths.at(-1)), Buffer.of(100));
+  const paths = await writeVolumes(maximum, "archive.rar", 901);
+  assert.equal(paths[100], path.join(maximum, "archive.r99"));
+  assert.equal(paths[101], path.join(maximum, "archive.s00"));
+  assert.equal(paths.at(-1), path.join(maximum, "archive.z99"));
+  assert.equal((await readdir(maximum)).length, 901);
+  assert.deepEqual(await readFile(paths.at(-1)), Buffer.of(900));
+  assert.equal((await writeVolumes(path.join(temporary, "legacy-upper"), "archive.RAR", 102)).at(-1),
+    path.join(temporary, "legacy-upper", "archive.S00"));
 
   for (const [caseIndex, [firstName, total, message]] of [
-    ["archive.rar", 102, /\.r00 through \.r99/],
+    ["archive.rar", 902, /run out after \.z99/],
     ["archive.r00", 3, /paths must be distinct/],
     ["archive.R00", 3, /paths must be distinct/],
   ].entries()) {
@@ -112,8 +135,8 @@ try {
     assert.deepEqual(actual, [1, 2, 3].map((index) => path.join(directory, `archive.part0${index}.rar`)));
     for (const [index, file] of actual.entries()) assert.deepEqual(await readFile(file), Buffer.of(index));
   }
-  await assert.rejects(new RarWriter({ format: "rar29", level: 0 }).add("file.txt", "data")
-    .writeVolumesTo("", 1), (error) => error.code === "INVALID_OPTION" && /needs a file name/.test(error.message));
+  await assert.rejects(new RarWriter({ version: "rar29", level: 0, volumeSize: 1 }).add("file.txt", "data")
+    .writeTo(""), (error) => error.code === "INVALID_OPTION" && /needs a file name/.test(error.message));
   console.log("npm production Node volume naming, output and preservation checks passed");
 } finally {
   await rm(temporary, { recursive: true, force: true });

@@ -2,19 +2,24 @@
 
 mod canonical;
 pub(crate) mod fast;
-pub(crate) mod filters;
+pub mod filters;
 #[cfg(any(test, feature = "write"))]
 mod huffman;
 #[cfg(any(test, feature = "write"))]
 mod match_finder;
 #[cfg(feature = "write")]
-mod packed_chain;
+pub(crate) mod packed_chain;
+pub(crate) mod packed_window;
 mod ppmd;
 pub mod rar13;
 pub mod rar20;
 pub mod rar29;
 pub mod rar50;
+// Public only to the fuzz targets, which drive the interpreter directly.
+#[cfg(fuzzing)]
 pub mod rarvm;
+#[cfg(not(fuzzing))]
+pub(crate) mod rarvm;
 pub(crate) mod workspace;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -25,6 +30,14 @@ pub enum Error {
     InvalidData(&'static str),
     NeedMoreInput,
     Cancelled,
+    /// A RAR 2.9-4.x stream defines a filter program other than the six
+    /// standard ones, and running such programs was not enabled.
+    Rar3VmProgramRefused,
+    /// Custom RAR 2.9-4.x filter programs ran more instructions than the
+    /// bytes they filter allow; see `rarvm::VmWork`. Like a single run that
+    /// reaches its own limit, this is invalid data: no archive WinRAR wrote
+    /// comes near it.
+    Rar3VmWorkLimitExceeded,
     WorkspaceLimitExceeded(Box<WorkspaceLimitError>),
     /// An error carried by a reader or writer, including typed library errors
     /// transported through `io::Error`. Successful decoding allocates no
@@ -48,6 +61,14 @@ impl std::fmt::Display for Error {
             Self::InvalidData(msg) => write!(f, "{msg}"),
             Self::NeedMoreInput => write!(f, "codec input is truncated"),
             Self::Cancelled => f.write_str("codec operation was cancelled"),
+            Self::Rar3VmProgramRefused => {
+                f.write_str("RAR 3 VM filter program refused: only standard filters are enabled")
+            }
+            Self::Rar3VmWorkLimitExceeded => write!(
+                f,
+                "RAR 3 VM filter programs ran past their instruction budget of {} per filtered byte",
+                rarvm::VM_WORK_PER_BYTE
+            ),
             Self::WorkspaceLimitExceeded(details) => {
                 write!(f,
                 "codec workspace limit {} exceeded: owner requires {} bytes with {} bytes in use",
@@ -77,7 +98,24 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// A RAR 1.5 stream that runs out of packed data before its declared size.
+pub(crate) const RAR15_ENDED_EARLY: Error =
+    Error::InvalidData("RAR 1.5 member ended before its declared size");
+/// A RAR 2.0 stream that runs out of packed data before its declared size.
+pub(crate) const RAR20_ENDED_EARLY: Error = Error::InvalidData("RAR 2.0 bitstream is truncated");
+/// A RAR 2.9 stream that reaches its end-of-file marker before its declared
+/// size.
+pub(crate) const RAR29_ENDED_EARLY: Error =
+    Error::InvalidData("RAR 2.9 member ended before its declared size");
+
 impl Error {
+    /// Whether a member's stream ended before its declared size. What it
+    /// produced is all there is, and its checksum says whether that is the
+    /// whole file and the declared size is what is wrong.
+    pub(crate) fn ended_early(&self) -> bool {
+        [RAR15_ENDED_EARLY, RAR20_ENDED_EARLY, RAR29_ENDED_EARLY].contains(self)
+    }
+
     fn from_read_error(error: std::io::Error) -> Self {
         if error.kind() == std::io::ErrorKind::UnexpectedEof {
             Self::NeedMoreInput

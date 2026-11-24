@@ -12,7 +12,7 @@ pub(crate) struct ParseBudget {
 impl ParseBudget {
     pub(crate) fn new(options: ArchiveReadOptions<'_>) -> Self {
         Self {
-            control: crate::read_control::ReadControl::new(options.cancellation),
+            control: crate::read_control::ReadControl::for_options(&options),
             count_limit: options.max_header_count,
             byte_limit: options.max_header_bytes,
             count: 0,
@@ -37,6 +37,15 @@ impl ParseBudget {
             }
         }
         Ok(())
+    }
+
+    /// Whether a header of `size` bytes would be admitted now, without
+    /// charging for it: a salvaging scan reads candidates within the limits.
+    pub(crate) fn would_admit(&self, size: usize) -> bool {
+        self.count_limit.is_none_or(|limit| self.count < limit)
+            && self
+                .byte_limit
+                .is_none_or(|limit| size as u64 <= limit - self.bytes)
     }
 
     pub(crate) fn admit(&mut self, size: usize, offset: usize) -> Result<()> {

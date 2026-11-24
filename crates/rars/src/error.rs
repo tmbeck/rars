@@ -92,11 +92,16 @@ pub enum Error {
         operation: &'static str,
         source: Box<Error>,
     },
-    /// A fault traced to one volume of a set, numbered from one.
+    /// A fault traced to one volume of a set, counting the first as 0. The
+    /// message counts from 1, as volume file names do.
     InVolume {
-        number: usize,
+        index: usize,
         source: Box<Error>,
     },
+    /// The set needs a volume that never arrived; [`Error::InVolume`] around it numbers it.
+    MissingVolume,
+    /// A volume's recorded number doesn't follow the one before; [`Error::InVolume`] around it numbers it.
+    VolumeOutOfOrder,
     UnsupportedVersion(ArchiveVersion),
     /// The requested implementation was omitted at compile time.
     FeatureDisabled {
@@ -104,6 +109,11 @@ pub enum Error {
     },
     /// Skipping payload decoding would leave solid history unavailable.
     CannotSkipSolidMember,
+    /// An earlier member of this solid chain failed, so its history is gone.
+    BrokenSolidChain,
+    /// A RAR 2.9-4.x member defines a filter program other than the six
+    /// standard ones, and `ArchiveReadOptions::allow_rar3_vm_programs` is off.
+    Rar3VmProgramRefused,
     UnsupportedFeature {
         version: ArchiveVersion,
         feature: &'static str,
@@ -119,6 +129,12 @@ pub enum Error {
     },
     /// `required` is the declared size or the minimum attempted output size.
     MemberOutputLimitExceeded {
+        limit: u64,
+        required: u64,
+    },
+    /// Skipped solid members, decoded only to be discarded, would need
+    /// `required` bytes in all, above `ArchiveReadOptions::solid_skip_budget`.
+    SolidSkipBudgetExceeded {
         limit: u64,
         required: u64,
     },
@@ -153,6 +169,11 @@ pub enum Error {
         required: u64,
     },
     /// Retained rewrite payload bytes, excluding decoder and writer workspace.
+    /// A member a rewrite cannot carry over: a special file, or a link or
+    /// directory whose type or contents the writer cannot reproduce.
+    UnrewritableEntry {
+        name: Vec<u8>,
+    },
     RewriteStagingLimitExceeded {
         limit: u64,
         required: u64,
@@ -206,7 +227,7 @@ pub enum Error {
     Io(IoError),
     NeedPassword,
     WrongPasswordOrCorruptData,
-    /// Archive writing was cancelled by a token or progress callback.
+    /// The operation was cancelled by a token or progress callback.
     Cancelled,
     CrcMismatch {
         expected: u16,
@@ -219,6 +240,35 @@ pub enum Error {
     HashMismatch {
         hash_type: u64,
     },
+    /// A member's stream ended before its declared size, and the bytes it
+    /// did produce match its checksum. Reported only under
+    /// `ArchiveReadOptions::strict_member_sizes`; otherwise such a member passes.
+    MemberEndedEarly {
+        declared: u64,
+        decoded: u64,
+    },
+    /// A member's stream decodes to more than its declared size. Reported
+    /// only under `ArchiveReadOptions::salvage`, after the member's declared
+    /// bytes were delivered; otherwise the member fails as invalid data, or
+    /// in RAR 1.5 and 2.0, which have no end-of-file marker, its checksum.
+    MemberRanPastDeclaredSize {
+        declared: u64,
+    },
+    /// The archive's file ends `present` bytes into a member's `packed`
+    /// bytes of data. Reported only under `ArchiveReadOptions::salvage`,
+    /// after what decoded from those bytes was delivered; otherwise parsing
+    /// ends before the member.
+    MemberCutShort {
+        packed: u64,
+        present: u64,
+    },
+    /// A solid member that follows header damage a salvaging parse resynced
+    /// past: members of its solid stream before it were lost, so it decodes
+    /// without the history it refers to. Reported only under
+    /// `ArchiveReadOptions::salvage`, after what decoded was delivered, and
+    /// whether or not that passed its checksum: those bytes are never taken
+    /// as verified.
+    SolidHistoryLost,
     Codec(crate::codec::Error),
     Rar3Recovery(crate::recovery::rar3::Error),
     Rar5Recovery(crate::recovery::rar5::Error),
@@ -241,7 +291,9 @@ impl std::fmt::Display for Error {
             Self::AtArchiveOffset { offset, source } => {
                 write!(f, "at archive offset {offset:#x}: {source}")
             }
-            Self::InVolume { number, source } => write!(f, "in volume {number}: {source}"),
+            Self::InVolume { index, source } => write!(f, "in volume {}: {source}", index + 1),
+            Self::MissingVolume => f.write_str("volume is missing"),
+            Self::VolumeOutOfOrder => f.write_str("volume is out of order"),
             Self::AtEntry {
                 name,
                 operation,
@@ -256,6 +308,13 @@ impl std::fmt::Display for Error {
             Self::UnsupportedVersion(version) => write!(f, "unsupported version: {version}"),
             Self::FeatureDisabled { feature } => write!(f, "Cargo feature {feature} is disabled"),
             Self::CannotSkipSolidMember => write!(f, "cannot skip file data in a solid archive"),
+            Self::Rar3VmProgramRefused => write!(
+                f,
+                "archive uses a custom RAR 3 VM filter program; enable allow_rar3_vm_programs to run it"
+            ),
+            Self::BrokenSolidChain => {
+                write!(f, "an earlier member of this solid archive failed to extract")
+            }
             Self::UnsupportedFeature { version, feature } => {
                 write!(f, "feature {feature} is not supported by {version}")
             }
@@ -271,6 +330,8 @@ impl std::fmt::Display for Error {
             },
             Self::MemberOutputLimitExceeded { limit, required } => write!(f,
                 "member requires {required} output bytes, above the configured limit of {limit} bytes"),
+            Self::SolidSkipBudgetExceeded { limit, required } => write!(f,
+                "skipping solid members requires decoding {required} bytes, above the solid skip budget of {limit} bytes"),
             Self::HeaderCountLimitExceeded { limit, required } => write!(f,
                 "parsing requires at least {required} headers, above the configured limit of {limit} headers"),
             Self::HeaderBytesLimitExceeded { limit, required } => write!(f,
@@ -286,6 +347,11 @@ impl std::fmt::Display for Error {
                 "RAR 5 filtered member requires buffered decoding of {required} bytes, above the configured limit of {limit} bytes"
             ),
             Self::Rar50ScratchLimitExceeded { limit, required } => write!(f, "RAR 5 scratch limit {limit} bytes exceeded (requires {required})"),
+            Self::UnrewritableEntry { name } => write!(
+                f,
+                "cannot rewrite special entry {:?}: its type or contents cannot be preserved",
+                String::from_utf8_lossy(name)
+            ),
             Self::RewriteStagingLimitExceeded { limit, required } => write!(f, "rewrite staging limit {limit} bytes exceeded (requires {required})"),
             Self::Rar50FilterMemoryLimitExceeded { limit, required } => write!(f, "RAR 5 filter workspace limit {limit} bytes exceeded (requires {required})"),
             Self::WriterSpoolLimitExceeded { limit, required, used } => write!(f,
@@ -327,7 +393,7 @@ impl std::fmt::Display for Error {
             Self::WrongPasswordOrCorruptData => {
                 write!(f, "wrong password or corrupt encrypted data")
             }
-            Self::Cancelled => f.write_str("archive writing was cancelled"),
+            Self::Cancelled => f.write_str("operation cancelled"),
             Self::CrcMismatch { expected, actual } => {
                 write!(
                     f,
@@ -343,6 +409,22 @@ impl std::fmt::Display for Error {
             Self::HashMismatch { hash_type } => {
                 write!(f, "hash mismatch for hash type {hash_type}")
             }
+            Self::MemberEndedEarly { declared, decoded } => write!(
+                f,
+                "its data ends after {decoded} of its declared {declared} bytes, though what is there matches its checksum"
+            ),
+            Self::MemberRanPastDeclaredSize { declared } => write!(
+                f,
+                "its data runs past its declared {declared} bytes; only those were delivered"
+            ),
+            Self::MemberCutShort { packed, present } => write!(
+                f,
+                "the archive ends {present} bytes into its {packed} bytes of data"
+            ),
+            Self::SolidHistoryLost => write!(
+                f,
+                "members of its solid stream before it were lost to header damage, so it can't be decoded with certainty"
+            ),
             Self::Codec(error) => write!(f, "{error}"),
             Self::Rar3Recovery(error) => write!(f, "{error}"),
             Self::Rar5Recovery(error) => write!(f, "{error}"),
@@ -402,6 +484,28 @@ impl Error {
         error
     }
 
+    /// Names the volume a member failed in, counting the first as 0, unless
+    /// the error names a volume already or no member.
+    pub(crate) fn in_member_volume(self, index: usize) -> Self {
+        let mut error = &self;
+        loop {
+            match error {
+                Self::InVolume { .. } => return self,
+                Self::AtArchiveOffset { source, .. } | Self::AtEntry { source, .. } => {
+                    error = source
+                }
+                _ => break,
+            }
+        }
+        if self.entry_context().is_none() {
+            return self;
+        }
+        Self::InVolume {
+            index,
+            source: Box::new(self),
+        }
+    }
+
     /// The outermost member context, if this error identifies a member.
     pub fn entry_context(&self) -> Option<(&[u8], &'static str)> {
         let mut error = self;
@@ -430,11 +534,14 @@ impl Error {
             Self::FeatureDisabled { .. }
             | Self::Rar50Crypto(crate::crypto::rar50::Error::FeatureDisabled)
             | Self::CannotSkipSolidMember
+            | Self::BrokenSolidChain
+            | Self::Rar3VmProgramRefused
             | Self::UnsupportedFeature { .. }
             | Self::UnsupportedFamilyFeature { .. }
             | Self::UnsupportedCompression { .. }
             | Self::UnsupportedEncryption { .. }
-            | Self::UnsupportedWriterOption { .. } => ErrorKind::UnsupportedFeature,
+            | Self::UnsupportedWriterOption { .. }
+            | Self::UnrewritableEntry { .. } => ErrorKind::UnsupportedFeature,
             Self::NeedPassword => ErrorKind::PasswordRequired,
             Self::WrongPasswordOrCorruptData
             | Self::Rar50Crypto(crate::crypto::rar50::Error::BadPassword) => ErrorKind::BadPassword,
@@ -452,6 +559,7 @@ impl Error {
             | Self::WriterPreparedHeaderLimitExceeded { .. }
             | Self::WriterPreparationLimitExceeded { .. }
             | Self::MemberOutputLimitExceeded { .. }
+            | Self::SolidSkipBudgetExceeded { .. }
             | Self::HeaderCountLimitExceeded { .. }
             | Self::HeaderBytesLimitExceeded { .. }
             | Self::TotalOutputLimitExceeded { .. }
@@ -472,6 +580,12 @@ impl Error {
             Self::WriterFailure(_) => ErrorKind::WriterFailure,
             Self::TooShort
             | Self::InvalidHeader(_)
+            | Self::MissingVolume
+            | Self::VolumeOutOfOrder
+            | Self::MemberEndedEarly { .. }
+            | Self::MemberRanPastDeclaredSize { .. }
+            | Self::MemberCutShort { .. }
+            | Self::SolidHistoryLost
             | Self::Codec(_)
             | Self::Rar3Recovery(_)
             | Self::Rar5Recovery(_)
@@ -501,6 +615,7 @@ impl From<crate::codec::Error> for Error {
     fn from(error: crate::codec::Error) -> Self {
         match error {
             crate::codec::Error::Cancelled => Self::Cancelled,
+            crate::codec::Error::Rar3VmProgramRefused => Self::Rar3VmProgramRefused,
             crate::codec::Error::Io(error) => *error,
             error => Self::Codec(error),
         }
@@ -616,6 +731,12 @@ mod tests {
             ErrorKind::UnsupportedFeature
         );
         assert!(Error::CannotSkipSolidMember.entry_context().is_none());
+        // The archive may be fine: the earlier member could have failed on
+        // its sink or been cancelled.
+        assert_eq!(
+            Error::BrokenSolidChain.kind(),
+            ErrorKind::UnsupportedFeature
+        );
     }
 
     #[test]
@@ -720,6 +841,7 @@ mod tests {
                 Error::WriterFailure("layout failure"),
                 ErrorKind::WriterFailure,
             ),
+            (Error::VolumeOutOfOrder, ErrorKind::InvalidArchive),
             (Error::EntryNotFound, ErrorKind::EntryNotFound),
             (Error::DuplicateEntry, ErrorKind::DuplicateEntry),
             (Error::InputSymlink, ErrorKind::InvalidArgument),
@@ -753,7 +875,7 @@ mod tests {
                         0 => wrapped.at_archive_offset(42),
                         1 => wrapped.at_entry(b"member".to_vec(), "reading"),
                         _ => Error::InVolume {
-                            number: 3,
+                            index: 2,
                             source: Box::new(wrapped),
                         },
                     };

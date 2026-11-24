@@ -1,6 +1,5 @@
-import { Worker } from "node:worker_threads";
+import { MessageChannel, Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
-import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { createApi } from "./api.js";
 import { createClient } from "./client.js";
@@ -8,11 +7,12 @@ import { createClient } from "./client.js";
 function spawnWorker() {
   const worker = new Worker(new URL("./worker.cjs", import.meta.url), { name: "rars" });
   return {
-    post(message) { worker.ref(); worker.postMessage(message); },
+    post(message, transfer = []) { worker.ref(); worker.postMessage(message, transfer); },
     onMessage(callback) {
       worker.on("message", (message) => {
-        // The callback can start and ref the next queued operation.
-        if (!message.progress) worker.unref();
+        // The callback can start and ref the next queued operation; progress and
+        // member reports come while the operation still runs.
+        if (!message.progress && !message.memberError) worker.unref();
         callback(message);
       });
     },
@@ -42,41 +42,12 @@ function archiveSource(value) {
     : binaryBlob(value);
 }
 
-async function discoverVolumes(source) {
-  if (source?.kind !== "path") return [source];
-  const parsed = path.parse(source.path);
-  const lower = parsed.base.toLowerCase();
-  let pattern;
-  let order;
-  const part = /^(.*)\.part(\d+)\.rar$/i.exec(parsed.base);
-  if (part) {
-    pattern = new RegExp(`^${part[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.part(\\d+)\\.rar$`, "i");
-    order = (match) => Number(match[1]);
-  } else if (/\.(rar|r\d\d)$/i.test(lower)) {
-    const stem = lower.endsWith(".rar") ? parsed.name : parsed.base.slice(0, -4);
-    pattern = new RegExp(`^${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.(rar|r(\\d\d))$`, "i");
-    order = (match) => match[1].toLowerCase() === "rar" ? 0 : Number(match[2]) + 1;
-  } else {
-    return [source];
-  }
-  let names;
-  try { names = await readdir(parsed.dir || "."); } catch { return [source]; }
-  const matches = names.flatMap((name) => {
-    const match = pattern.exec(name);
-    return match ? [{ name, order: order(match) }] : [];
-  }).sort((left, right) => left.order - right.order);
-  return matches.length > 1
-    ? matches.map(({ name }) => ({ kind: "path", path: path.join(parsed.dir, name) }))
-    : [source];
-}
-
 const runtime = Object.assign(createClient(spawnWorker), {
   version: "__RARS_VERSION__",
   async prepareArchiveSources(input) {
     const inputs = Array.isArray(input) ? input : [input];
     if (inputs.length === 0) throw new TypeError("a volume set must not be empty");
-    const sources = inputs.map(archiveSource);
-    return inputs.length === 1 ? discoverVolumes(sources[0]) : sources;
+    return inputs.map(archiveSource);
   },
   prepareEntryData(data) {
     if (data?.kind === "file") return data;
@@ -84,8 +55,46 @@ const runtime = Object.assign(createClient(spawnWorker), {
   },
   prepareFile(path) { return { kind: "file", path: pathValue(path) }; },
   prepareOutputPath: pathValue,
+  /**
+   * A channel the worker pulls a set's later volumes through, from `volumes`, an
+   * iterable or async iterable of paths and bytes. The worker blocks on `flag` until
+   * a reply is posted; `failure` keeps what the iterator threw, to raise in its place.
+   */
+  volumeFeed(volumes) {
+    const iterator = volumes?.[Symbol.asyncIterator]?.call(volumes) ?? volumes?.[Symbol.iterator]?.call(volumes);
+    if (iterator === undefined || typeof volumes === "string") {
+      throw new TypeError("volumes must be an iterable or async iterable of paths or bytes");
+    }
+    const { port1, port2 } = new MessageChannel();
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const feed = {
+      channel: { port: port2, flag },
+      transfer: [port2],
+      failure: undefined,
+      close() {
+        port1.close();
+        Promise.resolve().then(() => iterator.return?.()).catch(() => {});
+      },
+    };
+    port1.on("message", async () => {
+      let reply;
+      try {
+        const { value, done } = await iterator.next();
+        if (done) reply = { done: true };
+        else if (typeof value === "string" || value instanceof URL) reply = { path: pathValue(value) };
+        else reply = { bytes: new Uint8Array(await binaryBlob(value).arrayBuffer()) };
+      } catch (error) {
+        feed.failure = error;
+        reply = { error: true };
+      }
+      port1.postMessage(reply);
+      Atomics.store(flag, 0, 1);
+      Atomics.notify(flag, 0);
+    });
+    return feed;
+  },
 });
 
 export const {
-  RarArchive, RarEntry, RarError, RarWriter, repair, repairDetailed, formats, version,
+  RarArchive, RarEntry, RarError, RarWriter, repair, isRarFile, isRarFileSfx, checkPassword, archiveVersions, version,
 } = createApi(runtime);

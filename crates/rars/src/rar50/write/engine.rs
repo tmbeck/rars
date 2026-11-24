@@ -3,26 +3,38 @@
 //! Native member spools use temporary files; bare-WASM spools retain bytes in
 //! memory. Compression may load whole members; headers also allocate memory.
 //! Service payloads borrow input and are encrypted in chunks during emission.
-//! Quick-open data uses a quota-controlled spool. Once block lengths are known,
-//! final archive output streams in one pass. The
-//! workspace admission budget is not an aggregate RAM or disk quota.
+//! Quick-open data uses a quota-controlled spool. Members go out in order as
+//! their windows finish, unless quick open on a stream output, or recovery on
+//! an output that cannot be read back, needs every block length before the
+//! main header, in which case they are held until the last. Otherwise the main
+//! header reserves its locator offsets and they are patched at the end. On a seekable
+//! output, a large member goes out as it is packed (a solid one after its
+//! first run, which is spooled), encrypted on the way if it has a password,
+//! behind a header patched once it is done, or stored over its attempt when
+//! packing does not pay and no filter was named.
+//! The workspace admission budget is not an aggregate RAM or disk quota.
 //!
-//! Stored payloads are reread and verified during emission. Recovery requires
-//! a further pass over the preceding archive bytes, mirrored into a spool.
+//! Stored payloads are reread and verified during emission, or, when the output
+//! can seek and a member is stored without being read, read once behind a
+//! header patched with the checksums of what was copied. Recovery requires a
+//! further pass
+//! over the preceding archive bytes, read back from the output when it can be
+//! and otherwise mirrored into a spool.
 
-use super::compress::{self, CompressPlan, CompressedMember};
+use super::compress::{self, ClosedMember, CompressPlan, CompressedMember, Handed};
 #[cfg(test)]
 use super::headers::write_vint;
 use super::headers::{
     block_header_image, encrypted_header_block, encrypted_main_header_block, file_specific,
-    header_encryption_keys, header_encryption_password, prepared_header_image,
-    stored_file_specific, write_end_header, write_extra_record, write_file_encryption_record,
-    write_hash_record_with_value, write_head_crypt, write_main_header, HeaderEncryptionKeys,
-    PreparedHeader,
+    fresh_iv, header_encryption_keys, header_encryption_password, prepared_header_image,
+    repeated_header_image, stored_file_specific, write_end_header, write_extra_record,
+    write_file_encryption_record, write_hash_record_with_value, write_head_crypt,
+    write_main_header, HeaderEncryptionKeys, PreparedHeader, WriteKeys,
 };
-use super::layout::{resolve_layout, LayoutInputs};
+use super::headers::{prepared_header_image_at_least, reserved_header_image};
+use super::layout::{recovery_covers, resolve_layout, settle_layout, LayoutInputs};
 use super::{encrypt_reader_to, ArchiveEntry};
-use crate::crypto::rar50::{Rar50Keys, WRITE_KDF_COUNT_LOG};
+use crate::crypto::rar50::Rar50Keys;
 use crate::detect::RAR50_SIGNATURE;
 use crate::rar50::{
     FHEXTRA_SUBDATA, HEAD_END, HEAD_FILE, HEAD_SERVICE, HFL_DATA, HFL_EXTRA, MHFL_RECOVERY,
@@ -35,9 +47,10 @@ use crate::recovery::rar5::{
 };
 use crate::streaming::preparation::{Bytes, Owned, Records};
 use crate::streaming::Spool;
-use crate::write_progress::{check_cancelled, CancellableIo, ProgressReporter};
+use crate::write_progress::{check_cancelled, CancellableIo, ProgressReporter, WorkTracker};
+use crate::write_stream::{patch_header, CallerOutput, CancellableOutput};
 use crate::{Error, Result, WriterResources};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 pub(super) struct EnginePlan<'a> {
     pub(super) compress: CompressPlan,
@@ -68,6 +81,10 @@ struct PreparedBlock<'a> {
     quick_open_cached: bool,
     /// Index into the caller's entries; names are cloned only on error.
     entry_index: Option<usize>,
+    /// The header's checksums wait for the copy, so it is rewritten after it.
+    patch: Option<MemberHeader>,
+    /// Record offset and distance, so a patched header reaches quick-open too.
+    quick_open_record: Option<(u64, u64)>,
 }
 
 impl PreparedBlock<'_> {
@@ -129,28 +146,49 @@ struct PreparedSource {
     source: crate::EntrySource,
     len: u64,
     crc32: u32,
-    hash: [u8; 32],
+    /// Present only when the archive stores BLAKE2sp hashes.
+    hash: Option<[u8; 32]>,
+    /// Not hashed yet: the copy's checksums go into a patched header.
+    hashed_on_copy: bool,
 }
 
 impl PreparedSource {
-    fn new(source: &crate::EntrySource, member: &CompressedMember) -> Self {
+    fn new(source: &crate::EntrySource, member: &CompressedMember, hashed_on_copy: bool) -> Self {
         Self {
             source: source.clone(),
             len: member.input_size,
             crc32: member.crc32,
             hash: member.hash,
+            hashed_on_copy,
         }
     }
 
-    fn open(&self) -> Result<CheckedReader> {
+    fn open<'w, 'p>(&self, work: Option<&'w WorkTracker<'p>>) -> Result<CheckedReader<'w, 'p>> {
         Ok(CheckedReader {
             reader: self.source.open()?,
-            integrity: ChecksumSink::default(),
+            integrity: self.checksum_sink(),
+            work,
         })
     }
 
+    /// A sink computing the checksums this member's header carries.
+    fn checksum_sink(&self) -> ChecksumSink {
+        ChecksumSink::new(self.hash.is_some())
+    }
+
+    /// The copy's checksums for a member hashed on its copy; otherwise
+    /// checks them against the ones its header already carries.
+    fn finish_checksums(&self, integrity: ChecksumSink) -> Result<Option<ChecksumSink>> {
+        if self.hashed_on_copy {
+            return Ok(Some(integrity));
+        }
+        self.verify(integrity)?;
+        Ok(None)
+    }
+
     fn verify(&self, integrity: ChecksumSink) -> Result<()> {
-        if integrity.crc.finish() != self.crc32 || integrity.hash.finalize() != self.hash {
+        let (crc32, hash) = integrity.finish();
+        if crc32 != self.crc32 || hash != self.hash {
             return Err(Error::SourceChanged(
                 "entry source contents changed while writing",
             ));
@@ -159,28 +197,35 @@ impl PreparedSource {
     }
 }
 
-struct CheckedReader {
+struct CheckedReader<'w, 'p> {
     reader: Box<dyn crate::EntryReader>,
     integrity: ChecksumSink,
+    /// Advanced as a member hashed on its copy is read.
+    work: Option<&'w WorkTracker<'p>>,
 }
 
-impl Read for CheckedReader {
+impl Read for CheckedReader<'_, '_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let read = self.reader.read(buffer)?;
         self.integrity.write_all(&buffer[..read])?;
+        if let Some(work) = self.work {
+            if !work.advance(read as u64) {
+                return Err(std::io::Error::other(Error::Cancelled));
+            }
+        }
         Ok(read)
     }
 }
 
-impl CheckedReader {
-    fn finish(mut self, source: &PreparedSource, observed: u64) -> Result<()> {
+impl CheckedReader<'_, '_> {
+    fn finish(mut self, source: &PreparedSource, observed: u64) -> Result<Option<ChecksumSink>> {
         crate::write_stream::check_source_length(
             &mut *self.reader,
             observed,
             source.len,
             "entry source size changed while writing",
         )?;
-        source.verify(self.integrity)
+        source.finish_checksums(self.integrity)
     }
 }
 
@@ -203,28 +248,46 @@ fn total_input_size(entries: &[ArchiveEntry]) -> Result<u64> {
     })
 }
 
-pub(super) fn write_archive(
-    entries: &[ArchiveEntry],
-    plan: EnginePlan<'_>,
+pub(super) fn write_archive<'a>(
+    entries: &'a [ArchiveEntry],
+    plan: EnginePlan<'a>,
     resources: &WriterResources,
-    output: &mut dyn Write,
+    output: CallerOutput<'_>,
 ) -> Result<()> {
-    let mut controlled_output = CancellableIo {
-        inner: output,
-        progress: plan.progress,
-    };
-    let output: &mut dyn Write = &mut controlled_output;
+    let mut sink = output.cancellable(plan.progress);
+    // A seekable archive lets a member stored without being read be read once,
+    // its header patched with the copy's checksums.
+    let hash_on_copy = sink.can_seek();
+    // Every member is then stored and read once, so the copy is the work done.
+    let all_hashed_on_copy = hash_on_copy && plan.compress.method == 0;
+    // A recovery record reads the archive back from an output that can, and
+    // otherwise from a copy mirrored into a spool as it is written.
+    let read_back = plan.recovery_percent.is_some()
+        && sink
+            .as_seekable()
+            .is_some_and(|output| output.inner.readable().is_some());
+    // Members go out as their windows finish unless the main header has to
+    // locate blocks after them and cannot be patched, or a recovery record
+    // would have to mirror them. An archive of stored members hashed on their
+    // copy already goes out in one pass.
+    let in_order = !all_hashed_on_copy
+        && (plan.recovery_percent.is_none() || read_back)
+        && (!plan.quick_open || sink.can_seek());
+    // The main header goes out first and its locator offsets are patched.
+    let main_patched_in = in_order && (plan.quick_open || plan.recovery_percent.is_some());
+    let quick_open_patched_in = plan.quick_open && in_order;
     for entry in entries {
         super::validate_entry(entry)?;
     }
 
+    let mut write_keys = WriteKeys::default();
     let header_keys = if plan.header_encrypted {
         let password = header_encryption_password(
             plan.header_password
                 .into_iter()
                 .chain(entries.iter().filter_map(|entry| entry.password.as_deref())),
         )?;
-        Some(header_encryption_keys(password)?)
+        Some(header_encryption_keys(&mut write_keys, password)?)
     } else {
         None
     };
@@ -248,101 +311,6 @@ pub(super) fn write_archive(
         crate::WriteOperation::Compression,
         total_input,
     );
-    let compressed = compress::compress_members_with_context(
-        &sources,
-        &plan.compress,
-        resources,
-        &MemberProgress {
-            entries,
-            work: &work,
-        },
-        &|index, error| member_error(error, &entries[index].name, "compressing"),
-    )?;
-
-    // Everything between the main header and the quick-open block, in order.
-    // Entries and their owned service vectors contain records larger than a byte
-    // in disjoint live storage. Their combined count fits usize, including
-    // the producer record and optional archive comment. This relies on services
-    // being owned vectors, rather than shared lists counted repeatedly.
-    let block_count = entries.iter().fold(
-        1 + usize::from(plan.archive_comment.is_some()),
-        |total, entry| total + 1 + entry.services.len(),
-    );
-    let mut blocks = Records::<PreparedBlock>::new(block_count, resources)?;
-    blocks.push(producer_block(header_keys.as_ref(), resources)?)?;
-    if let Some(comment) = &plan.archive_comment {
-        blocks.push(prepare_comment(comment, header_keys.as_ref(), resources)?)?;
-    }
-    for (index, (entry, member)) in entries.iter().zip(compressed).enumerate() {
-        check_cancelled(plan.progress)?;
-        let mut block = prepare_member(entry, member, &plan, header_keys.as_ref(), resources)
-            .map_err(|error| member_error(error, &entry.name, "preparing"))?;
-        block.entry_index = Some(index);
-        blocks.push(block)?;
-        for service in &entry.services {
-            let mut block = prepare_service(service, header_keys.as_ref(), resources)
-                .map_err(|error| member_error(error, &entry.name, "preparing service"))?;
-            block.entry_index = Some(index);
-            blocks.push(block)?;
-        }
-    }
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    if let Some(progress) = plan.progress {
-        progress.report(crate::WriteProgressEvent::OperationFinished {
-            operation: crate::WriteOperation::Compression,
-            total_bytes: Some(total_input),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
-
-    let body_len = blocks.iter().try_fold(0u64, |total, block| {
-        total
-            .checked_add(block.len()?)
-            .ok_or(Error::InvalidArgument("RAR 5 archive body size overflows"))
-    })?;
-
-    // Quick-open stores how far back each cached header sits from the
-    // quick-open block itself. Both move together when the prefix grows, so
-    // the distances only need positions within the body.
-    let quick_open_payload = if plan.quick_open {
-        let mut payload = Spool::create(resources)?;
-        let mut checksum = crate::crc32::Crc32::new();
-        let mut offset = 0u64;
-        for block in &blocks {
-            check_cancelled(plan.progress)?;
-            if block.quick_open_cached {
-                append_quick_open_entry(
-                    &mut payload,
-                    &mut checksum,
-                    body_len - offset,
-                    &block.header,
-                )?;
-            }
-            offset += block.len()?;
-        }
-        let payload_len = payload.len();
-        let header = stored_service_header(
-            b"QO",
-            payload_len,
-            checksum.finish(),
-            &[],
-            header_keys.as_ref(),
-            resources,
-        )?;
-        payload.park();
-        Some(PreparedBlock {
-            header,
-            payload: Payload::Packed(payload),
-            payload_len,
-            quick_open_cached: false,
-            entry_index: None,
-        })
-    } else {
-        None
-    };
 
     let head_crypt = match &header_keys {
         Some(keys) => {
@@ -352,7 +320,6 @@ pub(super) fn write_archive(
         }
         None => Bytes::new(resources),
     };
-
     let mut main_flags = if plan.locked {
         crate::rar50::MHFL_LOCKED
     } else {
@@ -364,9 +331,8 @@ pub(super) fn write_archive(
     if plan.recovery_percent.is_some() {
         main_flags |= MHFL_RECOVERY;
     }
-
-    let layout = resolve_layout(
-        &LayoutInputs {
+    let layout_inputs_at_width =
+        |body_len, quick_open_payload_len, quick_open_width, recovery_width| LayoutInputs {
             header_encrypted: plan.header_encrypted,
             head_crypt_len: head_crypt.len() as u64,
             main_flags,
@@ -374,87 +340,526 @@ pub(super) fn write_archive(
             archive_metadata: plan.archive_metadata,
             metadata_record: plan.metadata_record,
             body_len,
-            quick_open_payload_len: quick_open_payload.as_ref().map(|block| block.payload_len),
+            quick_open_payload_len,
+            quick_open_width,
             recovery_percent: plan.recovery_percent,
-        },
-        resources,
-    )?;
-
-    report_emission(plan.progress, true);
-    // Only mirror the archive when a recovery record has to read it back.
-    let mut mirror = match plan.recovery_percent {
-        Some(_) => Some(Spool::create(resources)?),
-        None => None,
+            recovery_width,
+        };
+    // Settled before any member, so a seekable and a stream output agree. Only
+    // a compressed archive goes out in order, so a stored one's recovery offset
+    // keeps its exact width.
+    let reserves_recovery = plan.recovery_percent.is_some() && plan.compress.method != 0;
+    let (quick_open_width, recovery_width) = if plan.quick_open || reserves_recovery {
+        // A vint takes at most ten bytes.
+        let widest_main = resolve_layout(
+            &layout_inputs_at_width(0, plan.quick_open.then_some(0), 10, 10),
+            resources,
+        )?;
+        let widest = widest_body_end(entries, &plan, widest_main.main_header_len);
+        (
+            if plan.quick_open {
+                vint_width(widest)
+            } else {
+                0
+            },
+            // The quick-open block repeats headers, which the body bounds too.
+            if reserves_recovery {
+                vint_width(widest.saturating_mul(2))
+            } else {
+                0
+            },
+        )
+    } else {
+        (0, 0)
     };
-    {
-        let mut sink = Tee {
-            output,
-            mirror: mirror.as_mut(),
-        };
+    let layout_inputs = |body_len, quick_open_payload_len| {
+        layout_inputs_at_width(
+            body_len,
+            quick_open_payload_len,
+            quick_open_width,
+            recovery_width,
+        )
+    };
 
-        let main = match &header_keys {
-            Some(keys) => encrypted_main_header_block(
-                &keys.keys,
-                main_flags,
-                None,
-                &layout.main_extra,
-                resources,
-            )?,
-            None => {
-                let mut main = Bytes::new(resources);
-                write_main_header(&mut main, main_flags, None, &layout.main_extra, resources)?;
-                main
+    // Only mirror the archive when a recovery record cannot read it back.
+    let mut mirror = match plan.recovery_percent {
+        Some(_) if !read_back => Some(Spool::create(resources)?),
+        _ => None,
+    };
+    // An archive of members hashed on their copy reports it here, as
+    // compression skipped them.
+    let copy_work = all_hashed_on_copy
+        .then(|| WorkTracker::new(plan.progress, crate::WriteOperation::Emission, total_input));
+    let mut quick_open_payload = None;
+    let mut quick_open_patched = false;
+    let mut emit = |block: PreparedBlock<'_>,
+                    sink: &mut CancellableOutput<'_, '_>,
+                    mirror: &mut Option<Spool>,
+                    quick_open_payload: &mut Option<(PreparedHeader, Spool)>,
+                    written: &mut Option<WrittenHeaders>|
+     -> Result<()> {
+        let entry_index = block.entry_index;
+        let recorded_at = match written.as_mut().filter(|_| block.quick_open_cached) {
+            Some(written) => {
+                let at = sink
+                    .as_seekable()
+                    .expect("headers are recorded only on a seekable output")
+                    .stream_position()?;
+                // A header patched after its copy is recorded once it is.
+                if block.patch.is_none() {
+                    written.record(at, &block.header)?;
+                    None
+                } else {
+                    Some(at)
+                }
             }
+            None => None,
         };
-        // The layout predicted this before any of it existed. If the
-        // prediction is off, every offset in the locator is off with it.
-        debug_assert_eq!(
-            main.len() as u64,
-            layout.main_header_len,
-            "main header size differs from the size its layout was built on"
-        );
-
-        sink.write_all(RAR50_SIGNATURE)?;
-        sink.write_all(&head_crypt)?;
-        sink.write_all(&main)?;
-
-        for block in blocks {
-            let entry_index = block.entry_index;
-            let result = (|| {
-                sink.write_all(&block.header)?;
-                write_payload(block.payload, &mut sink, resources, plan.progress)
-            })();
-            result.map_err(|error| match entry_index {
-                Some(index) => member_error(error, &entries[index].name, "writing"),
-                None => error,
-            })?;
-        }
-
-        if let Some(block) = quick_open_payload {
-            sink.write_all(&block.header)?;
-            write_payload(block.payload, &mut sink, resources, plan.progress)?;
-        }
-    }
-
-    if let Some(recovery_percent) = plan.recovery_percent {
-        let mirror = mirror.as_mut().expect("recovery mirrors the archive");
-        // The recovery block has to start exactly where the locator in the
-        // main header says it does.
-        debug_assert_eq!(layout.recovery_prefix_len, Some(mirror.len()));
-        debug_assert_eq!(
-            layout.recovery_offset,
-            Some(mirror.len() - RAR50_SIGNATURE.len() as u64),
-            "recovery record is not where the locator points"
-        );
-        write_recovery_service(
-            recovery_percent,
+        let patching_quick_open = quick_open_payload.is_some();
+        let result = emit_block(
+            block,
+            entries,
+            sink,
             mirror,
+            quick_open_payload.as_mut().map(|(_, payload)| payload),
             header_keys.as_ref(),
             resources,
             plan.progress,
+            copy_work.as_ref(),
+        );
+        let patched = result.map_err(|error| match entry_index {
+            Some(index) => member_error(error, &entries[index].name, "writing"),
+            None => error,
+        })?;
+        if let Some(patched) = patched {
+            quick_open_patched |= patching_quick_open;
+            if let (Some(written), Some(at)) = (written.as_mut(), recorded_at) {
+                written.record(at, &patched)?;
+            }
+        }
+        Ok(())
+    };
+
+    let mut leading = Records::<PreparedBlock>::new(2, resources)?;
+    leading.push(producer_block(header_keys.as_ref(), resources)?)?;
+    if let Some(comment) = &plan.archive_comment {
+        leading.push(prepare_comment(
+            comment,
+            &mut write_keys,
+            header_keys.as_ref(),
+            resources,
+        )?)?;
+    }
+    // Drawn here whether the main header goes out before the members or after,
+    // so a seekable and a stream output draw in the same order.
+    let main_iv = header_keys.as_ref().map(|_| fresh_iv()).transpose()?;
+    // Written in front of the first member, so a write that stops before any
+    // member is ready leaves the output untouched. A caller's output may
+    // already hold a prefix, so where the archive starts is returned.
+    let begin = |sink: &mut CancellableOutput<'_, '_>, mirror: &mut Option<Spool>| {
+        report_emission(plan.progress, true);
+        let quick_open = quick_open_patched_in.then_some(0);
+        let layout = resolve_layout(&layout_inputs(0, quick_open), resources)?;
+        let archive_at = sink
+            .as_seekable()
+            .map(|output| output.stream_position())
+            .transpose()?;
+        write_archive_head(
+            sink,
+            main_iv,
+            mirror,
+            &head_crypt,
+            &layout.main_extra,
+            layout.main_header_len,
+            main_flags,
+            header_keys.as_ref(),
+            resources,
+        )?;
+        Ok::<_, Error>(archive_at)
+    };
+    // Entries and their owned service vectors contain records larger than a
+    // byte in disjoint live storage, so their combined count fits usize.
+    let block_count = entries.iter().fold(leading.len(), |total, entry| {
+        total + 1 + entry.services.len()
+    });
+    let mut written = quick_open_patched_in
+        .then(|| WrittenHeaders::new(block_count, resources))
+        .transpose()?;
+    let mut archive_at = None;
+    // Everything between the main header and the quick-open block, in order,
+    // held only while the main header waits for its length.
+    let (mut held, mut leading) = if in_order {
+        (None, Some(leading))
+    } else {
+        let mut held = Records::<PreparedBlock>::new(block_count, resources)?;
+        for block in leading {
+            held.push(block)?;
+        }
+        (Some(held), None)
+    };
+
+    // Large members go out as they are packed, behind a header patched once
+    // they are done, when the archive can seek and nothing is held.
+    let straight_above = sink.stream_above.filter(|_| in_order && sink.can_seek());
+    let straight = |_: usize, size: u64| straight_above.is_some_and(|above| size > above);
+    let mut in_place: Option<InPlace> = None;
+    compress::compress_members_in_order(
+        &sources,
+        &plan.compress,
+        resources,
+        &MemberProgress {
+            entries,
+            work: &work,
+        },
+        &|index, error| member_error(error, &entries[index].name, "compressing"),
+        hash_on_copy,
+        &straight,
+        &mut |index, handed| {
+            check_cancelled(plan.progress)?;
+            let entry = &entries[index];
+            // A member and its services are all prepared before any goes out.
+            let mut blocks = Records::<PreparedBlock>::new(1 + entry.services.len(), resources)?;
+            let mut opening = None;
+            match handed {
+                Handed::Packed(bytes) => {
+                    let member = in_place.as_mut().expect("packed bytes follow an opening");
+                    return member
+                        .write(bytes, &mut sink)
+                        .map_err(|error| member_error(error, &entry.name, "writing"));
+                }
+                Handed::Opening { input_size } => opening = Some(input_size),
+                Handed::Member(member) => {
+                    let block = prepare_member(
+                        entry,
+                        member,
+                        &plan,
+                        None,
+                        &mut write_keys,
+                        header_keys.as_ref(),
+                        resources,
+                    )
+                    .map_err(|error| member_error(error, &entry.name, "preparing"))?;
+                    blocks.push(block)?;
+                }
+                Handed::Closed(closed) => {
+                    let member = in_place.take().expect("a member closes after it opens");
+                    if closed.store {
+                        // Stored, the member goes over the attempt, which it
+                        // is at least as long as.
+                        let block = prepare_member(
+                            entry,
+                            closed.stored(resources)?,
+                            &plan,
+                            Some(&member),
+                            &mut write_keys,
+                            header_keys.as_ref(),
+                            resources,
+                        )
+                        .map_err(|error| member_error(error, &entry.name, "preparing"))?;
+                        blocks.push(block)?;
+                    }
+                    let header_at = member.header_at;
+                    let patched = member
+                        .close(entry, &closed, &mut sink, header_keys.as_ref(), resources)
+                        .map_err(|error| member_error(error, &entry.name, "writing"))?;
+                    if let (Some(written), Some(header)) = (written.as_mut(), patched) {
+                        written.record(header_at, &header)?;
+                    }
+                }
+            }
+            if opening.is_none() {
+                for service in &entry.services {
+                    let block =
+                        prepare_service(service, &mut write_keys, header_keys.as_ref(), resources)
+                            .map_err(|error| {
+                                member_error(error, &entry.name, "preparing service")
+                            })?;
+                    blocks.push(block)?;
+                }
+            }
+            if held.is_none() {
+                if let Some(leading) = leading.take() {
+                    archive_at = begin(&mut sink, &mut mirror)?;
+                    for block in leading {
+                        emit(
+                            block,
+                            &mut sink,
+                            &mut mirror,
+                            &mut quick_open_payload,
+                            &mut written,
+                        )?;
+                    }
+                }
+            }
+            if let Some(input_size) = opening {
+                let opened = InPlace::open(
+                    entry,
+                    index,
+                    input_size,
+                    &plan,
+                    &mut sink,
+                    &mut write_keys,
+                    header_keys.as_ref(),
+                    resources,
+                );
+                in_place =
+                    Some(opened.map_err(|error| member_error(error, &entry.name, "writing"))?);
+            }
+            for mut block in blocks {
+                block.entry_index = Some(index);
+                match held.as_mut() {
+                    Some(held) => held.push(block)?,
+                    None => emit(
+                        block,
+                        &mut sink,
+                        &mut mirror,
+                        &mut quick_open_payload,
+                        &mut written,
+                    )?,
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if !work.finish() {
+        return Err(Error::Cancelled);
+    }
+    if let Some(progress) = plan.progress {
+        progress.report(crate::WriteProgressEvent::OperationFinished {
+            operation: crate::WriteOperation::Compression,
+            total_bytes: Some(total_input),
+            total_entries: Some(total_entries),
+            pass: 1,
+        });
+    }
+    // An archive without members.
+    if let Some(leading) = leading {
+        archive_at = begin(&mut sink, &mut mirror)?;
+        for block in leading {
+            emit(
+                block,
+                &mut sink,
+                &mut mirror,
+                &mut quick_open_payload,
+                &mut written,
+            )?;
+        }
+    }
+
+    let mut layout = None;
+    if main_patched_in {
+        let output = sink
+            .as_seekable()
+            .expect("the main header is patched only on a seekable output");
+        let body_end = output.stream_position()?;
+        let quick_open = written
+            .take()
+            .map(|written| written.into_payload(body_end, resources))
+            .transpose()?;
+        let main_at = archive_at.expect("a seekable archive knows where it starts")
+            + (RAR50_SIGNATURE.len() + head_crypt.len()) as u64;
+        let quick_open_len = quick_open_patched_in.then_some(0);
+        let main_len =
+            resolve_layout(&layout_inputs(0, quick_open_len), resources)?.main_header_len;
+        let body_len = body_end - main_at - main_len;
+        let resolved = resolve_layout(
+            &layout_inputs(
+                body_len,
+                quick_open.as_ref().map(|(payload, _)| payload.len()),
+            ),
+            resources,
+        )?;
+        let main = main_header_block(
+            main_iv,
+            &resolved.main_extra,
+            main_flags,
+            header_keys.as_ref(),
+            resources,
+        )?;
+        patch_header(
             output,
+            main_at,
+            main_len,
+            &main,
+            Error::InvalidArgument("RAR 5 locator offset outgrew its reserved width"),
+        )?;
+        if let Some((payload, checksum)) = quick_open {
+            let header = stored_service_header(
+                b"QO",
+                payload.len(),
+                checksum,
+                &[],
+                header_keys.as_ref(),
+                resources,
+            )?;
+            quick_open_payload = Some((header, payload));
+        }
+        layout = Some(resolved);
+    }
+
+    if let Some(mut blocks) = held {
+        let body_len = blocks.iter().try_fold(0u64, |total, block| {
+            total
+                .checked_add(block.len()?)
+                .ok_or(Error::InvalidArgument("RAR 5 archive body size overflows"))
+        })?;
+
+        // Quick-open stores how far back each cached header sits from the
+        // quick-open block itself. Both move together when the prefix grows, so
+        // the distances only need positions within the body.
+        if plan.quick_open {
+            let mut payload = Spool::create(resources)?;
+            let mut checksum = crate::crc32::Crc32::new();
+            let mut offset = 0u64;
+            for block in blocks.iter_mut() {
+                check_cancelled(plan.progress)?;
+                if block.quick_open_cached {
+                    let distance = body_len - offset;
+                    if block.patch.is_some() {
+                        block.quick_open_record = Some((payload.len(), distance));
+                    }
+                    append_quick_open_entry(&mut payload, &mut checksum, distance, &block.header)?;
+                }
+                offset += block.len()?;
+            }
+            let payload_len = payload.len();
+            let header = stored_service_header(
+                b"QO",
+                payload_len,
+                checksum.finish(),
+                &[],
+                header_keys.as_ref(),
+                resources,
+            )?;
+            payload.park();
+            quick_open_payload = Some((header, payload));
+        }
+
+        let resolved = resolve_layout(
+            &layout_inputs(
+                body_len,
+                quick_open_payload
+                    .as_ref()
+                    .map(|(_, payload)| payload.len()),
+            ),
+            resources,
+        )?;
+        report_emission(plan.progress, true);
+        archive_at = sink
+            .as_seekable()
+            .map(|output| output.stream_position())
+            .transpose()?;
+        write_archive_head(
+            &mut sink,
+            main_iv,
+            &mut mirror,
+            &head_crypt,
+            &resolved.main_extra,
+            resolved.main_header_len,
+            main_flags,
+            header_keys.as_ref(),
+            resources,
+        )?;
+        for block in blocks {
+            emit(
+                block,
+                &mut sink,
+                &mut mirror,
+                &mut quick_open_payload,
+                &mut written,
+            )?;
+        }
+        layout = Some(resolved);
+    }
+
+    if let Some((prepared, mut payload)) = quick_open_payload {
+        let patched = if quick_open_patched {
+            let payload_len = payload.len();
+            let mut checksum = ChecksumSink::new(false);
+            payload.copy_to(&mut checksum)?;
+            let (specific, extra) =
+                stored_service_parts(b"QO", payload_len, checksum.crc.finish(), &[], resources)?;
+            Some(repeated_header_image(
+                &prepared,
+                HEAD_SERVICE,
+                HFL_EXTRA | HFL_DATA,
+                Some(payload_len),
+                &specific,
+                &extra,
+                header_keys.as_ref(),
+                resources,
+            )?)
+        } else {
+            None
+        };
+        let mut tee = Tee {
+            output: sink.writer(),
+            mirror: mirror.as_mut().map(|spool| spool as &mut dyn Write),
+        };
+        tee.write_all(patched.as_deref().unwrap_or(&prepared))?;
+        write_payload(
+            Payload::Packed(payload),
+            &mut tee,
+            resources,
+            plan.progress,
+            None,
         )?;
     }
+
+    if let Some(recovery_percent) = plan.recovery_percent {
+        let layout = layout
+            .as_ref()
+            .expect("recovery settles the layout before its record");
+        let (prefix_len, service) = match mirror.as_mut() {
+            Some(mirror) => {
+                let prefix_len = mirror.len();
+                mirror.rewind()?;
+                let service = recovery_service(
+                    recovery_percent,
+                    mirror,
+                    prefix_len,
+                    header_keys.as_ref(),
+                    resources,
+                    plan.progress,
+                )?;
+                (prefix_len, service)
+            }
+            None => {
+                let output = sink
+                    .as_seekable()
+                    .expect("recovery reads back only a seekable output");
+                let start = archive_at.expect("a seekable archive knows where it starts");
+                let end = output.stream_position()?;
+                let output = output
+                    .inner
+                    .readable()
+                    .expect("recovery reads back only a readable output");
+                let service = recovery_service(
+                    recovery_percent,
+                    &mut ReadBack {
+                        output: &mut *output,
+                        start,
+                    },
+                    end - start,
+                    header_keys.as_ref(),
+                    resources,
+                    plan.progress,
+                )?;
+                output.seek(SeekFrom::Start(end))?;
+                (end - start, service)
+            }
+        };
+        // The recovery block has to start exactly where the locator in the
+        // main header says it does.
+        debug_assert_eq!(layout.recovery_prefix_len, Some(prefix_len));
+        debug_assert_eq!(
+            layout.recovery_offset,
+            Some(prefix_len - RAR50_SIGNATURE.len() as u64 - head_crypt.len() as u64),
+            "recovery record is not where the locator points"
+        );
+        service.write_to(sink.writer())?;
+    }
+    let output = sink.writer();
 
     match &header_keys {
         Some(keys) => output.write_all(&encrypted_header_block(
@@ -476,6 +881,240 @@ pub(super) fn write_archive(
     check_cancelled(plan.progress)?;
     report_emission(plan.progress, false);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_archive_head(
+    sink: &mut CancellableOutput<'_, '_>,
+    main_iv: Option<[u8; 16]>,
+    mirror: &mut Option<Spool>,
+    head_crypt: &[u8],
+    main_extra: &[u8],
+    main_header_len: u64,
+    main_flags: u64,
+    header_keys: Option<&HeaderEncryptionKeys>,
+    resources: &WriterResources,
+) -> Result<()> {
+    let main = main_header_block(main_iv, main_extra, main_flags, header_keys, resources)?;
+    // The layout predicted this before any of it existed. If the
+    // prediction is off, every offset in the locator is off with it.
+    debug_assert_eq!(
+        main.len() as u64,
+        main_header_len,
+        "main header size differs from the size its layout was built on"
+    );
+    let mut tee = Tee {
+        output: sink.writer(),
+        mirror: mirror.as_mut().map(|spool| spool as &mut dyn Write),
+    };
+    tee.write_all(RAR50_SIGNATURE)?;
+    tee.write_all(head_crypt)?;
+    tee.write_all(&main)?;
+    Ok(())
+}
+
+fn main_header_block(
+    main_iv: Option<[u8; 16]>,
+    main_extra: &[u8],
+    main_flags: u64,
+    header_keys: Option<&HeaderEncryptionKeys>,
+    resources: &WriterResources,
+) -> Result<Bytes> {
+    match header_keys {
+        Some(keys) => encrypted_main_header_block(
+            &keys.keys, main_iv, main_flags, None, main_extra, resources,
+        ),
+        None => {
+            let mut main = Bytes::new(resources);
+            write_main_header(&mut main, main_flags, None, main_extra, resources)?;
+            Ok(main)
+        }
+    }
+}
+
+/// Twice a declared size covers members that cannot be stored when packing grows them.
+fn widest_body_end(entries: &[ArchiveEntry], plan: &EnginePlan<'_>, main_header_len: u64) -> u64 {
+    // A block's fixed fields fit in a KiB.
+    const BLOCK: u64 = 1024;
+    let twice = |len: usize| (len as u64).saturating_mul(2);
+    let comment = match &plan.archive_comment {
+        Some(ArchiveCommentPlan::Plain(data) | ArchiveCommentPlan::Encrypted { data, .. }) => {
+            twice(data.len()).saturating_add(BLOCK)
+        }
+        None => 0,
+    };
+    // The producer block, then the comment.
+    let leading = main_header_len
+        .saturating_add(BLOCK)
+        .saturating_add(comment);
+    entries.iter().fold(leading, |total, entry| {
+        let declared = entry.source.len().unwrap_or(u64::MAX);
+        let target = entry
+            .redirection
+            .as_ref()
+            .map_or(0, |link| link.target_name.len());
+        let member = declared
+            .saturating_mul(2)
+            .saturating_add(twice(entry.name.len()))
+            .saturating_add(twice(target))
+            .saturating_add(BLOCK);
+        entry
+            .services
+            .iter()
+            .fold(total.saturating_add(member), |total, service| {
+                total
+                    .saturating_add(twice(service.name.len()))
+                    .saturating_add(twice(service.data.len()))
+                    .saturating_add(BLOCK)
+            })
+    })
+}
+
+fn vint_width(value: u64) -> usize {
+    (u64::BITS - value.leading_zeros()).div_ceil(7).max(1) as usize
+}
+
+/// Spooled, as headers for many members would not fit in memory.
+struct WrittenHeaders {
+    headers: Spool,
+    at: Records<(u64, usize)>,
+    longest: usize,
+}
+
+impl WrittenHeaders {
+    fn new(blocks: usize, resources: &WriterResources) -> Result<Self> {
+        Ok(Self {
+            headers: Spool::create_parked(resources)?,
+            at: Records::new(blocks, resources)?,
+            longest: 0,
+        })
+    }
+
+    fn record(&mut self, at: u64, header: &[u8]) -> Result<()> {
+        self.headers.write_all(header)?;
+        self.headers.park();
+        self.at.push((at, header.len()))?;
+        self.longest = self.longest.max(header.len());
+        Ok(())
+    }
+
+    fn into_payload(
+        mut self,
+        quick_open_at: u64,
+        resources: &WriterResources,
+    ) -> Result<(Spool, u32)> {
+        let mut payload = Spool::create(resources)?;
+        let mut checksum = crate::crc32::Crc32::new();
+        let mut header = Bytes::zeroed(self.longest, resources)?;
+        self.headers.rewind()?;
+        for &(at, len) in self.at.iter() {
+            self.headers.read_exact(&mut header[..len])?;
+            append_quick_open_entry(
+                &mut payload,
+                &mut checksum,
+                quick_open_at - at,
+                &header[..len],
+            )?;
+        }
+        payload.park();
+        Ok((payload, checksum.finish()))
+    }
+}
+
+/// A member hashed on its copy goes out behind a zeroed placeholder, patched everywhere it was copied.
+#[allow(clippy::too_many_arguments)]
+fn emit_block(
+    block: PreparedBlock<'_>,
+    entries: &[ArchiveEntry],
+    sink: &mut CancellableOutput<'_, '_>,
+    mirror: &mut Option<Spool>,
+    quick_open: Option<&mut Spool>,
+    header_keys: Option<&HeaderEncryptionKeys>,
+    resources: &WriterResources,
+    progress: Option<ProgressReporter<'_>>,
+    copy_work: Option<&WorkTracker<'_>>,
+) -> Result<Option<Bytes>> {
+    let PreparedBlock {
+        header: prepared,
+        payload,
+        entry_index,
+        patch,
+        quick_open_record,
+        ..
+    } = block;
+    let patch = match (patch, entry_index, sink.as_seekable()) {
+        (Some(patch), Some(index), Some(output)) => Some((patch, index, output.stream_position()?)),
+        (None, ..) => None,
+        _ => {
+            return Err(Error::InvalidArgument(
+                "RAR 5 member header can only be patched in a seekable archive",
+            ))
+        }
+    };
+    let mirror_at = mirror.as_ref().map(Spool::len);
+    let checksums = {
+        let mut tee = Tee {
+            output: sink.writer(),
+            mirror: mirror.as_mut().map(|spool| spool as &mut dyn Write),
+        };
+        if patch.is_some() {
+            tee.write_all(&Bytes::zeroed(prepared.len(), resources)?)?;
+        } else {
+            tee.write_all(&prepared)?;
+        }
+        let copy_work = copy_work.filter(|_| patch.is_some());
+        let entry = patch
+            .as_ref()
+            .map(|(patch, index, _)| (*index, &entries[*index].name, patch.input_size));
+        let reported = copy_work.zip(entry);
+        if let Some((work, (index, name, size))) = reported {
+            work.entry_started(index, entries.len(), name, size);
+        }
+        let checksums = write_payload(payload, &mut tee, resources, progress, copy_work)?;
+        if let Some((work, (index, name, size))) = reported {
+            work.entry_finished(index, entries.len(), name, size);
+        }
+        checksums
+    };
+    let patched = match (patch, checksums) {
+        (Some((patch, index, header_at)), Some(checksums)) => {
+            let (crc32, hash) = checksums.finish();
+            let patched = patch.render(
+                &entries[index],
+                crc32,
+                hash,
+                &prepared,
+                header_keys,
+                resources,
+            )?;
+            let changed = Error::InvalidArgument("RAR 5 header changed length when patched");
+            let len = prepared.len() as u64;
+            let output = sink
+                .as_seekable()
+                .expect("a patched header has a seekable archive");
+            patch_header(output, header_at, len, &patched, changed.clone())?;
+            if let (Some(spool), Some(at)) = (mirror.as_mut(), mirror_at) {
+                patch_header(spool, at, len, &patched, changed)?;
+            }
+            Some(patched)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Error::InvalidArgument(
+                "RAR 5 member was hashed on its copy without a header to patch",
+            ))
+        }
+    };
+    let Some(patched) = patched else {
+        return Ok(None);
+    };
+    if let (Some(payload), Some((at, distance))) = (quick_open, quick_open_record) {
+        // The record keeps its length, so it is rewritten where it stands.
+        payload.seek_to(at)?;
+        append_quick_open_entry(payload, &mut crate::crc32::Crc32::new(), distance, &patched)?;
+        payload.park();
+    }
+    Ok(Some(patched))
 }
 
 /// Appends one quick-open record: how far back the header sits, then the
@@ -556,6 +1195,8 @@ fn stored_service_block<'a>(
         payload_len: data.len() as u64,
         quick_open_cached: false,
         entry_index: None,
+        patch: None,
+        quick_open_record: None,
     })
 }
 
@@ -567,9 +1208,7 @@ fn stored_service_header(
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedHeader> {
-    let mut extra = Bytes::new(resources);
-    write_extra_record(&mut extra, FHEXTRA_SUBDATA, service_data)?;
-    let specific = stored_file_specific(name, data_len, crc32, 0, None, 0, resources)?;
+    let (specific, extra) = stored_service_parts(name, data_len, crc32, service_data, resources)?;
     prepared_header_image(
         HEAD_SERVICE,
         HFL_EXTRA | HFL_DATA,
@@ -579,6 +1218,19 @@ fn stored_service_header(
         header_keys,
         resources,
     )
+}
+
+fn stored_service_parts(
+    name: &[u8],
+    data_len: u64,
+    crc32: u32,
+    service_data: &[u8],
+    resources: &WriterResources,
+) -> Result<(Bytes, Bytes)> {
+    let mut extra = Bytes::new(resources);
+    write_extra_record(&mut extra, FHEXTRA_SUBDATA, service_data)?;
+    let specific = stored_file_specific(name, data_len, crc32, 0, None, 0, resources)?;
+    Ok((specific, extra))
 }
 
 // Archive-level identification is not a member or a quick-open entry. Its
@@ -614,11 +1266,14 @@ fn producer_block(
         payload_len: data.len() as u64,
         quick_open_cached: false,
         entry_index: None,
+        patch: None,
+        quick_open_record: None,
     })
 }
 
 fn prepare_comment<'a>(
     comment: &ArchiveCommentPlan<'a>,
+    write_keys: &mut WriteKeys<'a>,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedBlock<'a>> {
@@ -629,14 +1284,21 @@ fn prepare_comment<'a>(
             block.quick_open_cached = header_keys.is_none();
             Ok(block)
         }
-        ArchiveCommentPlan::Encrypted { data, password } => {
-            encrypted_service_block(b"CMT", data, &[], password, header_keys, resources)
-        }
+        ArchiveCommentPlan::Encrypted { data, password } => encrypted_service_block(
+            b"CMT",
+            data,
+            &[],
+            password,
+            write_keys,
+            header_keys,
+            resources,
+        ),
     }
 }
 
 fn prepare_service<'a>(
     service: &'a super::ServiceEntry,
+    write_keys: &mut WriteKeys<'a>,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedBlock<'a>> {
@@ -646,6 +1308,7 @@ fn prepare_service<'a>(
             &service.data,
             &[],
             password,
+            write_keys,
             header_keys,
             resources,
         ),
@@ -658,27 +1321,19 @@ fn encrypted_service_block<'a>(
     name: &[u8],
     data: &'a [u8],
     service_data: &[u8],
-    password: &[u8],
+    password: &'a [u8],
+    write_keys: &mut WriteKeys<'a>,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedBlock<'a>> {
     super::validate_nonempty_password(password)?;
-    let mut salt = [0u8; 16];
-    let mut iv = [0u8; 16];
-    crate::write_stream::fill_entropy(
-        &mut salt,
-        "RAR 5 writer could not generate encryption salt",
-    )?;
-    crate::write_stream::fill_entropy(&mut iv, "RAR 5 writer could not generate encryption IV")?;
-    let keys = Rar50Keys::derive(password, salt, WRITE_KDF_COUNT_LOG).map_err(Error::from)?;
+    let (salt, keys) = write_keys.for_password(password)?;
+    let iv = fresh_iv()?;
 
     let mut extra = Bytes::new(resources);
     write_extra_record(&mut extra, FHEXTRA_SUBDATA, service_data)?;
-    write_file_encryption_record(&mut extra, salt, iv, keys.checked_password_record()?)?;
-    write_hash_record_with_value(
-        &mut extra,
-        keys.checked_hash_mac(crate::rar50::blake2sp::hash(data))?,
-    )?;
+    write_file_encryption_record(&mut extra, salt, iv, keys.checked_password_record()?, true)?;
+    // Like plain services, an encrypted one carries a CRC32 only, here as a MAC.
     let specific = stored_file_specific(
         name,
         data.len() as u64,
@@ -713,6 +1368,8 @@ fn encrypted_service_block<'a>(
         payload_len,
         quick_open_cached: false,
         entry_index: None,
+        patch: None,
+        quick_open_record: None,
     })
 }
 
@@ -732,98 +1389,77 @@ fn decoded_rar50_name_len(bytes: &[u8]) -> usize {
         .sum()
 }
 
-/// Builds a member's final header and decides how its payload will be written.
-fn prepare_member(
-    entry: &ArchiveEntry,
+/// Builds a member's header and decides how its payload will be written.
+#[allow(clippy::too_many_arguments)]
+fn prepare_member<'a>(
+    entry: &'a ArchiveEntry,
     member: CompressedMember,
     plan: &EnginePlan<'_>,
+    over: Option<&InPlace>,
+    write_keys: &mut WriteKeys<'a>,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
 ) -> Result<PreparedBlock<'static>> {
+    let hash_on_copy = member.checksums_pending;
     let compression_info = compress::member_compression_info(&plan.compress, &member)?;
     let plain_len = if member.store {
         member.input_size
     } else {
         member.packed.len()
     };
+    let (crc32, hash, input_size) = (member.crc32, member.hash, member.input_size);
     let plain = if member.store {
-        MemberPlainPayload::Stored(PreparedSource::new(&entry.source, &member))
+        MemberPlainPayload::Stored(PreparedSource::new(&entry.source, &member, hash_on_copy))
     } else {
         MemberPlainPayload::Packed(member.packed)
     };
 
-    let mut extra = Bytes::new(resources);
-    let (payload, payload_len, data_crc32, hash) = match entry.password.as_deref() {
+    let (payload, recipe) = match entry.password.as_deref() {
         Some(password) => {
-            let mut salt = [0u8; 16];
-            let mut iv = [0u8; 16];
-            crate::write_stream::fill_entropy(
-                &mut salt,
-                "RAR 5 writer could not generate encryption salt",
-            )?;
-            crate::write_stream::fill_entropy(
-                &mut iv,
-                "RAR 5 writer could not generate encryption IV",
-            )?;
-            let keys =
-                Rar50Keys::derive(password, salt, WRITE_KDF_COUNT_LOG).map_err(Error::from)?;
-            write_file_encryption_record(&mut extra, salt, iv, keys.checked_password_record()?)?;
-            let crc32 = keys.checked_crc_mac(member.crc32)?;
-            let hash = keys.checked_hash_mac(member.hash)?;
+            let (salt, keys) = write_keys.for_password(password)?;
+            // Stored over its attempt, which overwrites every byte under
+            // this IV, a member keeps the IV drawn for it, as a spooled one does.
+            let iv = match over.and_then(|member| member.recipe.encryption.as_ref()) {
+                Some(attempt) => attempt.iv,
+                None => fresh_iv()?,
+            };
+            let recipe = MemberHeader {
+                compression_info,
+                input_size,
+                // Encryption pads the payload up to the cipher block size.
+                payload_len: padded_to_cipher_block(plain_len)?,
+                encryption: Some(MemberEncryption {
+                    salt,
+                    iv,
+                    keys: keys.clone(),
+                }),
+            };
             (
                 Payload::Encrypted {
                     plain: Owned::new(plain.into(), resources)?,
                     keys,
                     iv,
                 },
-                // Encryption pads the payload up to the cipher block size.
-                plain_len.div_ceil(16) * 16,
-                crc32,
-                hash,
+                recipe,
             )
         }
-        None => (plain.into(), plain_len, member.crc32, member.hash),
+        None => (
+            plain.into(),
+            MemberHeader {
+                compression_info,
+                input_size,
+                payload_len: plain_len,
+                encryption: None,
+            },
+        ),
     };
-    // A link has no file payload to hash; its target is protected by the header CRC.
-    if entry.redirection.is_none() {
-        write_hash_record_with_value(&mut extra, hash)?;
-    }
-    super::headers::write_mtime_record(&mut extra, entry.mtime, entry.mtime_nanoseconds)?;
-    if let Some(times) = entry.file_times {
-        write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
-    }
-    if let Some(link) = &entry.redirection {
-        let mut record = Bytes::new(resources);
-        record.vint(link.redirection_type)?;
-        record.vint(link.flags)?;
-        record.vint(link.target_name.len() as u64)?;
-        record.extend_from_slice(&link.target_name)?;
-        write_extra_record(&mut extra, super::super::FHEXTRA_REDIR, &record)?;
-    }
-
-    let specific = file_specific(
-        &entry.name,
-        // Match Unix link stat size, while the packed payload remains empty.
-        entry
-            .redirection
-            .as_ref()
-            .map_or(member.input_size, |link| {
-                entry
-                    .redirection_size
-                    .unwrap_or_else(|| decoded_rar50_name_len(&link.target_name) as u64)
-            }),
-        data_crc32,
-        entry.attributes,
-        entry.mtime.filter(|_| entry.mtime_nanoseconds.is_none()),
-        compression_info,
-        entry.host_os,
-        entry.is_directory,
-        resources,
-    )?;
-    let header = prepared_header_image(
+    let (specific, extra) = recipe.parts(entry, crc32, hash, resources)?;
+    let header = prepared_header_image_at_least(
+        over.map_or(0, InPlace::header_len),
+        over.and_then(|member| member.iv),
         HEAD_FILE,
-        HFL_EXTRA | HFL_DATA,
-        Some(payload_len),
+        member_header_flags(&extra),
+        Some(recipe.payload_len),
         &specific,
         &extra,
         header_keys,
@@ -833,34 +1469,445 @@ fn prepare_member(
     Ok(PreparedBlock {
         header,
         payload,
-        payload_len,
+        payload_len: recipe.payload_len,
         quick_open_cached: true,
         entry_index: None,
+        patch: hash_on_copy.then_some(recipe),
+        quick_open_record: None,
     })
 }
 
+/// A plain member with a CRC32 and its time in the base header has no extra
+/// records, and then no extra area either.
+fn member_header_flags(extra: &[u8]) -> u64 {
+    if extra.is_empty() {
+        HFL_DATA
+    } else {
+        HFL_DATA | HFL_EXTRA
+    }
+}
+
+/// Only a member that is never stored instead needs room past its size.
+fn reserved_width(input_size: u64, may_store: bool, encrypted: bool) -> Result<usize> {
+    let most = if may_store {
+        input_size
+    } else {
+        crate::codec::rar50::packed_most(input_size)
+    };
+    let most = if encrypted {
+        padded_to_cipher_block(most)?
+    } else {
+        most
+    };
+    Ok((u64::BITS - most.leading_zeros()).div_ceil(7).max(1) as usize)
+}
+
+/// Spooling a large member costs as much temp disk as it packs to.
+struct InPlace {
+    recipe: MemberHeader,
+    cipher: Option<OutgoingCipher>,
+    header_at: u64,
+    header_len: usize,
+    /// The provisional header's, so the patched one draws no entropy.
+    iv: Option<[u8; 16]>,
+    /// Fixed by the declared size, so the archive does not depend on threads.
+    width: usize,
+    /// Neither solid nor under an explicit filter, which keep whatever they pack to.
+    may_store: bool,
+    written: u64,
+}
+
+impl InPlace {
+    #[allow(clippy::too_many_arguments)]
+    fn open<'a>(
+        entry: &'a ArchiveEntry,
+        index: usize,
+        input_size: u64,
+        plan: &EnginePlan<'_>,
+        sink: &mut CancellableOutput<'_, '_>,
+        write_keys: &mut WriteKeys<'a>,
+        header_keys: Option<&HeaderEncryptionKeys>,
+        resources: &WriterResources,
+    ) -> Result<Self> {
+        let compress = &plan.compress;
+        // Drawn where a spooled member draws them, so both outputs draw alike.
+        let encryption = match entry.password.as_deref() {
+            Some(password) => {
+                let (salt, keys) = write_keys.for_password(password)?;
+                Some(MemberEncryption {
+                    salt,
+                    iv: fresh_iv()?,
+                    keys,
+                })
+            }
+            None => None,
+        };
+        let cipher = encryption
+            .as_ref()
+            .map(|encryption| OutgoingCipher::new(&encryption.keys, encryption.iv, resources))
+            .transpose()?;
+        let recipe = MemberHeader {
+            compression_info: super::filter_policy::compression_info(
+                compress.algorithm_version,
+                compress.method,
+                compress.dictionary_size,
+                compress.solid && index > 0,
+            )?,
+            input_size,
+            payload_len: 0,
+            encryption,
+        };
+        let may_store = super::filter_policy::should_store_compressed_payload(
+            input_size,
+            input_size,
+            compress.solid,
+            &compress.filter_policy,
+        );
+        let width = reserved_width(input_size, may_store, cipher.is_some())?;
+        // A placeholder hash keeps the provisional header as long as its patch.
+        let placeholder = compress.blake2sp.then_some([0; 32]);
+        let header = Self::header(
+            &recipe,
+            entry,
+            0,
+            placeholder,
+            0,
+            width,
+            header_keys,
+            None,
+            resources,
+        )?;
+        let output = sink
+            .as_seekable()
+            .expect("a member goes out in place only to a seekable archive");
+        let header_at = output.stream_position()?;
+        output.write_all(&header)?;
+        Ok(Self {
+            recipe,
+            cipher,
+            header_at,
+            header_len: header.len(),
+            iv: header_keys.map(|_| header[..16].try_into().expect("sixteen bytes")),
+            width,
+            may_store,
+            written: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn header(
+        recipe: &MemberHeader,
+        entry: &ArchiveEntry,
+        crc32: u32,
+        hash: Option<[u8; 32]>,
+        packed_len: u64,
+        width: usize,
+        header_keys: Option<&HeaderEncryptionKeys>,
+        iv: Option<[u8; 16]>,
+        resources: &WriterResources,
+    ) -> Result<Bytes> {
+        let (specific, extra) = recipe.parts(entry, crc32, hash, resources)?;
+        reserved_header_image(
+            HEAD_FILE,
+            member_header_flags(&extra),
+            packed_len,
+            width,
+            &specific,
+            &extra,
+            header_keys,
+            iv,
+            resources,
+        )
+    }
+
+    fn header_len(&self) -> usize {
+        self.header_len
+    }
+
+    /// Bytes that reach the size of a member that may be stored are not written.
+    fn write(&mut self, bytes: &[u8], sink: &mut CancellableOutput<'_, '_>) -> Result<()> {
+        let written = self.written + bytes.len() as u64;
+        if !self.may_store || written < self.recipe.input_size {
+            match self.cipher.as_mut() {
+                Some(cipher) => cipher.write(bytes, sink.writer())?,
+                None => sink.writer().write_all(bytes)?,
+            }
+            self.written = written;
+        } else {
+            self.written = self.recipe.input_size;
+        }
+        Ok(())
+    }
+
+    fn close(
+        mut self,
+        entry: &ArchiveEntry,
+        closed: &ClosedMember,
+        sink: &mut CancellableOutput<'_, '_>,
+        header_keys: Option<&HeaderEncryptionKeys>,
+        resources: &WriterResources,
+    ) -> Result<Option<Bytes>> {
+        let output = sink
+            .as_seekable()
+            .expect("a member goes out in place only to a seekable archive");
+        if closed.store {
+            output.seek(std::io::SeekFrom::Start(self.header_at))?;
+            return Ok(None);
+        }
+        if closed.packed_len != self.written {
+            return Err(Error::InvalidArgument(
+                "RAR 5 member packed in place is not the size written",
+            ));
+        }
+        let payload_len = match self.cipher.take() {
+            Some(cipher) => {
+                cipher.finish(output)?;
+                padded_to_cipher_block(closed.packed_len)?
+            }
+            None => closed.packed_len,
+        };
+        let header = Self::header(
+            &self.recipe,
+            entry,
+            closed.crc32,
+            closed.hash,
+            payload_len,
+            self.width,
+            header_keys,
+            self.iv,
+            resources,
+        )?;
+        patch_header(
+            output,
+            self.header_at,
+            self.header_len as u64,
+            &header,
+            Error::InvalidArgument("RAR 5 header changed length when patched"),
+        )?;
+        Ok(Some(header))
+    }
+}
+
+fn padded_to_cipher_block(len: u64) -> Result<u64> {
+    len.checked_next_multiple_of(16)
+        .ok_or(Error::InvalidArgument(
+            "RAR 5 encrypted data size overflows",
+        ))
+}
+
+/// Encrypting as the bytes go out means a packed member is never spooled.
+#[cfg(feature = "encryption")]
+struct OutgoingCipher {
+    cipher: crate::crypto::rar50::Rar50Cipher,
+    buffer: Bytes,
+    pending: usize,
+}
+
+#[cfg(feature = "encryption")]
+impl OutgoingCipher {
+    const CHUNK: usize = 64 * 1024;
+
+    fn new(keys: &Rar50Keys, iv: [u8; 16], resources: &WriterResources) -> Result<Self> {
+        Ok(Self {
+            cipher: crate::crypto::rar50::Rar50Cipher::new(keys.key, iv),
+            buffer: Bytes::zeroed(Self::CHUNK, resources)?,
+            pending: 0,
+        })
+    }
+
+    fn write(&mut self, mut bytes: &[u8], output: &mut dyn Write) -> Result<()> {
+        while !bytes.is_empty() {
+            let take = bytes.len().min(Self::CHUNK - self.pending);
+            self.buffer[self.pending..self.pending + take].copy_from_slice(&bytes[..take]);
+            self.pending += take;
+            bytes = &bytes[take..];
+            let whole = self.pending & !15;
+            self.cipher
+                .encrypt_in_place(&mut self.buffer[..whole])
+                .map_err(super::map_rar50_crypto_error)?;
+            output.write_all(&self.buffer[..whole])?;
+            self.buffer.copy_within(whole..self.pending, 0);
+            self.pending -= whole;
+        }
+        Ok(())
+    }
+
+    /// Zero padding, as a spooled member gets, so both outputs match.
+    fn finish(mut self, output: &mut dyn Write) -> Result<()> {
+        let padded = padded_to_cipher_block(self.pending as u64)? as usize;
+        self.buffer[self.pending..padded].fill(0);
+        self.cipher
+            .encrypt_in_place(&mut self.buffer[..padded])
+            .map_err(super::map_rar50_crypto_error)?;
+        output.write_all(&self.buffer[..padded])?;
+        Ok(())
+    }
+}
+
+/// Without encryption no member has a password, so none is encrypted in place.
+#[cfg(not(feature = "encryption"))]
+enum OutgoingCipher {}
+
+#[cfg(not(feature = "encryption"))]
+impl OutgoingCipher {
+    fn new(_: &Rar50Keys, _: [u8; 16], _: &WriterResources) -> Result<Self> {
+        Err(Error::FeatureDisabled {
+            feature: "encryption",
+        })
+    }
+
+    fn write(&mut self, _: &[u8], _: &mut dyn Write) -> Result<()> {
+        match *self {}
+    }
+
+    fn finish(self, _: &mut dyn Write) -> Result<()> {
+        match self {}
+    }
+}
+
+/// Everything in a member's header but its checksums.
+struct MemberHeader {
+    compression_info: u64,
+    input_size: u64,
+    payload_len: u64,
+    encryption: Option<MemberEncryption>,
+}
+
+struct MemberEncryption {
+    salt: [u8; 16],
+    iv: [u8; 16],
+    keys: Rar50Keys,
+}
+
+impl MemberHeader {
+    /// The CRC32 always goes in; the BLAKE2sp hash record only when the
+    /// archive keeps hashes.
+    fn parts(
+        &self,
+        entry: &ArchiveEntry,
+        crc32: u32,
+        hash: Option<[u8; 32]>,
+        resources: &WriterResources,
+    ) -> Result<(Bytes, Bytes)> {
+        let mut extra = Bytes::new(resources);
+        let (data_crc32, hash) = match &self.encryption {
+            Some(encryption) => {
+                write_file_encryption_record(
+                    &mut extra,
+                    encryption.salt,
+                    encryption.iv,
+                    encryption.keys.checked_password_record()?,
+                    true,
+                )?;
+                (
+                    encryption.keys.checked_crc_mac(crc32)?,
+                    hash.map(|hash| encryption.keys.checked_hash_mac(hash))
+                        .transpose()?,
+                )
+            }
+            None => (crc32, hash),
+        };
+        // A link has no file payload to hash; its target is protected by the header CRC.
+        if let Some(hash) = hash.filter(|_| entry.redirection.is_none()) {
+            write_hash_record_with_value(&mut extra, hash)?;
+        }
+        super::headers::write_mtime_record(&mut extra, entry.mtime, entry.mtime_nanoseconds)?;
+        if let Some(times) = entry.file_times {
+            write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
+        }
+        if let Some(link) = &entry.redirection {
+            let mut record = Bytes::new(resources);
+            record.vint(link.redirection_type)?;
+            record.vint(link.flags)?;
+            record.vint(link.target_name.len() as u64)?;
+            record.extend_from_slice(&link.target_name)?;
+            write_extra_record(&mut extra, super::super::FHEXTRA_REDIR, &record)?;
+        }
+
+        let specific = file_specific(
+            &entry.name,
+            // Match Unix link stat size, while the packed payload remains empty.
+            entry.redirection.as_ref().map_or(self.input_size, |link| {
+                entry
+                    .redirection_size
+                    .unwrap_or_else(|| decoded_rar50_name_len(&link.target_name) as u64)
+            }),
+            data_crc32,
+            entry.attributes,
+            entry.mtime.filter(|_| entry.mtime_nanoseconds.is_none()),
+            self.compression_info,
+            entry.host_os,
+            entry.is_directory,
+            resources,
+        )?;
+        Ok((specific, extra))
+    }
+
+    /// The header again with the copy's checksums, at the prepared length.
+    fn render(
+        &self,
+        entry: &ArchiveEntry,
+        crc32: u32,
+        hash: Option<[u8; 32]>,
+        prepared: &[u8],
+        header_keys: Option<&HeaderEncryptionKeys>,
+        resources: &WriterResources,
+    ) -> Result<Bytes> {
+        let (specific, extra) = self.parts(entry, crc32, hash, resources)?;
+        repeated_header_image(
+            prepared,
+            HEAD_FILE,
+            member_header_flags(&extra),
+            Some(self.payload_len),
+            &specific,
+            &extra,
+            header_keys,
+            resources,
+        )
+    }
+}
+
+/// Only a member hashed on its copy has not been measured before, so running
+/// short while it is encrypted is the source's doing.
+fn short_copy_error(hashed_on_copy: bool, error: Error) -> Error {
+    if hashed_on_copy
+        && matches!(&error, Error::Io(io) if io.kind == std::io::ErrorKind::UnexpectedEof)
+    {
+        Error::SourceChanged("entry source size changed while writing")
+    } else {
+        error
+    }
+}
+
+/// Returns the payload's checksums when it was hashed on its copy.
 fn write_payload(
     payload: Payload<'_>,
     output: &mut dyn Write,
     resources: &WriterResources,
     progress: Option<ProgressReporter<'_>>,
-) -> Result<()> {
+    copy_work: Option<&WorkTracker<'_>>,
+) -> Result<Option<ChecksumSink>> {
     check_cancelled(progress)?;
     match payload {
         Payload::Borrowed(data) => {
             output.write_all(data)?;
-            Ok(())
+            Ok(None)
         }
         Payload::Stored(source) => {
-            let mut reader = source.open()?;
-            let copied = std::io::copy(&mut reader.by_ref().take(source.len), output)?;
-            reader.finish(&source, copied)?;
+            let work = copy_work.filter(|_| source.hashed_on_copy);
+            let pipelined = crate::output_pipeline::admit_with(source.len, |bytes| {
+                resources.reserve_preparation(bytes).ok()
+            });
+            let checksums = match pipelined {
+                Some(_charge) => copy_stored_pipelined(&source, output, work)?,
+                None => copy_stored_inline(&source, output, resources, work)?,
+            };
             source.source.release();
-            Ok(())
+            Ok(checksums)
         }
         Payload::Packed(mut packed) => {
             packed.copy_to(output)?;
-            Ok(())
+            Ok(None)
         }
         Payload::Encrypted { plain, keys, iv } => {
             const ENCRYPT_CHUNK: usize = 64 * 1024;
@@ -875,7 +1922,7 @@ fn write_payload(
             })?;
             match plain.into_inner() {
                 PlainPayload::Stored(source) => {
-                    let mut reader = source.open()?;
+                    let mut reader = source.open(copy_work.filter(|_| source.hashed_on_copy))?;
                     encrypt_reader_to(
                         &mut reader,
                         source.len,
@@ -885,10 +1932,11 @@ fn write_payload(
                         ENCRYPT_CHUNK,
                         progress,
                         resources,
-                    )?;
-                    reader.finish(&source, source.len)?;
+                    )
+                    .map_err(|error| short_copy_error(source.hashed_on_copy, error))?;
+                    let checksums = reader.finish(&source, source.len)?;
                     source.source.release();
-                    Ok(())
+                    Ok(checksums)
                 }
                 PlainPayload::Packed(mut packed) => {
                     let len = packed.len();
@@ -902,20 +1950,124 @@ fn write_payload(
                         ENCRYPT_CHUNK,
                         progress,
                         resources,
-                    )
+                    )?;
+                    Ok(None)
                 }
                 PlainPayload::Borrowed(mut data) => {
                     let len = data.len() as u64;
                     encrypt_reader_to(
                         &mut data, len, output, &keys, iv, chunk_size, progress, resources,
-                    )
+                    )?;
+                    Ok(None)
                 }
             }
         }
     }
 }
 
+fn copy_stored_inline(
+    source: &PreparedSource,
+    output: &mut dyn Write,
+    resources: &WriterResources,
+    work: Option<&WorkTracker<'_>>,
+) -> Result<Option<ChecksumSink>> {
+    let mut reader = source.open(work)?;
+    let mut buffer = Bytes::zeroed(super::stored_block_len(source.len), resources)?;
+    let mut copied = 0u64;
+    while copied < source.len {
+        let want = (source.len - copied).min(buffer.len() as u64) as usize;
+        let read = reader.read(&mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        copied += read as u64;
+    }
+    reader.finish(source, copied)
+}
+
+fn copy_stored_pipelined(
+    source: &PreparedSource,
+    output: &mut dyn Write,
+    work: Option<&WorkTracker<'_>>,
+) -> Result<Option<ChecksumSink>> {
+    let mut integrity = source.checksum_sink();
+    // The producer and the checksum thread already fill a cap of two, so BLAKE2sp gets no split helper.
+    let hash_cap = (crate::parallel::threads() <= 2).then_some(1);
+    crate::output_pipeline::run(
+        |chunks| produce_stored(source, work, chunks),
+        &mut |chunk: &[u8]| {
+            let _cap = crate::parallel::ThreadCap::set(hash_cap);
+            integrity.update(chunk);
+        },
+        output,
+    )
+    .map_err(|error| match error {
+        crate::output_pipeline::PipeError::Produce(error) => error,
+        crate::output_pipeline::PipeError::Write(error) => error.into(),
+    })?;
+    source.finish_checksums(integrity)
+}
+
+fn produce_stored(
+    source: &PreparedSource,
+    work: Option<&WorkTracker<'_>>,
+    chunks: &mut crate::output_pipeline::Chunks<'_>,
+) -> Result<()> {
+    let mut reader = source.source.open()?;
+    let mut copied = 0u64;
+    while copied < source.len {
+        let space = chunks.space()?;
+        let want = (source.len - copied).min(space.len() as u64) as usize;
+        let read = reader.read(&mut space[..want])?;
+        if read == 0 {
+            break;
+        }
+        chunks.commit(read)?;
+        copied += read as u64;
+        if work.is_some_and(|work| !work.advance(read as u64)) {
+            return Err(Error::Cancelled);
+        }
+    }
+    crate::write_stream::check_source_length(
+        &mut *reader,
+        copied,
+        source.len,
+        "entry source size changed while writing",
+    )
+}
+
 /// Computes the recovery record over `prefix` and writes its service block.
+/// Length of the recovery block [`write_recovery_service`] writes over
+/// `prefix_len` bytes, header included.
+fn recovery_block_len(
+    prefix_len: u64,
+    recovery_percent: u64,
+    header_encrypted: bool,
+    resources: &WriterResources,
+) -> Result<u64> {
+    #[cfg(not(feature = "recovery"))]
+    {
+        let _ = (prefix_len, recovery_percent, header_encrypted, resources);
+        Err(Error::FeatureDisabled {
+            feature: "recovery",
+        })
+    }
+    #[cfg(feature = "recovery")]
+    {
+        let payload_len = plan_inline_recovery(prefix_len, recovery_percent)?.payload_size()?;
+        let mut service_data = Bytes::new(resources);
+        service_data.vint(recovery_percent)?;
+        super::layout::stored_service_block_len(
+            b"RR",
+            payload_len,
+            &service_data,
+            header_encrypted,
+            resources,
+        )
+    }
+}
+
 fn write_recovery_service(
     recovery_percent: u64,
     prefix: &mut Spool,
@@ -924,15 +2076,51 @@ fn write_recovery_service(
     progress: Option<ProgressReporter<'_>>,
     output: &mut dyn Write,
 ) -> Result<u64> {
+    let prefix_len = prefix.len();
+    prefix.rewind()?;
+    recovery_service(
+        recovery_percent,
+        prefix,
+        prefix_len,
+        header_keys,
+        resources,
+        progress,
+    )?
+    .write_to(output)
+}
+
+/// Built before it is written, as its prefix may be read from the same output.
+struct RecoveryService {
+    header: Bytes,
+    payload: Spool,
+}
+
+impl RecoveryService {
+    fn write_to(mut self, output: &mut dyn Write) -> Result<u64> {
+        output.write_all(&self.header)?;
+        let payload_len = self.payload.len();
+        self.payload.copy_to(output)?;
+        Ok(self.header.len() as u64 + payload_len)
+    }
+}
+
+fn recovery_service(
+    recovery_percent: u64,
+    prefix: &mut (impl Read + Seek),
+    prefix_len: u64,
+    header_keys: Option<&HeaderEncryptionKeys>,
+    resources: &WriterResources,
+    progress: Option<ProgressReporter<'_>>,
+) -> Result<RecoveryService> {
     #[cfg(not(feature = "recovery"))]
     {
         let _ = (
             recovery_percent,
             prefix,
+            prefix_len,
             header_keys,
             resources,
             progress,
-            output,
         );
         Err(Error::FeatureDisabled {
             feature: "recovery",
@@ -944,20 +2132,20 @@ fn write_recovery_service(
             return recovery_service_with_allowance(
                 recovery_percent,
                 prefix,
+                prefix_len,
                 header_keys,
                 resources,
                 progress,
-                output,
                 allowance,
             );
         }
         recovery_service_with_allowance(
             recovery_percent,
             prefix,
+            prefix_len,
             header_keys,
             resources,
             progress,
-            output,
             &crate::codec::workspace::Allowance::default(),
         )
     }
@@ -966,14 +2154,13 @@ fn write_recovery_service(
 #[cfg(feature = "recovery")]
 fn recovery_service_with_allowance<B: crate::codec::workspace::Budget>(
     recovery_percent: u64,
-    prefix: &mut Spool,
+    prefix: &mut (impl Read + Seek),
+    prefix_len: u64,
     header_keys: Option<&HeaderEncryptionKeys>,
     resources: &WriterResources,
     progress: Option<ProgressReporter<'_>>,
-    output: &mut dyn Write,
     allowance: &B,
-) -> Result<u64> {
-    let prefix_len = prefix.len();
+) -> Result<RecoveryService> {
     let plan = plan_inline_recovery(prefix_len, recovery_percent)?;
     let (mode, required) = choose_recovery_memory_mode(plan, resources.memory_limit())?;
     let (mode, required) = if let Some(allowance) = &resources.execution {
@@ -996,7 +2183,6 @@ fn recovery_service_with_allowance<B: crate::codec::workspace::Budget>(
         crate::recovery::rar5::RecoveryMemoryMode::Resident => None,
     };
     let mut payload = Spool::create(resources)?;
-    prefix.rewind()?;
     let built = streamed_recovery_with_allowance(
         &mut CancellableIo {
             inner: prefix,
@@ -1059,16 +2245,39 @@ fn recovery_service_with_allowance<B: crate::codec::workspace::Budget>(
             resources,
         )?,
     };
-    output.write_all(&header)?;
-    payload.copy_to(output)?;
-    Ok(header.len() as u64 + built.payload_len)
+    Ok(RecoveryService { header, payload })
+}
+
+/// Positions count from the archive, as the output may hold a prefix before it.
+struct ReadBack<'a> {
+    output: &'a mut dyn crate::write_stream::ReadSeekWrite,
+    start: u64,
+}
+
+impl Read for ReadBack<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.output.read(buffer)
+    }
+}
+
+impl Seek for ReadBack<'_> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let from = match from {
+            SeekFrom::Start(at) => SeekFrom::Start(self.start + at),
+            relative => relative,
+        };
+        self.output
+            .seek(from)?
+            .checked_sub(self.start)
+            .ok_or_else(|| std::io::Error::other("read back before the archive"))
+    }
 }
 
 /// Writes to the archive and, when a recovery record is coming, keeps a copy
 /// for the parity pass to read.
 struct Tee<'a> {
     output: &'a mut dyn Write,
-    mirror: Option<&'a mut Spool>,
+    mirror: Option<&'a mut dyn Write>,
 }
 
 impl Write for Tee<'_> {
@@ -1091,105 +2300,111 @@ enum FragmentSource {
     Stored {
         prepared: PreparedSource,
         emitted: Owned<ChecksumSink>,
+        /// Open from the first fragment to the last, so the member is read
+        /// once, front to back, whatever volumes it is cut across.
+        reader: Option<Box<dyn crate::EntryReader>>,
     },
 }
 
+/// What copying a fragment learnt about the bytes copied.
+struct Emitted {
+    /// The fragment's own checksums, when they were asked for.
+    fragment: Option<FragmentChecksums>,
+    /// The whole member's, after its last fragment, when it is hashed on its copy.
+    member: Option<FragmentChecksums>,
+}
+
 impl FragmentSource {
-    /// Checksums of the bytes a fragment will store, read ahead of writing them.
-    ///
-    /// The fragment's header carries these and the header goes out before the
-    /// payload, so the range is read twice: once here and once to copy it. The
-    /// alternative is patching the fields after the copy, which an encrypted
-    /// header will not allow.
-    fn checksums_range(
-        &mut self,
-        start: u64,
-        len: u64,
-        progress: Option<ProgressReporter<'_>>,
-    ) -> Result<FragmentChecksums> {
-        let mut sink = ChecksumSink::default();
-        self.copy_range_unverified(
-            start,
-            len,
-            &mut CancellableIo {
-                inner: &mut sink,
-                progress,
-            },
-        )?;
-        Ok(FragmentChecksums {
-            crc32: sink.crc.finish(),
-            hash: sink.hash.finalize(),
-        })
+    /// Whether the member is read from its source as it is cut into volumes,
+    /// and hashed then.
+    fn hashed_on_copy(&self) -> bool {
+        matches!(self, Self::Stored { prepared, .. } if prepared.hashed_on_copy)
     }
 
+    /// Copies a fragment's bytes to `output`, returning their checksums when
+    /// asked, so the fragment's header can be patched without a second read.
+    /// The fragments of a member are copied in order.
+    #[allow(clippy::too_many_arguments)]
     fn emit_range(
         &mut self,
         start: u64,
         len: u64,
         output: &mut dyn Write,
-        expected_fragment: Option<FragmentChecksums>,
+        want_checksums: bool,
+        blake2sp: bool,
         resources: &WriterResources,
-    ) -> Result<()> {
-        let Self::Stored { prepared, emitted } = self else {
-            return self.copy_range_unverified(start, len, output);
-        };
-        let mut buffer = Bytes::zeroed(64 * 1024, resources)?;
-        let mut reader = prepared.source.open()?;
-        reader.seek(std::io::SeekFrom::Start(start))?;
-        let mut fragment = ChecksumSink::default();
-        let mut remaining = len;
-        while remaining != 0 {
-            let want = remaining.min(buffer.len() as u64) as usize;
-            reader.read_exact(&mut buffer[..want])?;
-            output.write_all(&buffer[..want])?;
-            emitted.write_all(&buffer[..want])?;
-            if expected_fragment.is_some() {
-                fragment.write_all(&buffer[..want])?;
-            }
-            remaining -= want as u64;
-        }
-        if let Some(expected) = expected_fragment {
-            if fragment.crc.finish() != expected.crc32 || fragment.hash.finalize() != expected.hash
-            {
-                return Err(Error::SourceChanged(
-                    "entry source contents changed while writing",
-                ));
-            }
-        }
-        if start + len == prepared.len {
-            crate::write_stream::check_source_length(
-                &mut *reader,
-                start + len,
-                prepared.len,
-                "entry source size changed while writing",
-            )?;
-            prepared.verify(std::mem::take(&mut **emitted))?;
-        }
-        Ok(())
-    }
-
-    fn copy_range_unverified(
-        &mut self,
-        start: u64,
-        len: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
+        copy_work: Option<&WorkTracker<'_>>,
+    ) -> Result<Emitted> {
+        let mut fragment = want_checksums.then(|| ChecksumSink::new(blake2sp));
+        let mut member = None;
         match self {
             Self::Packed(spool) => {
-                spool.copy_range_to(start, len, output)?;
+                spool.copy_range_to(
+                    start,
+                    len,
+                    &mut Tee {
+                        output,
+                        mirror: fragment.as_mut().map(|sink| sink as &mut dyn Write),
+                    },
+                )?;
             }
-            Self::Stored { prepared, .. } => {
-                let mut reader = prepared.source.open()?;
-                reader.seek(std::io::SeekFrom::Start(start))?;
-                let copied = std::io::copy(&mut reader.by_ref().take(len), output)?;
-                if copied != len {
-                    return Err(Error::SourceChanged(
+            Self::Stored {
+                prepared,
+                emitted,
+                reader,
+            } => {
+                let mut buffer = Bytes::zeroed(64 * 1024, resources)?;
+                let open = match reader {
+                    Some(open) => open,
+                    None => {
+                        let mut opened = prepared.source.open()?;
+                        opened.seek(std::io::SeekFrom::Start(start))?;
+                        reader.insert(opened)
+                    }
+                };
+                let work = copy_work.filter(|_| prepared.hashed_on_copy);
+                let mut remaining = len;
+                while remaining != 0 {
+                    let want = remaining.min(buffer.len() as u64) as usize;
+                    open.read_exact(&mut buffer[..want])
+                        .map_err(|error| match error.kind() {
+                            std::io::ErrorKind::UnexpectedEof => {
+                                Error::SourceChanged("entry source size changed while writing")
+                            }
+                            _ => error.into(),
+                        })?;
+                    output.write_all(&buffer[..want])?;
+                    emitted.write_all(&buffer[..want])?;
+                    if let Some(fragment) = fragment.as_mut() {
+                        fragment.write_all(&buffer[..want])?;
+                    }
+                    if let Some(work) = work {
+                        if !work.advance(want as u64) {
+                            return Err(Error::Cancelled);
+                        }
+                    }
+                    remaining -= want as u64;
+                }
+                if start + len == prepared.len {
+                    crate::write_stream::check_source_length(
+                        &mut **open,
+                        start + len,
+                        prepared.len,
                         "entry source size changed while writing",
-                    ));
+                    )?;
+                    *reader = None;
+                    let blake2sp = prepared.hash.is_some();
+                    let copied = std::mem::replace(&mut **emitted, ChecksumSink::new(blake2sp));
+                    member = prepared
+                        .finish_checksums(copied)?
+                        .map(FragmentChecksums::from);
                 }
             }
         }
-        Ok(())
+        Ok(Emitted {
+            fragment: fragment.map(FragmentChecksums::from),
+            member,
+        })
     }
 }
 
@@ -1197,28 +2412,49 @@ impl FragmentSource {
 #[derive(Clone, Copy)]
 struct FragmentChecksums {
     crc32: u32,
-    hash: [u8; 32],
+    hash: Option<[u8; 32]>,
 }
 
-/// Discards what it is given and keeps the running checksums.
+impl From<ChecksumSink> for FragmentChecksums {
+    fn from(sink: ChecksumSink) -> Self {
+        let (crc32, hash) = sink.finish();
+        Self { crc32, hash }
+    }
+}
+
+/// Discards what it is given and keeps the running checksums: a CRC32, and a
+/// BLAKE2sp hash only for an archive that stores one.
 struct ChecksumSink {
     crc: crate::crc32::Crc32,
-    hash: crate::rar50::blake2sp::Hasher,
+    hash: Option<crate::rar50::blake2sp::Hasher>,
 }
 
-impl Default for ChecksumSink {
-    fn default() -> Self {
+impl ChecksumSink {
+    fn new(blake2sp: bool) -> Self {
         Self {
             crc: crate::crc32::Crc32::new(),
-            hash: crate::rar50::blake2sp::Hasher::new(),
+            hash: blake2sp.then(crate::rar50::blake2sp::Hasher::new),
         }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.crc.update(bytes);
+        if let Some(hash) = &mut self.hash {
+            hash.update(bytes);
+        }
+    }
+
+    fn finish(self) -> (u32, Option<[u8; 32]>) {
+        (
+            self.crc.finish(),
+            self.hash.map(crate::rar50::blake2sp::Hasher::finalize),
+        )
     }
 }
 
 impl Write for ChecksumSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.crc.update(buf);
-        self.hash.update(buf);
+        self.update(buf);
         Ok(buf.len())
     }
 
@@ -1233,12 +2469,12 @@ struct VolumeMember<'a> {
     is_directory: bool,
     mtime: Option<u32>,
     mtime_nanoseconds: Option<u32>,
-    file_times: Option<crate::FileTimes>,
+    file_times: Option<crate::file_times::TimeRecord>,
     attributes: u64,
     host_os: u64,
     unpacked_size: u64,
     crc32: u32,
-    hash: [u8; 32],
+    hash: Option<[u8; 32]>,
     compression_info: u64,
     payload_len: u64,
     source: FragmentSource,
@@ -1268,28 +2504,30 @@ impl compress::CompressionProgress for MemberProgress<'_, '_> {
 }
 
 /// Writes a multi-volume archive, handing each volume to `sink` as it is
-/// finished rather than keeping the set in memory.
-pub(super) fn write_volumes(
-    entries: &[ArchiveEntry],
-    plan: EnginePlan<'_>,
-    max_payload_per_volume: u64,
+/// finished rather than keeping the set in memory. No volume is longer than
+/// `volume_size` bytes, headers and recovery record included.
+pub(super) fn write_volumes<'a>(
+    entries: &'a [ArchiveEntry],
+    plan: EnginePlan<'a>,
+    volume_size: u64,
     sink: &mut dyn super::VolumeSink,
     resources: &WriterResources,
 ) -> Result<()> {
-    if max_payload_per_volume == 0 {
-        return Err(Error::InvalidArgument("RAR 5 volume payload size is zero"));
+    if volume_size == 0 {
+        return Err(Error::InvalidArgument("RAR 5 volume size is zero"));
     }
     for entry in entries {
         super::validate_entry(entry)?;
     }
 
+    let mut write_keys = WriteKeys::default();
     let header_keys = if plan.header_encrypted {
         let password = header_encryption_password(
             plan.header_password
                 .into_iter()
                 .chain(entries.iter().filter_map(|entry| entry.password.as_deref())),
         )?;
-        Some(header_encryption_keys(password)?)
+        Some(header_encryption_keys(&mut write_keys, password)?)
     } else {
         None
     };
@@ -1313,7 +2551,11 @@ pub(super) fn write_volumes(
         crate::WriteOperation::Compression,
         total_input,
     );
-    let compressed = compress::compress_members_with_context(
+    // A stored member is not read until it is copied, and is hashed then: a
+    // fragment's header is patched after its bytes in every volume, so the
+    // last one can take the member's checksums from the copy.
+    let mut compressed = Records::new(entries.len(), resources)?;
+    compress::compress_members_in_order(
         &sources,
         &plan.compress,
         resources,
@@ -1322,16 +2564,13 @@ pub(super) fn write_volumes(
             work: &work,
         },
         &|index, error| member_error(error, &entries[index].name, "compressing"),
+        true,
+        &|_, _| false,
+        &mut |_, handed| match handed {
+            Handed::Member(member) => compressed.push(member),
+            _ => unreachable!("no member goes out straight"),
+        },
     )?;
-
-    let mut members = Records::new(entries.len(), resources)?;
-    for (entry, member) in entries.iter().zip(compressed) {
-        check_cancelled(plan.progress)?;
-        members.push(
-            prepare_volume_member(entry, member, &plan, resources)
-                .map_err(|error| member_error(error, &entry.name, "preparing volume payload"))?,
-        )?;
-    }
     if !work.finish() {
         return Err(Error::Cancelled);
     }
@@ -1345,23 +2584,73 @@ pub(super) fn write_volumes(
     }
 
     report_emission(plan.progress, true);
+    // A set of stored members is read as it is copied, or encrypted, which
+    // compression skipped, so that is the progress it reports.
+    let copy_work = (plan.compress.method == 0)
+        .then(|| WorkTracker::new(plan.progress, crate::WriteOperation::Emission, total_input));
+    // Each member hashed on its copy is reported as an entry where it is read:
+    // as it is encrypted, or else as it is cut into volumes.
+    let copied = |index: usize, read_here: bool| {
+        copy_work
+            .as_ref()
+            .filter(|_| read_here)
+            .map(|work| (work, index, &entries[index].name, entries.len()))
+    };
+    let mut members = Records::new(entries.len(), resources)?;
+    for (index, (entry, member)) in entries.iter().zip(compressed).enumerate() {
+        check_cancelled(plan.progress)?;
+        let size = member.input_size;
+        let reported = copied(index, member.checksums_pending && entry.password.is_some());
+        if let Some((work, index, name, total)) = reported {
+            work.entry_started(index, total, name, size);
+        }
+        members.push(
+            prepare_volume_member(
+                entry,
+                member,
+                &plan,
+                &mut write_keys,
+                resources,
+                copy_work.as_ref(),
+            )
+            .map_err(|error| member_error(error, &entry.name, "preparing volume payload"))?,
+        )?;
+        if let Some((work, index, name, total)) = reported {
+            work.entry_finished(index, total, name, size);
+        }
+    }
+
     let mut writer = VolumeWriter {
-        max_payload_per_volume,
+        volume_size,
         solid: plan.compress.solid,
         recovery_percent: plan.recovery_percent,
         header_keys: header_keys.as_ref(),
         progress: plan.progress,
         resources,
+        copy_work: copy_work.as_ref(),
         sink,
         body: None,
-        payload_in_volume: 0,
+        head_crypt_len: 0,
+        fixed_len: 0,
+        body_budget: None,
+        fragments_in_volume: 0,
         volume_index: 0,
+        trailing_producer: None,
+        trailing_len: 0,
     };
 
-    for mut member in members {
+    for (index, mut member) in members.into_iter().enumerate() {
+        let size = member.unpacked_size;
+        let reported = copied(index, member.source.hashed_on_copy());
+        if let Some((work, index, name, total)) = reported {
+            work.entry_started(index, total, name, size);
+        }
         writer
             .write_member(&mut member)
             .map_err(|error| member_error(error, member.name, "writing volume member"))?;
+        if let Some((work, index, name, total)) = reported {
+            work.entry_finished(index, total, name, size);
+        }
     }
     writer.finish()?;
     check_cancelled(plan.progress)?;
@@ -1375,7 +2664,9 @@ fn prepare_volume_member<'a>(
     entry: &'a ArchiveEntry,
     member: CompressedMember,
     plan: &EnginePlan<'_>,
+    write_keys: &mut WriteKeys<'a>,
     resources: &WriterResources,
+    copy_work: Option<&WorkTracker<'_>>,
 ) -> Result<VolumeMember<'a>> {
     let progress = plan.progress;
     check_cancelled(progress)?;
@@ -1388,18 +2679,8 @@ fn prepare_volume_member<'a>(
 
     match entry.password.as_deref() {
         Some(password) => {
-            let mut salt = [0u8; 16];
-            let mut iv = [0u8; 16];
-            crate::write_stream::fill_entropy(
-                &mut salt,
-                "RAR 5 writer could not generate encryption salt",
-            )?;
-            crate::write_stream::fill_entropy(
-                &mut iv,
-                "RAR 5 writer could not generate encryption IV",
-            )?;
-            let keys =
-                Rar50Keys::derive(password, salt, WRITE_KDF_COUNT_LOG).map_err(Error::from)?;
+            let (salt, keys) = write_keys.for_password(password)?;
+            let iv = fresh_iv()?;
 
             // A volume boundary can fall anywhere, and the cipher runs as one
             // chain over the member, so encrypt it up front into scratch
@@ -1409,9 +2690,11 @@ fn prepare_volume_member<'a>(
             let _permit = resources.acquire_cancellable(ENCRYPT_CHUNK as u64, 0, &|| {
                 progress.is_some_and(ProgressReporter::is_cancelled)
             })?;
+            let (mut crc32, mut hash) = (member.crc32, member.hash);
             if member.store {
-                let source = PreparedSource::new(&entry.source, &member);
-                let mut reader = source.open()?;
+                let hashed_on_copy = member.checksums_pending;
+                let source = PreparedSource::new(&entry.source, &member, hashed_on_copy);
+                let mut reader = source.open(copy_work.filter(|_| hashed_on_copy))?;
                 encrypt_reader_to(
                     &mut reader,
                     plain_len,
@@ -1421,8 +2704,12 @@ fn prepare_volume_member<'a>(
                     ENCRYPT_CHUNK,
                     progress,
                     resources,
-                )?;
-                reader.finish(&source, source.len)?;
+                )
+                .map_err(|error| short_copy_error(hashed_on_copy, error))?;
+                // The member is hashed as it is encrypted, if it was not before.
+                if let Some(copied) = reader.finish(&source, source.len)? {
+                    (crc32, hash) = copied.finish();
+                }
             } else {
                 let mut packed = member.packed;
                 packed.rewind()?;
@@ -1448,8 +2735,8 @@ fn prepare_volume_member<'a>(
                 attributes: entry.attributes,
                 host_os: entry.host_os,
                 unpacked_size: member.input_size,
-                crc32: keys.checked_crc_mac(member.crc32)?,
-                hash: keys.checked_hash_mac(member.hash)?,
+                crc32: keys.checked_crc_mac(crc32)?,
+                hash: hash.map(|hash| keys.checked_hash_mac(hash)).transpose()?,
                 compression_info,
                 payload_len,
                 source: FragmentSource::Packed(encrypted),
@@ -1471,8 +2758,9 @@ fn prepare_volume_member<'a>(
             payload_len: plain_len,
             source: if member.store {
                 FragmentSource::Stored {
-                    prepared: PreparedSource::new(&entry.source, &member),
-                    emitted: Owned::new(ChecksumSink::default(), resources)?,
+                    emitted: Owned::new(ChecksumSink::new(member.hash.is_some()), resources)?,
+                    prepared: PreparedSource::new(&entry.source, &member, member.checksums_pending),
+                    reader: None,
                 }
             } else {
                 FragmentSource::Packed(member.packed)
@@ -1482,18 +2770,74 @@ fn prepare_volume_member<'a>(
     }
 }
 
+/// Where the body of the volume being filled goes.
+enum VolumeBody {
+    /// Straight into the volume. Without a recovery record the main header's
+    /// length does not depend on the body, so room for it goes out first and
+    /// the header is patched in when the volume closes.
+    Direct {
+        output: Box<dyn super::VolumeOutput>,
+        /// Where the volume starts in `output`.
+        start: u64,
+        /// Where the main header goes, and its length.
+        main_at: u64,
+        main_len: u64,
+        /// Where the body starts.
+        body_at: u64,
+    },
+    /// Held on disk until the volume closes: a recovery record is worked out
+    /// from everything before it, and its length moves the main header's
+    /// locator. An output that cannot seek back to patch a header is opened
+    /// first, and takes the volume whole at the end too.
+    Spooled {
+        body: Spool,
+        output: Option<Box<dyn super::VolumeOutput>>,
+    },
+}
+
+impl VolumeBody {
+    fn io(&mut self) -> &mut dyn super::VolumeOutput {
+        match self {
+            Self::Direct { output, .. } => &mut **output,
+            Self::Spooled { body, .. } => body,
+        }
+    }
+
+    fn len(&mut self) -> Result<u64> {
+        match self {
+            Self::Direct {
+                output, body_at, ..
+            } => Ok(output.stream_position()? - *body_at),
+            Self::Spooled { body, .. } => Ok(body.len()),
+        }
+    }
+}
+
 struct VolumeWriter<'a> {
-    max_payload_per_volume: u64,
+    volume_size: u64,
     solid: bool,
     recovery_percent: Option<u64>,
     header_keys: Option<&'a HeaderEncryptionKeys>,
     progress: Option<ProgressReporter<'a>>,
     resources: &'a WriterResources,
+    /// Advanced as stored members hashed on their copy are read.
+    copy_work: Option<&'a WorkTracker<'a>>,
     sink: &'a mut dyn super::VolumeSink,
-    /// Body of the volume being filled, held on disk rather than in memory.
-    body: Option<Spool>,
-    payload_in_volume: u64,
+    /// Body of the volume being filled.
+    body: Option<VolumeBody>,
+    /// The encryption header, if any: the same length in every volume.
+    head_crypt_len: u64,
+    /// Signature, encryption header and end block together.
+    fixed_len: u64,
+    /// How long the body may grow before the finished volume would pass
+    /// `volume_size`, worked out the first time a fragment has to be cut.
+    body_budget: Option<u64>,
+    fragments_in_volume: u64,
     volume_index: u64,
+    /// A later volume's producer record, written after its files when it closes.
+    trailing_producer: Option<PreparedBlock<'static>>,
+    /// Its length, which the volume's budget sets aside.
+    trailing_len: u64,
 }
 
 impl VolumeWriter<'_> {
@@ -1504,59 +2848,266 @@ impl VolumeWriter<'_> {
         let mut split_before = false;
         // Zero-length members still need a header of their own.
         loop {
-            // A volume that filled exactly is left open until something asks
-            // for room, because until then we cannot say whether it is the last
-            // one, and its end-of-archive block has to say which.
-            if self.body.is_some() && self.payload_in_volume == self.max_payload_per_volume {
-                self.finish_volume(true)?;
-            }
             if self.body.is_none() {
                 self.start_volume()?;
             }
-            let room = self.max_payload_per_volume - self.payload_in_volume;
             let remaining = member.payload_len - start;
-            let fragment_len = room.min(remaining);
+            // A volume is closed only once the next fragment cannot fit in it,
+            // because until then we cannot say whether it is the last one, and
+            // its end-of-archive block has to say which.
+            let Some(fragment_len) = self.fragment_room(member, split_before, remaining)? else {
+                if self.fragments_in_volume == 0 {
+                    return Err(Error::InvalidArgument(
+                        "RAR 5 volume size is too small to hold a member header",
+                    ));
+                }
+                self.finish_volume(true)?;
+                continue;
+            };
             let split_after = start + fragment_len < member.payload_len;
             // A fragment that is not the last one has no whole-member checksum
             // to report, so the field carries the CRC32 of the bytes this
             // volume stores. That is what WinRAR puts there, and it lets a
-            // single volume be checked on its own.
-            let fragment_checksums = match split_after {
-                true => Some(
-                    member
-                        .source
-                        .checksums_range(start, fragment_len, self.progress)?,
-                ),
-                false => None,
-            };
-
+            // single volume be checked on its own. Those are only known once
+            // the bytes are copied, so the header goes out as a placeholder of
+            // the same length and is patched afterwards.
+            let header_len = self.fragment_header_len(member, fragment_len, split_before)?;
+            let body = self.body.as_mut().expect("volume started").io();
+            let header_at = body.stream_position()?;
+            body.write_all(&vec![0; header_len as usize])?;
+            let blake2sp = member.hash.is_some();
+            let emitted = member.source.emit_range(
+                start,
+                fragment_len,
+                &mut CancellableIo {
+                    inner: &mut *body,
+                    progress: self.progress,
+                },
+                split_after,
+                blake2sp,
+                self.resources,
+                self.copy_work,
+            )?;
+            // A member hashed on its copy has its checksums only now, for the
+            // header of its last fragment.
+            if let Some(copied) = emitted.member {
+                member.crc32 = copied.crc32;
+                member.hash = copied.hash;
+            }
             let header = fragment_header(
                 member,
                 fragment_len,
                 split_before,
-                fragment_checksums,
+                emitted.fragment,
                 self.header_keys,
                 self.resources,
             )?;
-            let body = self.body.as_mut().expect("volume started");
-            body.write_all(&header)?;
-            member.source.emit_range(
-                start,
-                fragment_len,
-                &mut CancellableIo {
-                    inner: body,
-                    progress: self.progress,
-                },
-                fragment_checksums,
-                self.resources,
+            patch_header(
+                body,
+                header_at,
+                header_len,
+                &header,
+                Error::WriterFailure("RAR 5 fragment header changed length when patched"),
             )?;
 
-            self.payload_in_volume += fragment_len;
+            self.fragments_in_volume += 1;
             start += fragment_len;
             split_before = true;
 
             if start >= member.payload_len {
                 return Ok(());
+            }
+        }
+    }
+
+    /// The longest next fragment of `member` that still fits in this volume
+    /// with its header, or `None` when not even the header and one byte do.
+    /// A member with nothing left still needs room for its header.
+    fn fragment_room(
+        &mut self,
+        member: &VolumeMember,
+        split_before: bool,
+        remaining: u64,
+    ) -> Result<Option<u64>> {
+        // A later volume's producer record joins the body when it closes.
+        let used = self.body.as_mut().expect("volume started").len()? + self.trailing_len;
+        // Most of the time the rest of the member fits as it is, and one
+        // layout check says so without working out the whole budget.
+        let header = self.fragment_header_len(member, remaining, split_before)?;
+        if self.fits(used.saturating_add(header).saturating_add(remaining))? {
+            return Ok(Some(remaining));
+        }
+        let room = self.body_budget()?.saturating_sub(used);
+        let mut len = remaining.min(room);
+        let header = self.fragment_header_len(member, len, split_before)?;
+        if header.saturating_add(len) > room {
+            // A shorter fragment never has a longer header, so this fits.
+            len = room.saturating_sub(header);
+        }
+        if len == 0 && remaining > 0 {
+            return Ok(None);
+        }
+        let header = self.fragment_header_len(member, len, split_before)?;
+        Ok((header.saturating_add(len) <= room).then_some(len))
+    }
+
+    /// A fragment header's size depends only on the fragment's length: the
+    /// checksums it carries are fixed width, so any values measure the same.
+    fn fragment_header_len(
+        &self,
+        member: &VolumeMember,
+        fragment_len: u64,
+        split_before: bool,
+    ) -> Result<u64> {
+        let header = fragment_header(
+            member,
+            fragment_len,
+            split_before,
+            None,
+            self.header_keys,
+            self.resources,
+        )?;
+        Ok(header.len() as u64)
+    }
+
+    /// Everything this volume adds around a body of `body_len` bytes: the
+    /// fixed blocks, the main header and the recovery record.
+    fn volume_overhead(&self, body_len: u64) -> Result<u64> {
+        let layout = settle_layout(
+            &self.layout_inputs(self.volume_index, self.head_crypt_len, body_len),
+            self.resources,
+        )?;
+        let mut len = self
+            .fixed_len
+            .checked_add(layout.main_header_len)
+            .ok_or(Error::InvalidArgument("RAR 5 volume layout overflows"))?;
+        if let (Some(percent), Some(prefix)) = (self.recovery_percent, layout.recovery_prefix_len) {
+            // A volume its recovery record cannot cover fits no volume size,
+            // so a volume closes before it grows that large.
+            if !recovery_covers(prefix, percent) {
+                return Ok(u64::MAX);
+            }
+            len = len
+                .checked_add(recovery_block_len(
+                    prefix,
+                    percent,
+                    self.header_keys.is_some(),
+                    self.resources,
+                )?)
+                .ok_or(Error::InvalidArgument("RAR 5 volume layout overflows"))?;
+        }
+        Ok(len)
+    }
+
+    fn fits(&self, body_len: u64) -> Result<bool> {
+        Ok(self.volume_overhead(body_len)?.saturating_add(body_len) <= self.volume_size)
+    }
+
+    /// The most body bytes this volume can hold and still come in at or under
+    /// `volume_size` once its main header, recovery record and end block are
+    /// added.
+    ///
+    /// That overhead only grows with the body, through the main header's
+    /// variable-length offsets and the recovery record's size. So taking the
+    /// overhead of the largest body there could be off the volume size gives a
+    /// body that fits, and it is exact when the overhead did not shrink on the
+    /// way down, which without a recovery record it never does. Whatever a
+    /// smaller recovery record gives back is found by a binary search over
+    /// that gap.
+    fn body_budget(&mut self) -> Result<u64> {
+        if let Some(budget) = self.body_budget {
+            return Ok(budget);
+        }
+        let largest = self.volume_size.saturating_sub(self.fixed_len);
+        let mut fitting = self
+            .volume_size
+            .saturating_sub(self.volume_overhead(largest)?);
+        let budget = if self.fits(fitting)? {
+            // The overhead never shrinks as the body grows, so nothing longer
+            // than the volume less the overhead of an empty body can fit.
+            let mut too_long = self.volume_size.saturating_sub(self.volume_overhead(0)?) + 1;
+            while too_long - fitting > 1 {
+                let middle = fitting + (too_long - fitting) / 2;
+                if self.fits(middle)? {
+                    fitting = middle;
+                } else {
+                    too_long = middle;
+                }
+            }
+            fitting
+        } else {
+            0
+        };
+        self.body_budget = Some(budget);
+        Ok(budget)
+    }
+
+    /// The first volume carries no volume number: RAR leaves it out there, and
+    /// python-rarfile only treats a volume without one as the first.
+    fn main_flags(&self, volume_number: u64) -> u64 {
+        let mut main_flags = crate::rar50::MHFL_VOLUME;
+        if volume_number > 0 {
+            main_flags |= crate::rar50::MHFL_VOLUME_NUMBER;
+        }
+        if self.solid {
+            main_flags |= MHFL_SOLID;
+        }
+        if self.recovery_percent.is_some() {
+            main_flags |= MHFL_RECOVERY;
+        }
+        main_flags
+    }
+
+    fn layout_inputs(
+        &self,
+        volume_number: u64,
+        head_crypt_len: u64,
+        body_len: u64,
+    ) -> LayoutInputs<'static> {
+        LayoutInputs {
+            header_encrypted: self.header_keys.is_some(),
+            head_crypt_len,
+            main_flags: self.main_flags(volume_number),
+            volume_number: (volume_number > 0).then_some(volume_number),
+            archive_metadata: None,
+            metadata_record: None,
+            body_len,
+            quick_open_payload_len: None,
+            quick_open_width: 0,
+            recovery_percent: self.recovery_percent,
+            recovery_width: 0,
+        }
+    }
+
+    fn head_crypt(&self) -> Result<Bytes> {
+        let mut block = Bytes::new(self.resources);
+        if let Some(keys) = self.header_keys {
+            write_head_crypt(&mut block, keys, self.resources)?;
+        }
+        Ok(block)
+    }
+
+    fn end_block(&self, more_volumes_follow: bool) -> Result<Bytes> {
+        let end_flags = if more_volumes_follow {
+            crate::rar50::EFL_NEXT_VOLUME
+        } else {
+            0
+        };
+        match self.header_keys {
+            Some(keys) => encrypted_header_block(
+                &keys.keys,
+                HEAD_END,
+                0,
+                None,
+                &super::end_header_specific(end_flags),
+                &[],
+                &[],
+                self.resources,
+            ),
+            None => {
+                let mut end = Bytes::new(self.resources);
+                write_end_header(&mut end, end_flags, self.resources)?;
+                Ok(end)
             }
         }
     }
@@ -1568,55 +3119,182 @@ impl VolumeWriter<'_> {
     }
 
     fn start_volume(&mut self) -> Result<()> {
-        let mut body = Spool::create(self.resources)?;
+        let mut body = self.open_volume()?;
         let marker = producer_block(self.header_keys, self.resources)?;
-        body.write_all(&marker.header)?;
-        write_payload(marker.payload, &mut body, self.resources, self.progress)?;
+        self.trailing_len = 0;
+        if self.volume_index == 0 {
+            let mut io = CancellableIo {
+                inner: body.io(),
+                progress: self.progress,
+            };
+            io.write_all(&marker.header)?;
+            write_payload(marker.payload, &mut io, self.resources, self.progress, None)?;
+        } else {
+            // A split member's header comes first in a later volume, as RAR
+            // writes it; python-rarfile reads stored members on that basis.
+            self.trailing_len = marker.header.len() as u64 + marker.payload_len;
+            self.trailing_producer = Some(marker);
+        }
         self.body = Some(body);
-        self.payload_in_volume = 0;
+        self.head_crypt_len = self.head_crypt()?.len() as u64;
+        self.fixed_len =
+            RAR50_SIGNATURE.len() as u64 + self.head_crypt_len + self.end_block(true)?.len() as u64;
+        self.body_budget = None;
+        self.fragments_in_volume = 0;
         Ok(())
+    }
+
+    /// Opens the volume's output and writes it as far as the body, leaving
+    /// room for the main header, when that header can be patched in at the
+    /// end; otherwise the body is spooled.
+    fn open_volume(&mut self) -> Result<VolumeBody> {
+        let spooled = |output| -> Result<VolumeBody> {
+            Ok(VolumeBody::Spooled {
+                body: Spool::create(self.resources)?,
+                output,
+            })
+        };
+        if self.recovery_percent.is_some() {
+            return spooled(None);
+        }
+        check_cancelled(self.progress)?;
+        let mut output = self.sink.start_volume(self.volume_index)?;
+        let Ok(start) = output.stream_position() else {
+            return spooled(Some(output));
+        };
+        let head_crypt = self.head_crypt()?;
+        let layout = resolve_layout(
+            &self.layout_inputs(self.volume_index, head_crypt.len() as u64, 0),
+            self.resources,
+        )?;
+        let mut io = CancellableIo {
+            inner: &mut output,
+            progress: self.progress,
+        };
+        io.write_all(RAR50_SIGNATURE)?;
+        io.write_all(&head_crypt)?;
+        let main_at = start + RAR50_SIGNATURE.len() as u64 + head_crypt.len() as u64;
+        let main_len = layout.main_header_len;
+        io.write_all(&vec![0; main_len as usize])?;
+        Ok(VolumeBody::Direct {
+            output,
+            start,
+            main_at,
+            main_len,
+            body_at: main_at + main_len,
+        })
     }
 
     fn finish_volume(&mut self, more_volumes_follow: bool) -> Result<()> {
         let mut body = self.body.take().expect("volume started");
+        if let Some(marker) = self.trailing_producer.take() {
+            let mut io = CancellableIo {
+                inner: body.io(),
+                progress: self.progress,
+            };
+            io.write_all(&marker.header)?;
+            write_payload(marker.payload, &mut io, self.resources, self.progress, None)?;
+        }
         let volume_number = self.volume_index;
         self.volume_index += 1;
-        self.payload_in_volume = 0;
 
-        let head_crypt = match self.header_keys {
-            Some(keys) => {
-                let mut block = Bytes::new(self.resources);
-                write_head_crypt(&mut block, keys, self.resources)?;
-                block
-            }
-            None => Bytes::new(self.resources),
-        };
-
-        let mut main_flags = crate::rar50::MHFL_VOLUME | crate::rar50::MHFL_VOLUME_NUMBER;
-        if self.solid {
-            main_flags |= MHFL_SOLID;
-        }
-        if self.recovery_percent.is_some() {
-            main_flags |= MHFL_RECOVERY;
-        }
-
+        let head_crypt = self.head_crypt()?;
         let layout = resolve_layout(
-            &LayoutInputs {
-                header_encrypted: self.header_keys.is_some(),
-                head_crypt_len: head_crypt.len() as u64,
-                main_flags,
-                volume_number: Some(volume_number),
-                archive_metadata: None,
-                metadata_record: None,
-                body_len: body.len(),
-                quick_open_payload_len: None,
-                recovery_percent: self.recovery_percent,
-            },
+            &self.layout_inputs(volume_number, head_crypt.len() as u64, body.len()?),
             self.resources,
         )?;
 
         check_cancelled(self.progress)?;
-        let raw_output = self.sink.start_volume(volume_number)?;
+        let written = match body {
+            VolumeBody::Direct {
+                output,
+                start,
+                main_at,
+                main_len,
+                ..
+            } => {
+                let mut output = CancellableIo {
+                    inner: output,
+                    progress: self.progress,
+                };
+                let main = self.main_header(volume_number, &layout)?;
+                patch_header(
+                    &mut output,
+                    main_at,
+                    main_len,
+                    &main,
+                    Error::WriterFailure("RAR 5 volume main header changed length when patched"),
+                )?;
+                let end = self.end_block(more_volumes_follow)?;
+                output.write_all(&end)?;
+                output.flush()?;
+                output.stream_position()? - start
+            }
+            VolumeBody::Spooled { body, output } => self.write_spooled_volume(
+                volume_number,
+                more_volumes_follow,
+                &head_crypt,
+                &layout,
+                body,
+                output,
+            )?,
+        };
+
+        if written > self.volume_size {
+            return Err(Error::WriterFailure(
+                "RAR 5 volume came out longer than the volume size",
+            ));
+        }
+        self.sink.finish_volume(volume_number, written)
+    }
+
+    fn main_header(
+        &self,
+        volume_number: u64,
+        layout: &super::layout::ResolvedLayout,
+    ) -> Result<Bytes> {
+        let main_flags = self.main_flags(volume_number);
+        let stored_number = (volume_number > 0).then_some(volume_number);
+        let main = match self.header_keys {
+            Some(keys) => encrypted_main_header_block(
+                &keys.keys,
+                None,
+                main_flags,
+                stored_number,
+                &layout.main_extra,
+                self.resources,
+            )?,
+            None => {
+                let mut main = Bytes::new(self.resources);
+                write_main_header(
+                    &mut main,
+                    main_flags,
+                    stored_number,
+                    &layout.main_extra,
+                    self.resources,
+                )?;
+                main
+            }
+        };
+        debug_assert_eq!(main.len() as u64, layout.main_header_len);
+        Ok(main)
+    }
+
+    /// Writes a volume whose body was spooled, with its recovery record if it
+    /// has one, and returns its length.
+    fn write_spooled_volume(
+        &mut self,
+        volume_number: u64,
+        more_volumes_follow: bool,
+        head_crypt: &[u8],
+        layout: &super::layout::ResolvedLayout,
+        mut body: Spool,
+        output: Option<Box<dyn super::VolumeOutput>>,
+    ) -> Result<u64> {
+        let raw_output = match output {
+            Some(output) => output,
+            None => self.sink.start_volume(volume_number)?,
+        };
         let mut output = CancellableIo {
             inner: raw_output,
             progress: self.progress,
@@ -1629,32 +3307,11 @@ impl VolumeWriter<'_> {
         {
             let mut tee = Tee {
                 output: &mut output,
-                mirror: mirror.as_mut(),
+                mirror: mirror.as_mut().map(|spool| spool as &mut dyn Write),
             };
-            let main = match self.header_keys {
-                Some(keys) => encrypted_main_header_block(
-                    &keys.keys,
-                    main_flags,
-                    Some(volume_number),
-                    &layout.main_extra,
-                    self.resources,
-                )?,
-                None => {
-                    let mut main = Bytes::new(self.resources);
-                    write_main_header(
-                        &mut main,
-                        main_flags,
-                        Some(volume_number),
-                        &layout.main_extra,
-                        self.resources,
-                    )?;
-                    main
-                }
-            };
-            debug_assert_eq!(main.len() as u64, layout.main_header_len);
-
+            let main = self.main_header(volume_number, layout)?;
             tee.write_all(RAR50_SIGNATURE)?;
-            tee.write_all(&head_crypt)?;
+            tee.write_all(head_crypt)?;
             tee.write_all(&main)?;
             body.rewind()?;
             std::io::copy(&mut body, &mut tee)?;
@@ -1677,34 +3334,11 @@ impl VolumeWriter<'_> {
             )?;
         }
 
-        let end_flags = if more_volumes_follow {
-            crate::rar50::EFL_NEXT_VOLUME
-        } else {
-            0
-        };
-        let end = match self.header_keys {
-            Some(keys) => encrypted_header_block(
-                &keys.keys,
-                HEAD_END,
-                0,
-                None,
-                &super::end_header_specific(end_flags),
-                &[],
-                &[],
-                self.resources,
-            )?,
-            None => {
-                let mut end = Bytes::new(self.resources);
-                write_end_header(&mut end, end_flags, self.resources)?;
-                end
-            }
-        };
+        let end = self.end_block(more_volumes_follow)?;
         output.write_all(&end)?;
         written += end.len() as u64;
         output.flush()?;
-        drop(output);
-
-        self.sink.finish_volume(volume_number, written)
+        Ok(written)
     }
 }
 
@@ -1714,13 +3348,14 @@ impl VolumeWriter<'_> {
 /// member's own checksum and hash; the rest carry `fragment` over the bytes
 /// they store, which is what WinRAR puts there and lets one volume be checked
 /// on its own. Encrypted fragments checksum the ciphertext, so that check needs
-/// no password.
+/// no password, and like WinRAR they leave the hash-MAC flag off; with it set,
+/// unrar MACs the checksum it computes and reports a packed data checksum error.
 ///
-/// Both a CRC32 and a hash record go on every fragment. A reader takes the hash
-/// record as the member's checksum type when it has one, and unrar picks that
-/// type from the first fragment and compares it against the last, so a fragment
-/// that offered only a CRC32 while the last offered a hash would fail a member
-/// that is perfectly intact.
+/// Every fragment carries a CRC32, and a hash record too when the archive keeps
+/// hashes. A reader takes the hash record as the member's checksum type when it
+/// has one, and unrar picks that type from the first fragment and compares it
+/// against the last, so a fragment that offered only a CRC32 while the last
+/// offered a hash would fail a member that is perfectly intact.
 fn fragment_header(
     member: &VolumeMember,
     fragment_len: u64,
@@ -1732,9 +3367,11 @@ fn fragment_header(
     let split_after = fragment.is_some();
     let mut extra = Bytes::new(resources);
     if let Some((salt, iv, check_value)) = member.encryption {
-        write_file_encryption_record(&mut extra, salt, iv, check_value)?;
+        write_file_encryption_record(&mut extra, salt, iv, check_value, !split_after)?;
     }
-    write_hash_record_with_value(&mut extra, fragment.map_or(member.hash, |f| f.hash))?;
+    if let Some(hash) = fragment.map_or(member.hash, |f| f.hash) {
+        write_hash_record_with_value(&mut extra, hash)?;
+    }
     super::headers::write_mtime_record(&mut extra, member.mtime, member.mtime_nanoseconds)?;
     if let Some(times) = member.file_times {
         write_extra_record(&mut extra, super::super::FHEXTRA_HTIME, &times.encode()?)?;
@@ -1751,8 +3388,7 @@ fn fragment_header(
         resources,
     )?;
 
-    // Every fragment has a hash record, so its extra area is never empty.
-    let mut flags = HFL_DATA | HFL_EXTRA;
+    let mut flags = member_header_flags(&extra);
     if split_before {
         flags |= crate::rar50::HFL_SPLIT_BEFORE;
     }
@@ -1872,7 +3508,7 @@ mod input_size_tests {
         );
         assert_eq!(output.flushes, 2);
 
-        let mut checksum = ChecksumSink::default();
+        let mut checksum = ChecksumSink::new(false);
         checksum.write_all(b"payload").unwrap();
         checksum.flush().unwrap();
         assert_eq!(checksum.crc.finish(), crate::crc32::crc32(b"payload"));
@@ -1935,6 +3571,89 @@ mod input_size_tests {
     }
 }
 
+#[cfg(all(test, feature = "encryption"))]
+mod hashed_on_copy_tests {
+    use super::super::{
+        write_seekable_archive_to, write_streaming_archive_to, ArchiveExtras, WriterOptions,
+    };
+    use super::*;
+
+    fn entries(password: Option<&[u8]>) -> Vec<ArchiveEntry> {
+        [5000usize, 0, 33]
+            .into_iter()
+            .enumerate()
+            .map(|(index, len)| {
+                let data: Vec<u8> = (0..len).map(|at| (at * 7 + index) as u8).collect();
+                let entry = ArchiveEntry::new(
+                    format!("member{index}").into_bytes(),
+                    crate::EntrySource::from_bytes(data),
+                );
+                match password {
+                    Some(password) => entry.with_password(password.to_vec()),
+                    None => entry,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn encrypted_archives_match_the_streamed_ones_under_the_same_entropy() {
+        let cases: [(bool, bool, Option<u64>); 4] = [
+            (false, false, None),
+            (true, false, None),
+            (false, true, None),
+            (true, false, Some(5)),
+        ];
+        for (header_encryption, quick_open, recovery) in cases {
+            if recovery.is_some() && !cfg!(feature = "recovery") {
+                continue;
+            }
+            let mut features = crate::FeatureSet::store_only();
+            features.header_encryption = header_encryption;
+            features.quick_open = quick_open;
+            let options = WriterOptions::new(crate::ArchiveVersion::Rar50, features)
+                .with_compression_level(0);
+            let entries = entries(Some(b"secret"));
+            let extras = ArchiveExtras::default().with_recovery_percent(recovery);
+            let resources = WriterResources::default();
+            let streamed = crate::entropy::seeded::with(|| {
+                let mut output = Vec::new();
+                write_streaming_archive_to(
+                    &entries,
+                    options,
+                    extras.clone(),
+                    &resources,
+                    &mut output,
+                )
+                .unwrap();
+                output
+            });
+            let seekable = crate::entropy::seeded::with(|| {
+                let mut output = std::io::Cursor::new(Vec::new());
+                write_seekable_archive_to(
+                    &entries,
+                    options,
+                    extras.clone(),
+                    &resources,
+                    &mut output,
+                )
+                .unwrap();
+                output.into_inner()
+            });
+            assert_eq!(
+                seekable, streamed,
+                "headers={header_encryption}, quick_open={quick_open}, recovery={recovery:?}"
+            );
+            let archive = crate::ArchiveReader::read_with_options(
+                &seekable,
+                crate::ArchiveReadOptions::with_password(b"secret"),
+            )
+            .unwrap();
+            archive.test(Some(b"secret")).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod quick_open_tests {
     use super::*;
@@ -1986,6 +3705,7 @@ mod service_payload_tests {
                     &data,
                     &[],
                     b"secret",
+                    &mut WriteKeys::default(),
                     None,
                     &WriterResources::default(),
                 )
@@ -2008,6 +3728,7 @@ mod service_payload_tests {
                     encrypted.payload,
                     &mut actual,
                     &WriterResources::default(),
+                    None,
                     None,
                 )
                 .unwrap();
@@ -2080,7 +3801,13 @@ mod emission_ledger_tests {
                 error
             } else {
                 let mut output = Vec::new();
-                let error = write_archive(&entries, plan, &resources, &mut output).unwrap_err();
+                let error = write_archive(
+                    &entries,
+                    plan,
+                    &resources,
+                    CallerOutput::stream(&mut output),
+                )
+                .unwrap_err();
                 assert!(output.is_empty());
                 error
             };
@@ -2143,7 +3870,13 @@ mod emission_ledger_tests {
                     settings.archive_comment = None;
                 }
                 let mut bytes = Vec::new();
-                write_archive(&entries, settings, &WriterResources::default(), &mut bytes).unwrap();
+                write_archive(
+                    &entries,
+                    settings,
+                    &WriterResources::default(),
+                    CallerOutput::stream(&mut bytes),
+                )
+                .unwrap();
                 let archive = crate::ArchiveReader::read_owned(bytes).unwrap();
                 let raw = archive.as_rar50().unwrap();
                 assert_eq!(raw.files().count(), count);
@@ -2229,6 +3962,12 @@ mod emission_ledger_tests {
                 settings.archive_comment = None;
                 settings.recovery_percent = None;
                 settings.progress = Some(ProgressReporter(&progress));
+                // A stored volume member is read as it is copied, after
+                // compression, so the member is coded here to finish an entry
+                // during compression.
+                if volumes {
+                    settings.compress.method = 1;
+                }
                 let error = if volumes {
                     let mut sink = super::super::CollectedVolumes::new();
                     let error =
@@ -2237,16 +3976,30 @@ mod emission_ledger_tests {
                     error
                 } else {
                     let mut output = Vec::new();
-                    let error =
-                        write_archive(&entries, settings, &resources, &mut output).unwrap_err();
-                    assert!(output.is_empty());
+                    let error = write_archive(
+                        &entries,
+                        settings,
+                        &resources,
+                        CallerOutput::stream(&mut output),
+                    )
+                    .unwrap_err();
+                    if empty {
+                        assert!(output.is_empty());
+                    } else {
+                        // The member went out as it finished; the archive was
+                        // never closed.
+                        let mut end = Bytes::new(&resources);
+                        write_end_header(&mut end, 0, &resources).unwrap();
+                        assert!(!output.is_empty() && !output.ends_with(&end));
+                    }
                     error
                 };
                 assert_eq!(error, Error::Cancelled);
                 assert!(progress.armed.load(Ordering::Relaxed));
                 assert!(progress.cancelled.load(Ordering::Relaxed));
                 assert!(!progress.finished.load(Ordering::Relaxed));
-                assert!(!progress.emitted.load(Ordering::Relaxed));
+                let wrote_member = !volumes && !empty;
+                assert_eq!(progress.emitted.load(Ordering::Relaxed), wrote_member);
                 assert_eq!(resources.workspace_in_use(), 0);
                 assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
             }
@@ -2264,7 +4017,13 @@ mod emission_ledger_tests {
         plan.quick_open = true;
         plan.recovery_percent = None;
         let mut bytes = Vec::new();
-        write_archive(&[entry], plan, &WriterResources::default(), &mut bytes).unwrap();
+        write_archive(
+            &[entry],
+            plan,
+            &WriterResources::default(),
+            CallerOutput::stream(&mut bytes),
+        )
+        .unwrap();
 
         let archive = crate::ArchiveReader::read_owned(bytes).unwrap();
         let raw = archive.as_rar50().unwrap();
@@ -2353,14 +4112,26 @@ mod emission_ledger_tests {
             fail_at: usize::MAX,
             writes: 0,
         };
-        write_archive(&entries, settings(), &resources, &mut counting).unwrap();
+        write_archive(
+            &entries,
+            settings(),
+            &resources,
+            CallerOutput::stream(&mut counting),
+        )
+        .unwrap();
         assert!(counting.writes >= 6);
 
         let mut member_failure = false;
         let mut archive_failure = false;
         for fail_at in 0..counting.writes {
             let mut sink = FailOnWrite { fail_at, writes: 0 };
-            let error = write_archive(&entries, settings(), &resources, &mut sink).unwrap_err();
+            let error = write_archive(
+                &entries,
+                settings(),
+                &resources,
+                CallerOutput::stream(&mut sink),
+            )
+            .unwrap_err();
             assert_eq!(error.kind(), crate::ErrorKind::Io, "write {fail_at}");
             assert_eq!(sink.writes, fail_at + 1);
             if error.entry_context() == Some((b"file".as_slice(), "writing")) {
@@ -2371,6 +4142,58 @@ mod emission_ledger_tests {
         }
         assert!(member_failure);
         assert!(archive_failure);
+    }
+
+    #[cfg(feature = "recovery")]
+    #[test]
+    fn a_volume_closes_before_its_recovery_record_stops_covering_it() {
+        struct Unused;
+        impl super::super::VolumeSink for Unused {
+            fn start_volume(&mut self, _: u64) -> Result<Box<dyn super::super::VolumeOutput>> {
+                unreachable!("sizing a volume writes nothing")
+            }
+            fn finish_volume(&mut self, _: u64, _: u64) -> Result<()> {
+                unreachable!("sizing a volume writes nothing")
+            }
+        }
+        let resources = WriterResources::default();
+        let largest = crate::recovery::rar5::MAX_STREAMED_RECOVERY_PREFIX;
+        for (volume_size, capped) in [(largest / 2, false), (2 * largest, true), (1 << 50, true)] {
+            let mut sink = Unused;
+            let mut writer = VolumeWriter {
+                volume_size,
+                solid: false,
+                recovery_percent: Some(5),
+                header_keys: None,
+                progress: None,
+                resources: &resources,
+                copy_work: None,
+                sink: &mut sink,
+                body: None,
+                head_crypt_len: 0,
+                fixed_len: 0,
+                body_budget: None,
+                fragments_in_volume: 0,
+                volume_index: 0,
+                trailing_producer: None,
+                trailing_len: 0,
+            };
+            writer.start_volume().unwrap();
+            let budget = writer.body_budget().unwrap();
+            assert!(writer.fits(budget).unwrap());
+            assert!(!writer.fits(budget + 1).unwrap());
+            // The volume this budget closes is one the layout accepts.
+            let inputs = writer.layout_inputs(0, 0, budget);
+            let prefix = resolve_layout(&inputs, &resources)
+                .unwrap()
+                .recovery_prefix_len
+                .unwrap();
+            if capped {
+                assert_eq!(prefix, largest, "volume size {volume_size}");
+            } else {
+                assert!(prefix < largest);
+            }
+        }
     }
 
     #[test]
@@ -2413,8 +4236,13 @@ mod emission_ledger_tests {
                 }
             }
         }
+        impl std::io::Seek for Volume {
+            fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+                Err(std::io::Error::other("the RAR 5 writer does not seek"))
+            }
+        }
         impl super::super::VolumeSink for Sink {
-            fn start_volume(&mut self, _: u64) -> Result<Box<dyn Write + Send>> {
+            fn start_volume(&mut self, _: u64) -> Result<Box<dyn super::super::VolumeOutput>> {
                 if self.fail_start {
                     return Err(std::io::Error::other("injected volume start failure").into());
                 }
@@ -2490,7 +4318,12 @@ mod emission_ledger_tests {
             let resources = WriterResources::default().with_execution_allowance(ledger.clone());
             let retained = Bytes::zeroed(128, &resources).unwrap();
             for fail_sink in [false, true] {
-                let keys = Rar50Keys::derive(b"secret", [1; 16], WRITE_KDF_COUNT_LOG).unwrap();
+                let keys = Rar50Keys::derive(
+                    b"secret",
+                    [1; 16],
+                    crate::crypto::rar50::WRITE_KDF_COUNT_LOG,
+                )
+                .unwrap();
                 let mut expected = data.clone();
                 expected.resize(data.len().div_ceil(16) * 16, 0);
                 crate::crypto::rar50::Rar50Cipher::new(keys.key, [2; 16])
@@ -2503,9 +4336,9 @@ mod emission_ledger_tests {
                 };
                 let mut actual = Vec::new();
                 let result = if fail_sink {
-                    write_payload(payload, &mut FailingSink, &resources, None)
+                    write_payload(payload, &mut FailingSink, &resources, None, None).map(drop)
                 } else {
-                    write_payload(payload, &mut actual, &resources, None)
+                    write_payload(payload, &mut actual, &resources, None, None).map(drop)
                 };
                 if limit == 65536 {
                     assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::ResourceLimit);
@@ -2620,6 +4453,7 @@ mod emission_ledger_tests {
                 method: 0,
                 filter_policy: super::super::FilterPolicy::None,
                 candidates: vec![options].into(),
+                blake2sp: true,
             },
             recovery_percent: cfg!(feature = "recovery").then_some(10),
             header_encrypted: encrypted,
@@ -2695,18 +4529,34 @@ mod emission_ledger_tests {
             let ledger = Allowance::limited(8 * 1024 * 1024);
             let resources = base.clone().with_execution_allowance(ledger.clone());
             let mut expected = Vec::new();
-            write_archive(&entries, plan(encrypted), &base, &mut expected).unwrap();
+            write_archive(
+                &entries,
+                plan(encrypted),
+                &base,
+                CallerOutput::stream(&mut expected),
+            )
+            .unwrap();
             let mut actual = Vec::new();
-            write_archive(&entries, plan(encrypted), &resources, &mut actual).unwrap();
+            write_archive(
+                &entries,
+                plan(encrypted),
+                &resources,
+                CallerOutput::stream(&mut actual),
+            )
+            .unwrap();
             if !encrypted {
                 assert_eq!(actual, expected);
             } else {
                 assert_eq!(actual.len(), expected.len());
             }
             assert_eq!(ledger.used(), 0);
-            assert!(
-                write_archive(&entries, plan(encrypted), &resources, &mut FailingSink).is_err()
-            );
+            assert!(write_archive(
+                &entries,
+                plan(encrypted),
+                &resources,
+                CallerOutput::stream(&mut FailingSink)
+            )
+            .is_err());
             assert_eq!(ledger.used(), 0);
             let mut expected = super::super::CollectedVolumes::new();
             write_volumes(&entries, plan(encrypted), 4096, &mut expected, &base).unwrap();
@@ -2729,7 +4579,8 @@ mod emission_ledger_tests {
             write_volumes(&entries, plan(encrypted), 4096, &mut actual, &resources).unwrap();
             let expected = expected.take();
             let actual = actual.take();
-            assert_eq!(actual.len(), 4);
+            assert!(actual.len() > 1);
+            assert_eq!(actual.len(), expected.len());
             if !encrypted {
                 assert_eq!(actual, expected);
             } else {
@@ -2759,7 +4610,12 @@ mod emission_ledger_tests {
             settings.recovery_percent = None;
             settings.quick_open = true;
             let mut output = Vec::new();
-            match write_archive(&entries, settings, &resources, &mut output) {
+            match write_archive(
+                &entries,
+                settings,
+                &resources,
+                CallerOutput::stream(&mut output),
+            ) {
                 Ok(()) => {
                     assert!(!output.is_empty());
                     break;
@@ -2842,7 +4698,12 @@ mod emission_ledger_tests {
             settings.compress.method = 0;
             settings.recovery_percent = None;
             let mut output = Vec::new();
-            match write_archive(&entries, settings, &resources, &mut output) {
+            match write_archive(
+                &entries,
+                settings,
+                &resources,
+                CallerOutput::stream(&mut output),
+            ) {
                 Ok(()) => {
                     assert!(!output.is_empty());
                     break;
@@ -2877,7 +4738,8 @@ mod emission_ledger_tests {
         });
         let resources = WriterResources::default().with_max_preparation_bytes(128);
         let mut output = Vec::new();
-        let error = write_archive(&[], settings, &resources, &mut output).unwrap_err();
+        let error = write_archive(&[], settings, &resources, CallerOutput::stream(&mut output))
+            .unwrap_err();
         assert!(matches!(
             error,
             Error::WriterPreparationLimitExceeded { limit: 128, .. }
@@ -2912,7 +4774,7 @@ mod emission_ledger_tests {
                     std::slice::from_ref(&entry),
                     settings,
                     &resources,
-                    &mut output,
+                    CallerOutput::stream(&mut output),
                 );
                 assert_eq!(resources.workspace_in_use(), 0);
                 drop(Records::<u8>::new(limit as usize, &resources).unwrap());
@@ -2949,9 +4811,17 @@ mod emission_ledger_tests {
     fn encrypted_service_rejects_oversized_name_after_extra_preparation() {
         let name = vec![b'n'; 4096];
         let resources = WriterResources::default().with_max_preparation_bytes(512);
-        let error = encrypted_service_block(&name, b"payload", &[], b"secret", None, &resources)
-            .err()
-            .expect("the service name exceeds the preparation quota");
+        let error = encrypted_service_block(
+            &name,
+            b"payload",
+            &[],
+            b"secret",
+            &mut WriteKeys::default(),
+            None,
+            &resources,
+        )
+        .err()
+        .expect("the service name exceeds the preparation quota");
         assert!(matches!(
             error,
             Error::WriterPreparationLimitExceeded { limit: 512, .. }
@@ -2973,7 +4843,12 @@ mod emission_ledger_tests {
             settings.recovery_percent = None;
             settings.quick_open = true;
             let mut output = Vec::new();
-            write_archive(&entries, settings, resources, &mut output)?;
+            write_archive(
+                &entries,
+                settings,
+                resources,
+                CallerOutput::stream(&mut output),
+            )?;
             Ok(output)
         };
         let (resources, attempts) =
@@ -3045,7 +4920,12 @@ mod emission_ledger_tests {
             let mut settings = plan(false);
             settings.compress.method = 0;
             let mut output = Vec::new();
-            write_archive(&entries, settings, resources, &mut output)?;
+            write_archive(
+                &entries,
+                settings,
+                resources,
+                CallerOutput::stream(&mut output),
+            )?;
             Ok(output)
         };
         let (resources, attempts) =
@@ -3089,7 +4969,10 @@ mod emission_ledger_tests {
         assert!(run(&resources).unwrap() > 0);
         let count = attempts.load(Ordering::Relaxed);
         assert!(count > 10);
-        assert!(count < 200, "unexpectedly many preparation admissions");
+        assert!(
+            count < 200,
+            "unexpectedly many preparation admissions: {count}"
+        );
         assert_eq!(resources.preparation_in_use(), 0);
 
         for index in 0..count {
@@ -3129,7 +5012,12 @@ mod emission_ledger_tests {
                         resources,
                     )
                 } else {
-                    write_archive(&entries, settings, resources, &mut Vec::new())
+                    write_archive(
+                        &entries,
+                        settings,
+                        resources,
+                        CallerOutput::stream(&mut Vec::new()),
+                    )
                 }
             };
             let (resources, attempts) =
@@ -3168,7 +5056,12 @@ mod emission_ledger_tests {
             let mut settings = plan(true);
             settings.compress.method = 0;
             settings.archive_comment = None;
-            write_archive(&entries, settings, resources, &mut Vec::new())
+            write_archive(
+                &entries,
+                settings,
+                resources,
+                CallerOutput::stream(&mut Vec::new()),
+            )
         };
         let (resources, attempts) =
             WriterResources::default().refuse_preparation_growth_at(usize::MAX);
@@ -3191,7 +5084,7 @@ mod emission_ledger_tests {
 
     #[test]
     #[cfg(feature = "encryption")]
-    fn encrypted_volume_reread_failure_keeps_member_context() {
+    fn encrypted_volume_read_failure_keeps_member_context() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -3201,11 +5094,8 @@ mod emission_ledger_tests {
         let source = crate::EntrySource::from_opener(8, {
             let opens = opens.clone();
             move || {
-                if opens.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Ok(Box::new(std::io::Cursor::new(b"contents".to_vec())))
-                } else {
-                    Err(std::io::Error::other("injected encrypted reread failure").into())
-                }
+                opens.fetch_add(1, Ordering::Relaxed);
+                Err(std::io::Error::other("injected encrypted read failure").into())
             }
         });
         let entries = [ArchiveEntry::new(b"payload".to_vec(), source).with_password(b"secret")];
@@ -3227,7 +5117,8 @@ mod emission_ledger_tests {
             error.entry_context(),
             Some((b"payload".as_slice(), "preparing volume payload"))
         );
-        assert_eq!(opens.load(Ordering::Relaxed), 2);
+        // Stored, the member is read once, as it is encrypted.
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
         assert!(volumes.take().is_empty());
     }
 
@@ -3255,10 +5146,548 @@ mod emission_ledger_tests {
         assert!(!member.store);
 
         let constrained = resources.clone().with_max_spool_bytes(0);
-        let error = prepare_volume_member(&entry, member, &settings, &constrained)
-            .err()
-            .expect("encrypted ciphertext must be charged to its spool");
+        let error = prepare_volume_member(
+            &entry,
+            member,
+            &settings,
+            &mut WriteKeys::default(),
+            &constrained,
+            None,
+        )
+        .err()
+        .expect("encrypted ciphertext must be charged to its spool");
         assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
         assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod stored_pipe_tests {
+    use super::super::{write_streaming_archive_to, ArchiveExtras, WriterOptions};
+    use super::*;
+    use std::io::SeekFrom;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn hashed() -> crate::FeatureSet {
+        crate::FeatureSet {
+            blake2sp: true,
+            ..crate::FeatureSet::store_only()
+        }
+    }
+
+    fn data(len: usize, seed: usize) -> Vec<u8> {
+        (0..len)
+            .map(|at| (at.wrapping_mul(31) ^ (at >> 9) ^ seed) as u8)
+            .collect()
+    }
+
+    fn entries() -> Vec<ArchiveEntry> {
+        [(2_500_000, 1), (0, 2), (70_000, 3)]
+            .into_iter()
+            .map(|(len, seed)| {
+                ArchiveEntry::new(
+                    format!("member{seed}").into_bytes(),
+                    crate::EntrySource::from_bytes(data(len, seed)),
+                )
+            })
+            .collect()
+    }
+
+    fn store(features: crate::FeatureSet) -> WriterOptions {
+        WriterOptions::new(crate::ArchiveVersion::Rar50, features).with_compression_level(0)
+    }
+
+    fn piped(entries: &[ArchiveEntry], options: WriterOptions, extras: ArchiveExtras) -> Vec<u8> {
+        let mut output = Vec::new();
+        write_streaming_archive_to(
+            entries,
+            options,
+            extras,
+            &WriterResources::default(),
+            &mut output,
+        )
+        .unwrap();
+        output
+    }
+
+    fn fingerprint(bytes: &[u8]) -> String {
+        let hash = crate::rar50::blake2sp::hash(bytes);
+        let hex: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("{}:{hex}", bytes.len())
+    }
+
+    #[test]
+    fn stored_pipe_archives_match_fingerprints_captured_from_master() {
+        let entries = entries();
+        // Captured when every member carried a BLAKE2sp hash, which is what
+        // asking for one still writes, byte for byte.
+        let plain = hashed();
+        let mut quick_open = plain;
+        quick_open.quick_open = true;
+        let mut cases = Vec::new();
+        cases.extend([
+            (
+                "crc32_only",
+                piped(
+                    &entries,
+                    store(crate::FeatureSet::store_only()),
+                    ArchiveExtras::default(),
+                ),
+            ),
+            (
+                "one",
+                piped(&entries[..1], store(plain), ArchiveExtras::default()),
+            ),
+            (
+                "empty",
+                piped(&entries[1..2], store(plain), ArchiveExtras::default()),
+            ),
+            (
+                "several",
+                piped(&entries, store(plain), ArchiveExtras::default()),
+            ),
+            (
+                "quick_open",
+                piped(&entries, store(quick_open), ArchiveExtras::default()),
+            ),
+        ]);
+        #[cfg(feature = "recovery")]
+        cases.push((
+            "recovery",
+            piped(
+                &entries,
+                store(plain),
+                ArchiveExtras::default().with_recovery_percent(Some(5)),
+            ),
+        ));
+        #[cfg(feature = "encryption")]
+        {
+            let locked: Vec<ArchiveEntry> = entries
+                .iter()
+                .cloned()
+                .map(|entry| entry.with_password(b"secret".to_vec()))
+                .collect();
+            let mut headers = plain;
+            headers.header_encryption = true;
+            cases.push((
+                "encrypted",
+                crate::entropy::seeded::with(|| {
+                    piped(&locked, store(plain), ArchiveExtras::default())
+                }),
+            ));
+            cases.push((
+                "encrypted_headers",
+                crate::entropy::seeded::with(|| {
+                    piped(&locked, store(headers), ArchiveExtras::default())
+                }),
+            ));
+        }
+        let expected = [
+            ("crc32_only", "2570159:95d379a900c9a4f0"),
+            ("one", "2500141:627d3bbcf3bc2aed"),
+            ("empty", "135:53a770de9f9a0c06"),
+            ("several", "2570267:f9e49553770e7dbd"),
+            ("quick_open", "2570524:adae80589582c928"),
+            ("recovery", "2715543:8d2f38b9537e1106"),
+            ("encrypted", "2570414:2a73c89f6110a083"),
+            ("encrypted_headers", "2570602:6cb0bc7d9d5255ee"),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|(name, bytes)| (*name, fingerprint(bytes)))
+            .collect();
+        for (name, fingerprint) in &actual {
+            let (_, want) = expected.iter().find(|(case, _)| case == name).unwrap();
+            assert_eq!(fingerprint, want, "{name}: {actual:?}");
+        }
+    }
+
+    fn seekable(
+        entries: &[ArchiveEntry],
+        options: WriterOptions,
+        extras: ArchiveExtras,
+    ) -> Vec<u8> {
+        let mut output = std::io::Cursor::new(Vec::new());
+        super::super::write_seekable_archive_to(
+            entries,
+            options,
+            extras,
+            &WriterResources::default(),
+            &mut output,
+        )
+        .unwrap();
+        output.into_inner()
+    }
+
+    #[test]
+    fn stored_seekable_archives_match_fingerprints_captured_before_the_pipelined_copy() {
+        let entries = entries();
+        let plain = hashed();
+        let mut quick_open = plain;
+        quick_open.quick_open = true;
+        let mut cases = Vec::new();
+        cases.extend([
+            (
+                "crc32_only".to_string(),
+                seekable(
+                    &entries,
+                    store(crate::FeatureSet::store_only()),
+                    ArchiveExtras::default(),
+                ),
+            ),
+            (
+                "one".to_string(),
+                seekable(&entries[..1], store(plain), ArchiveExtras::default()),
+            ),
+            (
+                "several".to_string(),
+                seekable(&entries, store(plain), ArchiveExtras::default()),
+            ),
+            (
+                "quick_open".to_string(),
+                seekable(&entries, store(quick_open), ArchiveExtras::default()),
+            ),
+        ]);
+        #[cfg(feature = "recovery")]
+        cases.push((
+            "recovery".to_string(),
+            seekable(
+                &entries,
+                store(plain),
+                ArchiveExtras::default().with_recovery_percent(Some(5)),
+            ),
+        ));
+        let cases: Vec<_> = cases
+            .into_iter()
+            .map(|(name, bytes)| (name, crate::write_stream::fingerprint([&bytes[..]])))
+            .collect();
+        let expected = [
+            ("crc32_only", "2570159:67e93a66"),
+            ("one", "2500141:cef430f2"),
+            ("several", "2570267:10171f7b"),
+            ("quick_open", "2570524:2bfc58f2"),
+            ("recovery", "2715543:62e1ac42"),
+        ];
+        crate::write_stream::assert_fingerprints(&cases, &expected);
+    }
+
+    #[test]
+    #[cfg(feature = "encryption")]
+    fn encrypted_header_archives_match_fingerprints_captured_from_master() {
+        use super::super::{write_seekable_archive_to, write_streaming_volumes_to};
+        let locked: Vec<ArchiveEntry> = entries()
+            .into_iter()
+            .map(|entry| entry.with_password(b"secret".to_vec()))
+            .collect();
+        let mut headers = hashed();
+        headers.header_encryption = true;
+        let seekable = crate::entropy::seeded::with(|| {
+            let mut output = std::io::Cursor::new(Vec::new());
+            write_seekable_archive_to(
+                &locked,
+                store(headers),
+                ArchiveExtras::default(),
+                &WriterResources::default(),
+                &mut output,
+            )
+            .unwrap();
+            output.into_inner()
+        });
+        let mut sink = crate::volume_sink::CollectedVolumes::new();
+        crate::entropy::seeded::with(|| {
+            write_streaming_volumes_to(
+                &locked,
+                store(headers),
+                ArchiveExtras::default(),
+                1_000_000,
+                &mut sink,
+                &WriterResources::default(),
+            )
+        })
+        .unwrap();
+        let cases = [
+            (
+                "seekable".to_string(),
+                crate::write_stream::fingerprint([&seekable[..]]),
+            ),
+            (
+                "volumes".to_string(),
+                crate::write_stream::fingerprint(sink.take().iter().map(Vec::as_slice)),
+            ),
+        ];
+        let expected = [
+            ("seekable", "2570602:a8cf5981"),
+            (
+                "volumes",
+                "1000000:5977e661 1000000:b8c7dba3 571262:faf25299",
+            ),
+        ];
+        crate::write_stream::assert_fingerprints(&cases, &expected);
+    }
+
+    struct Counting {
+        inner: std::io::Cursor<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Read for Counting {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(buffer)
+        }
+    }
+
+    impl Seek for Counting {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    #[test]
+    fn both_stored_pipe_passes_read_a_large_member_in_mebibyte_blocks() {
+        let bytes = data(3 * 1024 * 1024, 0);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = {
+            let (bytes, reads) = (bytes.clone(), reads.clone());
+            crate::EntrySource::from_opener(bytes.len() as u64, move || {
+                Ok(Box::new(Counting {
+                    inner: std::io::Cursor::new(bytes.clone()),
+                    reads: reads.clone(),
+                }))
+            })
+        };
+        let archive = piped(
+            &[ArchiveEntry::new(b"large".to_vec(), source)],
+            store(crate::FeatureSet::store_only()),
+            ArchiveExtras::default(),
+        );
+        // Three blocks and an end-of-source probe per pass; 64 KiB and 8 KiB
+        // blocks took 48 and 384.
+        let reads = reads.load(Ordering::SeqCst);
+        assert!(reads <= 10, "{reads} reads");
+        let archive = crate::ArchiveReader::read_owned(archive).unwrap();
+        assert_eq!(archive.read_member(b"large", None).unwrap().unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod stored_copy_pipeline_tests {
+    use super::super::{
+        write_seekable_archive_with_progress, write_streaming_archive_with_progress, ArchiveExtras,
+        WriterOptions,
+    };
+    use super::*;
+    use crate::atomic64::AtomicU64;
+    use std::io::SeekFrom;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+
+    #[derive(Default)]
+    struct Opening {
+        threads: Mutex<Vec<ThreadId>>,
+        served: AtomicU64,
+    }
+
+    struct Traced {
+        len: u64,
+        at: u64,
+        opening: Arc<Opening>,
+    }
+
+    impl Read for Traced {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.opening
+                .threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+            let count = (self.len - self.at).min(buffer.len() as u64) as usize;
+            buffer[..count].fill((self.at % 251) as u8);
+            self.at += count as u64;
+            self.opening
+                .served
+                .fetch_add(count as u64, Ordering::Relaxed);
+            Ok(count)
+        }
+    }
+
+    impl Seek for Traced {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.at = match position {
+                SeekFrom::Start(at) => at,
+                SeekFrom::Current(by) => self.at.saturating_add_signed(by),
+                SeekFrom::End(by) => self.len.saturating_add_signed(by),
+            };
+            Ok(self.at)
+        }
+    }
+
+    fn traced(len: u64) -> (crate::EntrySource, Arc<Mutex<Vec<Arc<Opening>>>>) {
+        let openings = Arc::new(Mutex::new(Vec::new()));
+        let opened = openings.clone();
+        let source = crate::EntrySource::from_opener(len, move || {
+            let opening = Arc::new(Opening::default());
+            opened.lock().unwrap().push(opening.clone());
+            Ok(Box::new(Traced {
+                len,
+                at: 0,
+                opening,
+            }))
+        });
+        (source, openings)
+    }
+
+    fn write(
+        source: crate::EntrySource,
+        seekable: bool,
+        progress: Option<&dyn crate::WriteProgress>,
+        resources: &WriterResources,
+        output: &mut (impl Write + Seek),
+    ) -> Result<()> {
+        let options = WriterOptions::new(
+            crate::ArchiveVersion::Rar50,
+            crate::FeatureSet::store_only(),
+        )
+        .with_compression_level(0);
+        let entries = [ArchiveEntry::new(b"member".to_vec(), source)];
+        if seekable {
+            write_seekable_archive_with_progress(
+                &entries,
+                options,
+                ArchiveExtras::default(),
+                resources,
+                progress,
+                output,
+            )
+        } else {
+            write_streaming_archive_with_progress(
+                &entries,
+                options,
+                ArchiveExtras::default(),
+                resources,
+                progress,
+                output,
+            )
+        }
+    }
+
+    fn copy_read_on_caller(len: u64, seekable: bool, resources: &WriterResources) -> bool {
+        let (source, openings) = traced(len);
+        write(
+            source,
+            seekable,
+            None,
+            resources,
+            &mut std::io::Cursor::new(Vec::new()),
+        )
+        .unwrap();
+        let caller = std::thread::current().id();
+        // A pipe's pre-pass opens the source first; the last opening is the copy's.
+        let copy = openings.lock().unwrap().last().unwrap().clone();
+        let threads = copy.threads.lock().unwrap();
+        threads.iter().all(|thread| *thread == caller)
+    }
+
+    #[test]
+    fn large_members_are_copied_off_the_caller_unless_it_may_not_spawn() {
+        let unlimited = WriterResources::default();
+        // Room for the inline copy's block, not for the pipeline's four.
+        let tight = WriterResources::default().with_max_preparation_bytes(3 << 20);
+        for seekable in [false, true] {
+            if crate::parallel::may_spawn() {
+                assert!(
+                    !copy_read_on_caller(4 << 20, seekable, &unlimited),
+                    "seekable={seekable}"
+                );
+            }
+            assert!(
+                copy_read_on_caller(256 << 10, seekable, &unlimited),
+                "seekable={seekable}"
+            );
+            assert!(
+                copy_read_on_caller(4 << 20, seekable, &tight),
+                "seekable={seekable}"
+            );
+            let _cap = crate::parallel::ThreadCap::set(Some(1));
+            assert!(
+                copy_read_on_caller(4 << 20, seekable, &unlimited),
+                "seekable={seekable}"
+            );
+        }
+    }
+
+    struct Output {
+        inner: std::io::Cursor<Vec<u8>>,
+        room: u64,
+        fail: bool,
+        full: Arc<AtomicBool>,
+    }
+
+    impl Write for Output {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            if self.inner.position() + buffer.len() as u64 > self.room {
+                self.full.store(true, Ordering::Relaxed);
+                if self.fail {
+                    return Err(std::io::Error::other("disk full"));
+                }
+            }
+            self.inner.write(buffer)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Output {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    struct CancelWhenFull(Arc<AtomicBool>);
+
+    impl crate::WriteProgress for CancelWhenFull {
+        fn report(&self, _: crate::WriteProgressEvent<'_>) {}
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_failing_or_cancelled_output_stops_reading_the_member() {
+        for seekable in [false, true] {
+            for fail in [true, false] {
+                let (source, openings) = traced(64 << 20);
+                let full = Arc::new(AtomicBool::new(false));
+                let mut output = Output {
+                    inner: std::io::Cursor::new(Vec::new()),
+                    room: 5 << 20,
+                    fail,
+                    full: full.clone(),
+                };
+                let progress = CancelWhenFull(full);
+                let progress = (!fail).then_some(&progress as &dyn crate::WriteProgress);
+                let error = write(
+                    source,
+                    seekable,
+                    progress,
+                    &WriterResources::default(),
+                    &mut output,
+                )
+                .unwrap_err();
+                let case = format!("seekable={seekable}, fail={fail}: {error}");
+                if fail {
+                    assert_eq!(error.kind(), crate::ErrorKind::Io, "{case}");
+                    assert!(error.to_string().contains("disk full"), "{case}");
+                } else {
+                    assert_eq!(error.kind(), crate::ErrorKind::Cancelled, "{case}");
+                }
+                let copy = openings.lock().unwrap().last().unwrap().clone();
+                let served = copy.served.load(Ordering::Relaxed);
+                assert!(served < 16 << 20, "{case}: {served} bytes read");
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rars"
-version = "0.12.4"
+version = "0.13.1"
 description = "High-level Rust API for reading, extracting, writing, and repairing RAR archives."
 edition.workspace = true
 rust-version.workspace = true
@@ -21,7 +21,8 @@ all-features = true
 [features]
 # Default builds retain all capabilities; each optional feature is independent.
 default = ["write", "parallel", "recovery", "encryption"]
-# Compatibility alias: exact matching and bounded pricing state are standard with write.
+# Deprecated: does nothing beyond enabling `write`. Kept so 0.13.x stays
+# compatible with 0.13.0; removed in 0.14.0 (#536).
 experimental-ring-state = ["write"]
 parallel = ["dep:rayon"]
 recovery = ["dep:getrandom"]
@@ -31,9 +32,11 @@ encryption = ["dep:aes", "dep:hmac", "dep:sha1", "dep:sha2", "dep:zeroize"]
 [dependencies]
 aes = { workspace = true, optional = true }
 aho-corasick.workspace = true
+blake2s_simd.workspace = true
 crc32fast.workspace = true
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
+memchr.workspace = true
 sha1 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
@@ -50,11 +53,26 @@ rayon = { workspace = true, optional = true }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, optional = true, features = ["wasm_js"] }
 
-# Native filename tests distinguish EILSEQ from unrelated filesystem failures.
-[target.'cfg(unix)'.dev-dependencies]
+# In-place extraction opens without following links or waiting on FIFOs.
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+# The PPMd model's pool is an anonymous mapping, so pages it never touches are
+# never committed. Other targets keep a zeroed `Vec`.
+[target.'cfg(any(unix, windows))'.dependencies]
+memmap2.workspace = true
+
+# Publishes a staged output with one rename that refuses an existing destination.
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
+rustix.workspace = true
+
+# Criterion pulls in alloca, which builds C; the benches only target hosts with
+# 64-bit atomics, so targets without them skip it and need no C cross-compiler.
 [dev-dependencies]
+# Tests ask the global pool how many threads extraction can really use.
+rayon = { workspace = true }
+
+[target.'cfg(target_has_atomic = "64")'.dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
@@ -95,3 +113,13 @@ required-features = ["write"]
 name = "rar20_decode"
 harness = false
 required-features = ["write"]
+
+[[bench]]
+name = "delta_filter"
+harness = false
+required-features = ["write"]
+
+[[bench]]
+name = "recovery"
+harness = false
+required-features = ["write", "recovery", "parallel"]

@@ -1,3 +1,4 @@
+use super::plan::filter_search_bytes;
 use super::*;
 use crate::codec::rar50::EncodeOptions;
 #[cfg(test)]
@@ -120,7 +121,7 @@ pub(super) fn candidates_with_allowance<B: Budget>(
     Ok(best)
 }
 
-use crate::filter_search::search_applies as auto_size_filter_search_applies;
+use crate::filter_search::search_applies_throughout as auto_size_filter_search_applies;
 
 /// How many bytes the encoder will walk while packing this member, for progress
 /// to scale by.
@@ -155,35 +156,40 @@ pub(super) fn should_store_compressed_payload(
     // filled, so this writer can never go back and store one.
     crate::write_plan::StoreFallback::new()
         .filter_requested(matches!(policy, FilterPolicy::Explicit(_)))
-        .applies(solid, unpacked as usize, packed as usize)
+        .applies(solid, unpacked, packed)
 }
 
 /// How hard each level looks for a match, and where the default sits.
 ///
-/// The ladder used to run 8, 32, 64, 48, 64 with the absent level on 256, so
-/// asking for the most compression got you less of it than asking for nothing:
-/// `--level 5` searched 64 positions where the default searched 256, and level
-/// 4 searched fewer than level 3. On 4 MiB of man pages the default packed
-/// 679,368 bytes and `--level 5` packed 691,274.
-///
-/// Measured on that member, packed bytes against seconds, at lookahead 2:
+/// Each rung packs smaller than the one below. Up to level 4 each costs about
+/// half again to twice the one below; level 5 costs two and a half to three
+/// and a half times level 4. Over the bench corpus at one thread, whose
+/// members are at most 4 MiB, and 256 MiB of a tar of `/usr` at ten threads,
+/// where the wider windows of the upper levels show:
 ///
 /// ```text
-/// candidates     64     128     256     512    1024
-/// packed     686,891 680,315 675,746 672,645 670,061
-/// seconds       1.67    2.35    3.53    4.71    6.65
+///          bench corpus, 1 thread           /usr, 10 threads
+/// level     packed     vs 1    seconds      packed    seconds
+///   1    9,432,440       -       1.53    85,816,858     4.05
+///   2    9,085,836   -3.67%      2.84    81,000,174     7.02
+///   3    8,979,738   -4.80%      4.01    78,682,219    13.22
+///   4    8,961,647   -4.99%      5.58    77,616,826    22.68
+///   5    8,958,038   -5.03%     19.27    74,775,536    56.74
 /// ```
 ///
-/// It flattens out: the last doubling buys 0.4% for another two seconds. So
-/// the top of the ladder sits at 512 rather than chasing it, and level 3 stays
-/// near what the default already cost.
+/// Level 3 is the default because it is the knee. Climbing to it from level 2
+/// saves 91 KB a second on the corpus and 374 KB a second on the tar; climbing
+/// on to level 4 saves 12 KB and 113 KB a second, an eighth and under a third
+/// as much. Level 5 searches filters exhaustively, which is most of what it
+/// costs over level 4 on the corpus, and its 16 MiB window is most of what it
+/// buys on the tar.
 fn match_candidates_for_level(level: u8) -> Result<usize> {
     match level {
         0 => Ok(0),
         1 => Ok(8),
-        2 => Ok(32),
-        3 => Ok(128),
-        4 => Ok(256),
+        2 => Ok(16),
+        3 => Ok(32),
+        4 => Ok(128),
         5 => Ok(512),
         _ => Err(Error::InvalidArgument(
             "RAR 5 compression level must be in the range 0..5",
@@ -209,19 +215,30 @@ pub(super) fn encode_options_for_level(
         Error::InvalidArgument("RAR 5 dictionary size exceeds this platform's address space")
     })?;
     Ok(EncodeOptions::new(candidates)
-        // Looking one byte further ahead before settling for the match at hand
-        // is both smaller and quicker than not: at 64 candidates it took 4,383
-        // bytes off that member and half a second off the encode, because a
-        // longer match covers ground the finder then does not have to search.
-        // Four is worse than one, which is its own question (#83).
-        .with_lazy_matching(level >= 2)
-        .with_lazy_lookahead(2)
-        // Everything above level 1 parses by shortest path.
+        // Looking a byte or two further ahead before settling for the match at
+        // hand is what level 1 parses with; the levels above it parse by
+        // shortest path and never ask. At level 1's eight candidates it costs
+        // time: over ten classes of the bench corpus it took 3.2% off the
+        // total, 1% to 4.3% a class, for a quarter more CPU (17% to 80% a
+        // class), and level 1 stayed six times cheaper than level 2. At 64
+        // candidates on 4 MiB of man pages it was both smaller and quicker,
+        // 4,383 bytes and half a second off, because a longer match covers
+        // ground the finder then does not have to search. A lookahead of four
+        // is worse than one.
         //
-        // This used to start at level 5, which left three rungs in the middle
-        // doing something that could not close the distance to WinRAR whatever
-        // it was tuned to. Measured over the bench corpus against each level's
-        // own WinRAR, byte weighted, as the parse moved down the ladder:
+        // A deeper lazy rung between levels 1 and 2 loses to the shortest-path
+        // parse at a shallow search. At 64 candidates, nice length 256, it
+        // took 1.95% off level 1 on the bench corpus for 2.36 s against
+        // level 2's 3.68% for 2.91 s, and on 64 MiB of `/usr` at ten threads
+        // it packed to 21,212,799 bytes in 3.47 s against level 2's
+        // 20,789,115 in 1.74 s: chains over a 4 MiB window cost the lazy
+        // parse more than the tree costs the shortest-path one. With a 1 MiB
+        // window it was as quick as level 2 with one, and 2.7% larger.
+        .with_lazy_matching(level >= 1)
+        .with_lazy_lookahead(2)
+        // Everything above level 1 parses by shortest path. Gap to each
+        // level's own WinRAR over the bench corpus, byte weighted, with the
+        // parse starting at each level:
         //
         // ```text
         // parse from   m2       m3       m4       m5
@@ -237,23 +254,39 @@ pub(super) fn encode_options_for_level(
         // the ordering: at 32, 128, 256 and 512 candidates the parse packs
         // steadily smaller for steadily more time, which is what a level is.
         //
-        // Level 1 keeps the greedy parse. It is the rung that exists to be
-        // quick, it already beats WinRAR's own level 1 by 2.71%, and it is the
-        // only place left to go when the parse is too slow for the job.
+        // Level 1 keeps the lazy parse. It is the rung that exists to be
+        // quick, it beat WinRAR's own level 1 by 2.71% before it looked ahead
+        // at all, and it is the only place left to go when the shortest-path
+        // parse is too slow for the job.
         .with_optimal_parse(level >= 2)
+        .with_nice_match_length(parse_effort_for_level(level).0)
+        .with_parse_passes(parse_effort_for_level(level).1)
         .with_max_match_distance(max_match_distance))
+}
+
+/// The nice match length and parse passes for a level.
+///
+/// Search depth alone barely separates the parsing levels on a member that
+/// fits one window. These two are what does. A single pass at level 2 parses
+/// each block once, on guessed prices, rather than again on the prices the
+/// pass before produced: at level 3's other settings over the bench corpus,
+/// one pass and two took 3.32 s and 4.06 s and packed 0.43% apart. Nice
+/// length 256 at level 4 is 7% quicker than 512 on the corpus for 0.01%.
+fn parse_effort_for_level(level: u8) -> (usize, usize) {
+    match level {
+        2 => (32, 1),
+        3 => (64, 2),
+        4 => (256, 3),
+        5.. => (1024, 6),
+        _ => (512, 3),
+    }
 }
 
 /// The encoder settings to try for a level, smallest output kept.
 ///
-/// One, now. Level 5 used to try levels 4 down to 1 as well, to catch a member
-/// that packs smaller with less search. Over the whole bench corpus it caught
-/// one byte, on one member, for four extra whole-member encodes; dropping it
-/// took 28% off level 5's time and nothing off its output.
-///
-/// The shape stays because the caller still asks a list, and because a future
-/// setting that genuinely competes rather than merely searches less would go
-/// here.
+/// Just one. Retrying a member at lower levels saved one byte over the whole
+/// bench corpus and cost level 5 a quarter of its time. The list stays for a
+/// setting that competes on something other than search depth.
 pub(super) fn encode_option_candidates_for_level(
     level: Option<u8>,
     dictionary_size: u64,
@@ -308,13 +341,13 @@ pub(super) fn compression_method_for_level(level: Option<u8>) -> Result<u8> {
 /// Text keeps paying up to about 8 MiB; binaries stop at 4 and are slightly
 /// worse by 16.
 ///
-/// Level 2 was raised off the 1 MiB floor when it gained the shortest-path
-/// parse: on 4 MiB of manpage text it took 24,315 bytes off for a tenth of a
-/// second, which is the same trade level 3 was already making.
+/// Level 2 sits between. On 64 MiB of a tar of `/usr` at ten threads, 1, 2
+/// and 4 MiB packed to 20,978,680, 20,789,115 and 20,570,079 bytes in 1.61,
+/// 1.74 and 2.42 seconds; 4 MiB is most of the way to level 3's time.
 fn fitted_dictionary_cap(level: u8) -> u64 {
     let megabytes = match level {
         0..=1 => 1,
-        2 => 4,
+        2 => 2,
         3 => 4,
         4 => 8,
         _ => 16,
@@ -558,6 +591,9 @@ mod dictionary_encoding_tests {
 
         let search = Rar50OwnedSearch {
             algorithm_version: 0,
+            file_offset: 0,
+            piece: false,
+            exhaustive: false,
             allowance: Allowance::limited(0),
         };
         let filter = FilterSpec::whole(FilterKind::Delta { channels: 1 });
@@ -602,8 +638,40 @@ const SCREENED_KINDS: [FilterKind; 5] = [
     FilterKind::Delta { channels: 4 },
 ];
 
+/// How finely RAR 5 looks for tables of fixed-size records to delta filter.
+///
+/// A binary's tables are mostly small: the relocations, symbols, dynamic
+/// section and unwind index of one executable come to a few kilobytes each,
+/// and a tar of executables has one set per file. At the shared search's
+/// 16 KiB windows, with two in a row needed, the scanner saw none of them on a
+/// 32 MiB tar of `/usr` executables, and level 3 packed it 2.9% larger than
+/// `rar` 7.12 `-m3`, which filters them. Over that tar, a 32 MiB tar of text
+/// and one of already-compressed files at level 3, 8 threads:
+///
+/// ```text
+/// window      binaries       text    compressed   binary seconds
+///  16 KiB    9,846,842  6,300,382    32,121,181             2.85
+///   1 KiB    9,548,200  6,126,292    32,121,456             2.77
+///  512 B     9,505,763  6,114,504    32,122,138             2.83
+///  256 B     9,479,434  6,119,311    32,124,377             2.82
+///  128 B     9,477,465  6,144,787    32,128,320             2.82
+/// ```
+///
+/// The scan costs the same per byte at any window size, and the time went
+/// nowhere. Below 256 bytes a window holds too few records to tell a table
+/// from chance, and text starts to lose.
+const RAR50_TABLE_SCAN_WINDOW: usize = 256;
+
 struct Rar50OwnedSearch<B: Budget> {
     algorithm_version: u8,
+    /// Where the data searched starts in its member. The x86 filters convert
+    /// by file position, so a run has to be measured at its own.
+    file_offset: usize,
+    /// Whether this is one piece of a larger member, which measures E8 alone
+    /// alongside E8E9 (see `prices_calls_alone`).
+    piece: bool,
+    /// Whether every finalist is encoded in full (see [`exhaustive_search`]).
+    exhaustive: bool,
     allowance: B,
 }
 impl<B: Budget> OwnedSearch for Rar50OwnedSearch<B> {
@@ -618,16 +686,58 @@ impl<B: Budget> OwnedSearch for Rar50OwnedSearch<B> {
     fn detects_x86(&self) -> bool {
         true
     }
+    fn prices_calls_alone(&self) -> bool {
+        self.piece
+    }
     fn max_delta_channels(&self) -> usize {
         crate::codec::rar50::MAX_DELTA_CHANNELS
     }
+    fn table_scan_window(&self) -> usize {
+        RAR50_TABLE_SCAN_WINDOW
+    }
+    /// One step down from the caller's parse: the lazy parse that seeds the
+    /// shortest path, and below level 2, where that lazy parse is the real
+    /// one, a greedy parse unless the search is exhaustive.
+    ///
+    /// The screens and the trial encode about twice the member in samples. At
+    /// level 1 lazy matching was a tenth of the time on 64 MiB of a tar of
+    /// `/usr`, 0.5 s of 4.8 s, for 2 KB of 14.7 MB. Above it, the greedy parse
+    /// made 64 MiB of `/usr` files 0.12% larger at level 3.
     fn screen_options(&self, options: EncodeOptions) -> EncodeOptions {
-        options.with_optimal_parse(false)
+        if options.optimal_parse || self.exhaustive {
+            options.with_optimal_parse(false)
+        } else {
+            options.with_lazy_matching(false)
+        }
+    }
+    fn exhaustive(&self) -> bool {
+        self.exhaustive
     }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8, B>> {
+        if self.file_offset != 0 {
+            return Ok(crate::codec::rar50::filtered_run_bytes(
+                data,
+                filters,
+                self.file_offset,
+                &self.allowance,
+            )?);
+        }
         Ok(crate::codec::rar50::filtered_owned_member(
             data,
             filters,
+            &self.allowance,
+        )?)
+    }
+    fn filtered_window(
+        &self,
+        data: &[u8],
+        offset: usize,
+        filters: &[FilterSpec],
+    ) -> Result<Buffer<u8, B>> {
+        Ok(crate::codec::rar50::filtered_run_bytes(
+            data,
+            filters,
+            self.file_offset + offset,
             &self.allowance,
         )?)
     }
@@ -653,6 +763,19 @@ impl<B: Budget> OwnedSearch for Rar50OwnedSearch<B> {
         options: EncodeOptions,
         progress: Option<&mut dyn FnMut(usize) -> bool>,
     ) -> Result<Buffer<u8, B>> {
+        if self.file_offset != 0 {
+            return Ok(crate::codec::rar50::encode_filtered_run(
+                data,
+                filters,
+                &[],
+                self.file_offset,
+                true,
+                self.algorithm_version,
+                options,
+                progress,
+                &self.allowance,
+            )?);
+        }
         Ok(crate::codec::rar50::encode_owned_member(
             data,
             self.algorithm_version,
@@ -663,23 +786,170 @@ impl<B: Budget> OwnedSearch for Rar50OwnedSearch<B> {
         )?)
     }
 }
+/// Chooses a whole member's filters, and returns them with the member packed
+/// under them.
+///
+/// A member longer than one
+/// [`FILTER_SEARCH_BYTES`](super::plan::FILTER_SEARCH_BYTES) piece is
+/// searched a piece at a time, on the grid the block path cuts it into runs and pieces, with
+/// the same search each of those gets. Searched whole, one 32 MiB search had
+/// to pick a handful of x86 regions and samples for the whole member, and it
+/// came out 0.2% to 1.3% larger than the runs' searches on most binaries.
+/// Both paths now pick the same filters for a member.
 fn choose_owned_filter<B: Budget>(
     data: &[u8],
     algorithm_version: u8,
     options: EncodeOptions,
-    progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
+    mut progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
     allowance: &B,
 ) -> Result<crate::filter_search::FilterChoice<B>> {
-    crate::filter_search::choose_owned(
+    let piece = filter_search_bytes();
+    if data.len() <= piece {
+        return crate::filter_search::choose_owned(
+            &Rar50OwnedSearch {
+                algorithm_version,
+                file_offset: 0,
+                piece: false,
+                exhaustive: exhaustive_search(options),
+                allowance: allowance.clone(),
+            },
+            data,
+            options,
+            progress,
+        );
+    }
+    let run = options
+        .max_match_distance
+        .max(crate::codec::rar50::MAX_LZ_BLOCK_SIZE);
+    let mut specs = Buffer::new(allowance);
+    for run_start in (0..data.len()).step_by(run) {
+        let run_end = (run_start + run).min(data.len());
+        for start in (run_start..run_end).step_by(piece) {
+            let end = (start + piece).min(run_end);
+            let found = piece_filters(
+                &data[start..end],
+                start,
+                algorithm_version,
+                options,
+                borrow_progress(&mut progress),
+                allowance,
+            )?;
+            for spec in found.iter() {
+                let range = spec
+                    .range
+                    .clone()
+                    .map_or(start..end, |range| start + range.start..start + range.end);
+                specs.try_push(FilterSpec::range(spec.kind, range))?;
+            }
+        }
+    }
+    let packed = specs_with_allowance(
+        data,
+        algorithm_version,
+        &specs,
+        options,
+        progress,
+        allowance,
+    )?;
+    Ok((specs, packed))
+}
+
+/// Whether the search at these settings encodes every finalist in full
+/// rather than ranking them by a trial: level 5's, which is the level that
+/// spends whatever it takes.
+fn exhaustive_search(options: EncodeOptions) -> bool {
+    options.max_match_candidates >= match_candidates_for_level(5).expect("level 5 is a level")
+}
+/// The filters for one run of a member too large to search whole, ranged over
+/// the run. The run is searched on its own, without the history it is later
+/// coded against, so the choice never waits on the runs before it. It is
+/// filtered where it lies in the member all the same: an x86 filter measured
+/// as if the run began the file leaves alone every call that reaches back
+/// past the run's start.
+///
+/// The decoder converts x86 and ARM addresses from a 32-bit file offset, and
+/// the encoder refuses one past that, so a run reaching beyond
+/// [`FILTER_REACH`] stays unfiltered.
+pub(super) fn run_filters_with_allowance<B: Budget>(
+    data: &[u8],
+    file_offset: usize,
+    algorithm_version: u8,
+    options: EncodeOptions,
+    cancelled: &dyn Fn() -> bool,
+    allowance: &B,
+) -> Result<Buffer<FilterSpec, B>> {
+    let mut progress = |_| !cancelled();
+    piece_filters(
+        data,
+        file_offset,
+        algorithm_version,
+        options,
+        Some(&mut progress),
+        allowance,
+    )
+}
+
+/// The search [`run_filters_with_allowance`] makes, reporting to `progress`.
+fn piece_filters<B: Budget>(
+    data: &[u8],
+    file_offset: usize,
+    algorithm_version: u8,
+    options: EncodeOptions,
+    progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
+    allowance: &B,
+) -> Result<Buffer<FilterSpec, B>> {
+    let past_offsets = file_offset
+        .checked_add(data.len())
+        .is_none_or(|end| end > FILTER_REACH);
+    if past_offsets || !auto_size_filter_search_applies(data) {
+        return Ok(Buffer::new(allowance));
+    }
+    crate::filter_search::choose_owned_specs(
         &Rar50OwnedSearch {
             algorithm_version,
+            file_offset,
+            piece: true,
+            exhaustive: exhaustive_search(options),
             allowance: allowance.clone(),
         },
         data,
-        options,
+        run_search_options(options),
         progress,
     )
 }
+
+/// The parse a run's filter search measures with: the member's own, but no
+/// more than level 3's.
+///
+/// The search only ranks filters. Its encodes are thrown away, and the run is
+/// coded again later against its history. Over 16 binary and 16 text 32 MiB
+/// slices of the bench tars, total packed size and search time, searching
+/// with what were then levels 3, 2 and 1:
+///
+/// ```text
+/// search parse              binary                text
+/// 128 candidates, 3 passes  167,933,642  367s    121,100,147  373s
+///  32 candidates, 2 passes  167,919,441  219s    121,075,675  213s
+/// lazy, 8 candidates        167,767,504  140s    121,255,533  163s
+/// ```
+///
+/// Level 3's parse changed eight members by at most 0.17% either way. Level
+/// 1's, then greedy, passes over delta filters the shortest-path parse uses:
+/// one text slice came out 1.05% larger.
+fn run_search_options(options: EncodeOptions) -> EncodeOptions {
+    if !options.optimal_parse {
+        return options;
+    }
+    let (nice, passes) = parse_effort_for_level(3);
+    let mut search = options
+        .with_nice_match_length(options.nice_match_length.min(nice))
+        .with_parse_passes(options.parse_passes.min(passes));
+    search.max_match_candidates = options
+        .max_match_candidates
+        .min(match_candidates_for_level(3).expect("level 3 is a level"));
+    search
+}
+
 fn specs_with_allowance<B: Budget>(
     data: &[u8],
     algorithm_version: u8,
@@ -699,6 +969,34 @@ fn specs_with_allowance<B: Budget>(
         )?)
     })
 }
+
+/// How far into a member a RAR 5 filter reaches.
+///
+/// x86 and ARM filters convert addresses from a 32-bit file offset, and the
+/// encoder refuses a filter that starts past one. Automatic filters stop here
+/// (see [`run_filters_with_allowance`]), and an explicit filter is cut here
+/// too, rather than refused partway through writing a member that runs past
+/// it. A member's first 4 GiB is still filtered as asked.
+pub(super) const FILTER_REACH: usize = u32::MAX as usize;
+
+/// `range`, in bytes of its member, cut to [`FILTER_REACH`].
+pub(super) fn within_filter_reach(range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    range.start.min(FILTER_REACH)..range.end.min(FILTER_REACH)
+}
+
+/// An explicit filter over a whole member of `len` bytes, cut to
+/// [`FILTER_REACH`], or `None` when nothing of it is left. A range the member
+/// cannot hold is passed on unchanged, for the encoder to refuse as it always
+/// has.
+pub(super) fn explicit_member_filter(spec: &FilterSpec, len: usize) -> Option<FilterSpec> {
+    let range = spec.range.clone().unwrap_or(0..len);
+    if range.end <= FILTER_REACH || range.start >= range.end || range.end > len {
+        return Some(spec.clone());
+    }
+    let range = within_filter_reach(range);
+    (range.start < range.end).then(|| FilterSpec::range(spec.kind, range))
+}
+
 fn policy_with_allowance<B: Budget>(
     data: &[u8],
     algorithm_version: u8,
@@ -715,7 +1013,7 @@ fn policy_with_allowance<B: Budget>(
         FilterPolicy::Explicit(filter) => specs_with_allowance(
             data,
             algorithm_version,
-            std::slice::from_ref(filter),
+            explicit_member_filter(filter, data.len()).as_slice(),
             options,
             progress,
             allowance,
@@ -741,6 +1039,9 @@ impl crate::filter_search::FilterSearch for Rar50Search {
 
     fn max_delta_channels(&self) -> usize {
         crate::codec::rar50::MAX_DELTA_CHANNELS
+    }
+    fn table_scan_window(&self) -> usize {
+        RAR50_TABLE_SCAN_WINDOW
     }
 
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Vec<u8>> {
@@ -913,6 +1214,52 @@ mod allowance_tests {
         assert_eq!(allowance.used(), 0);
     }
 
+    /// A run deep in a member, whose calls all reach back before the run
+    /// began. Searched as if it started the file none of them converts, and
+    /// the x86 filter measures as no filter at all.
+    #[test]
+    fn a_run_is_searched_at_its_own_file_offset() {
+        const FILE_OFFSET: usize = 8 * 1048576;
+        let mut state = 0x2545_f491u32;
+        let mut data = Vec::new();
+        while data.len() < 512 * 1024 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.extend_from_slice(&[0x48, 0x89, (state >> 16) as u8, (state >> 8) as u8]);
+            data.extend_from_slice(&[0x8b, 0x45, (state >> 20) as u8 & 0xfc]);
+            let target = 0x0010_0000u32 + ((state >> 24) & 7) * 0x400;
+            let call_end = (FILE_OFFSET + data.len() + 5) as u32;
+            data.push(0xe8);
+            data.extend_from_slice(&target.wrapping_sub(call_end).to_le_bytes());
+        }
+        let options = EncodeOptions::new(32).with_max_match_distance(1048576);
+        let filters = |file_offset| {
+            run_filters_with_allowance(
+                &data,
+                file_offset,
+                0,
+                options,
+                &|| false,
+                &Allowance::default(),
+            )
+            .unwrap()
+        };
+        let placed = filters(FILE_OFFSET);
+        assert!(
+            placed
+                .iter()
+                .any(|spec| matches!(spec.kind, FilterKind::E8 | FilterKind::E8E9)),
+            "the run's calls went unfiltered: {:?}",
+            &placed[..]
+        );
+        // The same bytes at the start of a file hold calls to before it.
+        assert!(
+            !filters(0)
+                .iter()
+                .any(|spec| matches!(spec.kind, FilterKind::E8 | FilterKind::E8E9)),
+            "calls to before the file began were converted"
+        );
+    }
+
     #[test]
     fn cancellation_drops_retained_screens_and_previous_encoder_candidates() {
         let data: Vec<u8> = (0..1024u32).flat_map(|n| n.to_le_bytes()).collect();
@@ -957,5 +1304,450 @@ mod allowance_tests {
                 assert_eq!(allowance.used(), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod run_search_tests {
+    use super::*;
+
+    /// x86 code that opens with a script: calls to a few targets, which E8
+    /// turns into repeats.
+    fn scripted_code(len: usize) -> Vec<u8> {
+        let mut data = b"#!/bin/sh\n# a script at the front of the member\n".repeat(400);
+        let mut state = 0x2545_f491u32;
+        while data.len() + 16 <= len {
+            data.extend_from_slice(&[
+                0x48, 0x89, 0x8b, 0xc3, 0x83, 0x0f, 0x85, 0x31, 0xff, 0x74, 0x41,
+            ]);
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let target = [0x1000u32, 0x2340, 0x8800, 0x10000][(state >> 30) as usize];
+            let at = data.len() as u32;
+            data.push(0xe8);
+            data.extend_from_slice(&target.wrapping_sub(at + 5).to_le_bytes());
+        }
+        data.resize(len, 0x90);
+        data
+    }
+
+    /// One search covers a run, so a member a little over one run is longer
+    /// than one search, as a member over 4 MiB is.
+    const SEARCH: usize = crate::codec::rar50::MAX_LZ_BLOCK_SIZE;
+
+    #[test]
+    fn a_large_member_is_searched_on_the_block_paths_grid() {
+        let dictionary = 128 * 1024;
+        let options = encode_options_for_level(Some(2), dictionary).unwrap();
+        let run = crate::codec::rar50::MAX_LZ_BLOCK_SIZE;
+        let data = scripted_code(SEARCH + 64 * 1024);
+        let allowance = Allowance::default();
+        let (specs, _) = super::super::plan::with_filter_search_bytes(SEARCH, || {
+            choose_owned_filter(&data, 0, options, None, &allowance).unwrap()
+        });
+        // What the block path chooses, run by run.
+        let mut runs = Vec::new();
+        for start in (0..data.len()).step_by(run) {
+            let end = (start + run).min(data.len());
+            let found = run_filters_with_allowance(
+                &data[start..end],
+                start,
+                0,
+                options,
+                &|| false,
+                &allowance,
+            )
+            .unwrap();
+            for spec in found.iter() {
+                let range = spec
+                    .range
+                    .clone()
+                    .map_or(start..end, |range| start + range.start..start + range.end);
+                runs.push(FilterSpec::range(spec.kind, range));
+            }
+        }
+        assert_eq!(specs.into_vec(), runs);
+        // The script in front no longer keeps the first run unsearched.
+        assert!(runs
+            .first()
+            .is_some_and(|spec| spec.range.as_ref().is_some_and(|range| range.start < run)));
+    }
+
+    /// A member longer than one filter search is filtered as well whole as
+    /// run by run, to the byte. The member opens with text, as a tar of
+    /// `/usr` can open with a script, which the whole-member search used to
+    /// read as text and give up on, and which kept the first run unsearched.
+    /// The two paths choose the same filters
+    /// (`a_large_member_is_searched_on_the_block_paths_grid`), and code them
+    /// alike: the member's last run is shorter than the history behind it
+    /// but over a quarter of it, so it searches a tree as the whole member
+    /// does. It searched chains before #419, and a filtered member came out a
+    /// few bytes apart on the two paths (#383).
+    #[test]
+    fn a_member_too_long_for_one_search_is_filtered_on_both_paths() {
+        use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
+        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        const MIB: u64 = 1024 * 1024;
+        let root = crate::scratch::case("rar50-large-member-filter-paths");
+        let tail = 120 * 1024;
+        let data = scripted_code(SEARCH + tail);
+        let options = encode_options_for_level(Some(2), 128 * 1024).unwrap();
+        let (window, history) = (
+            options.max_match_distance + tail,
+            options.max_match_distance,
+        );
+        assert!(tail < history && crate::codec::rar50::searches_tree(window, history, options));
+        // Above one run's filter search (169.1 MiB at a 128 KiB dictionary)
+        // and below this 1.12 MiB member's whole-member charge (169.6 MiB),
+        // so the member is coded run by run and each run still searches.
+        let blocks = WriterResources::new(169 * MIB + MIB / 2).with_temp_dir(&*root);
+        let whole = WriterResources::new(1024 * MIB).with_temp_dir(&*root);
+        let write = |policy: FilterPolicy, resources: &WriterResources| {
+            let entries = [ArchiveEntry::new(
+                "code",
+                EntrySource::from_bytes(data.clone()),
+            )];
+            let mut bytes = Vec::new();
+            super::super::plan::with_filter_search_bytes(SEARCH, || {
+                crate::rar50::write_streaming_archive_with_progress(
+                    &entries,
+                    WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+                        .with_compression_level(2)
+                        .with_dictionary_size(128 * 1024),
+                    ArchiveExtras::default().with_filter_policy(policy),
+                    resources,
+                    None,
+                    &mut bytes,
+                )
+            })
+            .unwrap();
+            bytes
+        };
+        let plain = write(FilterPolicy::None, &blocks);
+        let by_runs = write(FilterPolicy::Auto, &blocks);
+        let at_once = write(FilterPolicy::Auto, &whole);
+        assert!(
+            by_runs == at_once,
+            "runs packed to {} and the whole member to {}",
+            by_runs.len(),
+            at_once.len()
+        );
+        for filtered in [by_runs, at_once] {
+            let archive = ArchiveReader::read(&filtered).unwrap();
+            archive.test(None).unwrap();
+            assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
+            assert!(
+                filtered.len() * 4 < plain.len() * 3,
+                "filters took {} down only to {}",
+                plain.len(),
+                filtered.len()
+            );
+        }
+    }
+
+    /// Level 1 codes a member longer than one filter search in runs, which
+    /// run on every thread, rather than whole on one (#545). The archive is
+    /// the same at any thread count, and its packed member is the one the
+    /// whole-member path makes.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_lazy_member_codes_in_runs_alike_on_any_thread_count() {
+        use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
+        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        let root = crate::scratch::case("rar50-lazy-member-runs");
+        let data = scripted_code(2 * SEARCH + 100 * 1024);
+        let options = encode_options_for_level(Some(1), 128 * 1024).unwrap();
+        assert!(!options.optimal_parse);
+        let whole = super::super::plan::with_filter_search_bytes(SEARCH, || {
+            encode_member_with_filter_policy_candidates_and_progress(
+                &data,
+                0,
+                &FilterPolicy::Auto,
+                &[options],
+                None,
+            )
+            .unwrap()
+        });
+        let write = |threads: usize| {
+            let entries = [ArchiveEntry::new(
+                "code",
+                EntrySource::from_bytes(data.clone()),
+            )];
+            let resources = WriterResources::new(1024 * 1024 * 1024).with_temp_dir(&*root);
+            let mut bytes = Vec::new();
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    super::super::plan::with_filter_search_bytes(SEARCH, || {
+                        crate::rar50::write_streaming_archive_with_progress(
+                            &entries,
+                            WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+                                .with_compression_level(1)
+                                .with_dictionary_size(128 * 1024),
+                            ArchiveExtras::default().with_filter_policy(FilterPolicy::Auto),
+                            &resources,
+                            None,
+                            &mut bytes,
+                        )
+                    })
+                })
+                .unwrap();
+            bytes
+        };
+        let one = write(1);
+        assert!(
+            memchr::memmem::find(&one, &whole).is_some(),
+            "the {}-byte archive does not hold the {}-byte whole-member packing",
+            one.len(),
+            whole.len()
+        );
+        for threads in [2, 8] {
+            assert!(
+                one == write(threads),
+                "{threads} threads changed the archive"
+            );
+        }
+        let archive = ArchiveReader::read(&one).unwrap();
+        archive.test(None).unwrap();
+        assert_eq!(archive.read_member(b"code", None).unwrap().unwrap(), data);
+    }
+
+    /// A filtered member is cut into the blocks an unfiltered one would be,
+    /// so on data that never moves a block runs to a mebibyte, filter and
+    /// all, and a member coded in runs has blocks that end where its runs
+    /// do. The archive is the same at any thread count, and its packed member
+    /// is the one the whole-member path makes.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_filtered_member_in_long_blocks_codes_alike_on_any_thread_count() {
+        use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
+        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        let root = crate::scratch::case("rar50-filtered-long-blocks");
+        // A run of zeros and then one phrase, 8,191 bytes a period.
+        let phrase = b"the quick brown fox jumps over the lazy dog. ";
+        let mut period = vec![0u8; 4096];
+        while period.len() + phrase.len() <= 8191 {
+            period.extend_from_slice(phrase);
+        }
+        let data: Vec<u8> = period
+            .iter()
+            .copied()
+            .cycle()
+            .take(2 * SEARCH + 100 * 1024)
+            .collect();
+        let policy = FilterPolicy::Explicit(crate::FilterSpec::whole(crate::FilterKind::Delta {
+            channels: 1,
+        }));
+        let options = encode_options_for_level(Some(3), 128 * 1024).unwrap();
+        let whole = super::super::plan::with_filter_search_bytes(SEARCH, || {
+            encode_member_with_filter_policy_candidates_and_progress(
+                &data,
+                0,
+                &policy,
+                &[options],
+                None,
+            )
+            .unwrap()
+        });
+        // Three blocks with a set of tables each. With a block every 64 KiB,
+        // the tables alone come to more than this.
+        assert!(whole.len() < 700, "{} bytes", whole.len());
+        let write = |threads: usize| {
+            let entries = [ArchiveEntry::new(
+                "period",
+                EntrySource::from_bytes(data.clone()),
+            )];
+            let resources = WriterResources::new(1024 * 1024 * 1024).with_temp_dir(&*root);
+            let mut bytes = Vec::new();
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    super::super::plan::with_filter_search_bytes(SEARCH, || {
+                        crate::rar50::write_streaming_archive_with_progress(
+                            &entries,
+                            WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+                                .with_compression_level(3)
+                                .with_dictionary_size(128 * 1024),
+                            ArchiveExtras::default().with_filter_policy(policy.clone()),
+                            &resources,
+                            None,
+                            &mut bytes,
+                        )
+                    })
+                })
+                .unwrap();
+            bytes
+        };
+        let one = write(1);
+        assert!(
+            memchr::memmem::find(&one, &whole).is_some(),
+            "the {}-byte archive does not hold the {}-byte whole-member packing",
+            one.len(),
+            whole.len()
+        );
+        for threads in [2, 8] {
+            assert!(
+                one == write(threads),
+                "{threads} threads changed the archive"
+            );
+        }
+        let archive = ArchiveReader::read(&one).unwrap();
+        archive.test(None).unwrap();
+        assert_eq!(archive.read_member(b"period", None).unwrap().unwrap(), data);
+    }
+
+    /// A table of 16-byte records, delta filtered, whose last field repeats
+    /// every 512 KiB. The shortest-path parse reaches most of it through a
+    /// remembered distance, which can carry it past where the search
+    /// committed to the far copy, and the rest of that copy then has to be
+    /// found where the parse lands. The archive is the same at any thread
+    /// count, and level 2 packs it no larger than level 1.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_record_table_packs_no_larger_at_level_two_on_any_thread_count() {
+        use crate::rar50::{ArchiveEntry, ArchiveExtras, WriterOptions};
+        use crate::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
+        let root = crate::scratch::case("rar50-record-table-ladder");
+        let data: Vec<u8> = (0..65536u32)
+            .flat_map(|i| {
+                [0x40_0000 + i * 24, i * 3, 7, i.wrapping_mul(i) & 0xffff]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+            })
+            .collect();
+        let write = |level: u8, threads: usize| {
+            let entries = [ArchiveEntry::new(
+                "table",
+                EntrySource::from_bytes(data.clone()),
+            )];
+            let resources = WriterResources::new(1024 * 1024 * 1024).with_temp_dir(&*root);
+            let mut bytes = Vec::new();
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    crate::rar50::write_streaming_archive_with_progress(
+                        &entries,
+                        WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+                            .with_compression_level(level),
+                        ArchiveExtras::default().with_filter_policy(FilterPolicy::Auto),
+                        &resources,
+                        None,
+                        &mut bytes,
+                    )
+                })
+                .unwrap();
+            bytes
+        };
+        let one = write(1, 1);
+        let two = write(2, 1);
+        assert!(
+            two.len() <= one.len(),
+            "level 2 packed {} bytes against level 1's {}",
+            two.len(),
+            one.len()
+        );
+        for threads in [2, 8] {
+            assert!(
+                two == write(2, threads),
+                "{threads} threads changed the archive"
+            );
+        }
+        let archive = ArchiveReader::read(&two).unwrap();
+        archive.test(None).unwrap();
+        assert_eq!(archive.read_member(b"table", None).unwrap().unwrap(), data);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn an_explicit_filter_over_a_member_stops_at_4_gib() {
+        let e8 = FilterKind::E8;
+        let reach = FILTER_REACH;
+        let large = reach + 4096;
+        // Within reach, the filter is passed on as asked.
+        let whole = FilterSpec::whole(e8);
+        assert_eq!(explicit_member_filter(&whole, reach), Some(whole));
+        let ranged = FilterSpec::range(e8, 10..reach);
+        assert_eq!(explicit_member_filter(&ranged, large), Some(ranged));
+        // Past it, the filter is cut at 4 GiB.
+        for spec in [
+            FilterSpec::whole(e8),
+            FilterSpec::range(e8, 0..large),
+            FilterSpec::range(e8, 0..reach + 1),
+        ] {
+            assert_eq!(
+                explicit_member_filter(&spec, large),
+                Some(FilterSpec::range(e8, 0..reach))
+            );
+        }
+        assert_eq!(
+            explicit_member_filter(&FilterSpec::range(e8, 100..large), large),
+            Some(FilterSpec::range(e8, 100..reach))
+        );
+        // A range wholly past it leaves nothing to filter.
+        assert_eq!(
+            explicit_member_filter(&FilterSpec::range(e8, reach..large), large),
+            None
+        );
+        // A range the member cannot hold is the encoder's to refuse.
+        for spec in [
+            FilterSpec::range(e8, 0..large + 1),
+            FilterSpec::range(e8, large..large),
+        ] {
+            assert_eq!(explicit_member_filter(&spec, large), Some(spec.clone()));
+        }
+    }
+
+    #[test]
+    fn run_searches_parse_no_harder_than_level_three() {
+        let dictionary = 4 << 20;
+        let three = encode_options_for_level(Some(3), dictionary).unwrap();
+        for level in 3..=5 {
+            let options = encode_options_for_level(Some(level), dictionary).unwrap();
+            assert_eq!(run_search_options(options), three);
+        }
+        for level in 1..=2 {
+            let options = encode_options_for_level(Some(level), dictionary).unwrap();
+            assert_eq!(run_search_options(options), options);
+        }
+    }
+}
+
+#[cfg(test)]
+mod store_decision_tests {
+    use super::*;
+
+    const FOUR_GIB: u64 = 1 << 32;
+
+    #[test]
+    fn a_member_over_four_gib_keeps_the_64_bit_store_decision() {
+        let auto = FilterPolicy::Auto;
+        // Cut to 32 bits, the unpacked size would fall below the packed one.
+        assert!(!should_store_compressed_payload(
+            FOUR_GIB + 10,
+            3 << 30,
+            false,
+            &auto
+        ));
+        // Cut to 32 bits, the packed size would fall below the unpacked one.
+        assert!(should_store_compressed_payload(
+            3 << 30,
+            FOUR_GIB + 10,
+            false,
+            &auto
+        ));
     }
 }

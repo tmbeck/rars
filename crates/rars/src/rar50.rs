@@ -4,10 +4,14 @@ use crate::crypto::rar50::Rar50Cipher;
 use crate::crypto::rar50::Rar50Keys;
 use crate::detect::{find_archive_start, ArchiveSignature, RAR50_SIGNATURE, SFX_SCAN_LIMIT};
 use crate::error::{Error, Result};
+/// RAR5's own time record: which encoding each time used, kept for exact copies.
+pub use crate::file_times::{RecordTime, TimeRecord};
 #[cfg(feature = "encryption")]
 use crate::io_util::align16 as checked_align16;
 use crate::io_util::read_exact_at;
+use crate::key_cache::KeyCache;
 pub(crate) use crate::source::ArchiveSource;
+use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -27,15 +31,19 @@ pub(crate) mod producer;
 pub(crate) mod write;
 
 pub(crate) use extract::test_volumes_to;
+pub(crate) use extract::CommentChecksum;
+pub(crate) use extract::{extract_from_feed, Redirections};
 pub use extract::{
     extract_volumes_to, extract_volumes_to_with_errors, extract_volumes_to_with_redirections,
     extract_volumes_to_with_redirections_and_errors,
 };
 #[cfg(feature = "write")]
 pub use write::{
-    write_streaming_archive_to, write_streaming_archive_with_progress, write_streaming_volumes_to,
+    write_readable_archive_to, write_readable_archive_with_progress, write_seekable_archive_to,
+    write_seekable_archive_with_progress, write_streaming_archive_to,
+    write_streaming_archive_with_progress, write_streaming_volumes_to,
     write_streaming_volumes_with_progress, ArchiveEntry, ArchiveExtras, ArchiveMetadataEntry,
-    CollectedVolumes, Rar50Writer, ServiceEntry, VolumeSink, WriterOptions,
+    CollectedVolumes, Rar50Writer, ServiceEntry, VolumeOutput, VolumeSink, WriterOptions,
 };
 
 const HEAD_MAIN: u64 = 1;
@@ -72,8 +80,8 @@ const MHEXTRA_LOCATOR_RECOVERY: u64 = 0x0002;
 
 const FHEXTRA_CRYPT: u64 = 0x01;
 const FHEXTRA_HASH: u64 = 0x02;
-const FHEXTRA_VERSION: u64 = 0x04;
 const FHEXTRA_HTIME: u64 = 0x03;
+const FHEXTRA_VERSION: u64 = 0x04;
 const FHEXTRA_REDIR: u64 = 0x05;
 const FHEXTRA_UOWNER: u64 = 0x06;
 const FHEXTRA_SUBDATA: u64 = 0x07;
@@ -88,6 +96,10 @@ pub struct Archive {
     pub main: MainHeader,
     pub blocks: Vec<Block>,
     source: ArchiveSource,
+    // Shared with later volumes parsed in the same session, so keys outlive one call.
+    pub(crate) key_cache: Arc<KeyCache>,
+    truncation: Option<Truncation>,
+    damage: Vec<crate::HeaderDamage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +115,29 @@ pub struct MainHeader {
 }
 
 impl MainHeader {
+    /// Stands in for a main header a salvaging parse couldn't read, at file
+    /// offset `offset`: a plain archive, not a volume, with no records.
+    fn lost(offset: usize) -> Self {
+        Self {
+            block: BlockHeader {
+                header_crc: 0,
+                header_size: 0,
+                header_type: HEAD_MAIN,
+                flags: 0,
+                extra_area_size: None,
+                data_size: None,
+                offset,
+                header_range: 0..0,
+                data_range: offset..offset,
+            },
+            archive_flags: 0,
+            volume_number: None,
+            extras: Vec::new(),
+            encrypted_headers: false,
+            rewrite_metadata_complete: false,
+        }
+    }
+
     pub fn is_volume(&self) -> bool {
         self.archive_flags & MHFL_VOLUME != 0
     }
@@ -220,11 +255,10 @@ pub struct FileHeader {
     /// Fractional detail belonging to the extended modification time.
     pub htime_mtime_refinement: Option<crate::TimeRefinement>,
     /// Complete supported time record, retaining FILETIME ticks without narrowing.
-    pub file_times: Option<crate::FileTimes>,
+    pub file_times: Option<crate::file_times::TimeRecord>,
     /// The extended timestamp record converted to signed Unix timestamps.
     pub times: FileTimes,
     pub owner: Option<UnixOwner>,
-    pub version: Option<u64>,
     pub data_crc32: Option<u32>,
     pub compression_info: u64,
     pub host_os: u64,
@@ -235,6 +269,15 @@ pub struct FileHeader {
     pub encrypted: bool,
     pub encryption: Option<FileEncryption>,
     crypto: Option<FileCryptoState>,
+    /// Set by a salvaging parse on a member the file ends partway through.
+    pub(crate) cut_short: bool,
+    /// Set by a salvaging parse on a solid member after members of its
+    /// stream were lost to header damage.
+    pub(crate) history_lost: bool,
+    /// The number from a file version record (`rar -ver`): an older copy of
+    /// a file, whose name carries the same number as a `;N` suffix. `None`
+    /// for the latest copy, and for a name that merely ends in `;N`.
+    pub version: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +459,22 @@ impl FileHeader {
         &self.name
     }
 
+    /// Whether `password` passes the password check this file's encryption
+    /// record carries, without decoding anything. `None` when the file isn't
+    /// encrypted or its record has no check value to test against.
+    pub fn password_matches(&self, password: &[u8]) -> Result<Option<bool>> {
+        let Some(check_value) = self
+            .encryption
+            .as_ref()
+            .and_then(PasswordCheckValue::of_file)
+        else {
+            return Ok(None);
+        };
+        check_value
+            .matches(password, &KeyCache::default())
+            .map(Some)
+    }
+
     /// Returns the file name with invalid UTF-8 replaced for display only.
     ///
     /// Use [`Self::name_bytes`] when exact archive bytes matter.
@@ -449,6 +508,12 @@ impl FileHeader {
 
     pub fn packed_size(&self) -> u64 {
         self.block.data_size.unwrap_or(0)
+    }
+
+    /// Whether the file ends before this member's packed data does, which
+    /// only a salvaging parse keeps.
+    pub(crate) fn is_cut_short(&self) -> bool {
+        self.cut_short
     }
 
     pub fn packed_data(&self, archive: &Archive) -> Result<Vec<u8>> {
@@ -548,15 +613,23 @@ impl Archive {
     ) -> Result<Self> {
         options.check_cancelled()?;
         let data: Arc<[u8]> = Arc::from(input.to_vec().into_boxed_slice());
-        Self::parse_shared(data, options)
+        Self::parse_shared(data, options, Arc::default())
     }
 
     pub fn parse_owned_with_options(
         input: Vec<u8>,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
+        Self::parse_owned_cached(input, options, Arc::default())
+    }
+
+    pub(crate) fn parse_owned_cached(
+        input: Vec<u8>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
         options.check_cancelled()?;
-        Self::parse_shared(Arc::from(input.into_boxed_slice()), options)
+        Self::parse_shared(Arc::from(input.into_boxed_slice()), options, key_cache)
     }
 
     pub fn parse_with_password(input: &[u8], password: Option<&[u8]>) -> Result<Self> {
@@ -592,8 +665,8 @@ impl Archive {
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
         options.check_cancelled()?;
-        let path = Arc::new(path.as_ref().to_path_buf());
-        let mut file = File::open(path.as_ref())?;
+        let path = path.as_ref();
+        let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         let scan_len = len.min(SFX_SCAN_LIMIT as u64) as usize;
         let mut scan = vec![0; scan_len];
@@ -611,7 +684,7 @@ impl Archive {
             &mut file,
             archive_len,
             sig.offset,
-            ArchiveSource::File(path),
+            ArchiveSource::file(path),
             options,
         )
     }
@@ -633,27 +706,41 @@ impl Archive {
         signature: ArchiveSignature,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
+        Self::parse_path_with_signature_cached(path, signature, options, Arc::default())
+    }
+
+    pub(crate) fn parse_path_with_signature_cached(
+        path: impl AsRef<Path>,
+        signature: ArchiveSignature,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
         options.check_cancelled()?;
         if signature.family != ArchiveFamily::Rar50Plus {
             return Err(Error::UnsupportedSignature);
         }
-        let path = Arc::new(path.as_ref().to_path_buf());
-        let mut file = File::open(path.as_ref())?;
+        let path = path.as_ref();
+        let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         let archive_len = usize::try_from(len)
             .map_err(|_| Error::InvalidHeader("RAR 5 archive size overflows usize"))?
             .checked_sub(signature.offset)
             .ok_or(Error::TooShort)?;
-        Self::parse_file_backed(
+        Self::parse_file_backed_cached(
             &mut file,
             archive_len,
             signature.offset,
-            ArchiveSource::File(path),
+            ArchiveSource::file(path),
             options,
+            key_cache,
         )
     }
 
-    fn parse_shared(input: Arc<[u8]>, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {
+    fn parse_shared(
+        input: Arc<[u8]>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
         options.check_cancelled()?;
         let sig = find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
         if sig.family != ArchiveFamily::Rar50Plus {
@@ -666,6 +753,7 @@ impl Archive {
             sig.offset,
             ArchiveSource::Memory(Arc::clone(&input)),
             options,
+            key_cache,
         )?;
         parsed.sfx_offset = sig.offset;
         if options.auto_repair && parsed.has_recovery_record() {
@@ -680,26 +768,39 @@ impl Archive {
         sfx_offset: usize,
         source: ArchiveSource,
         options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
     ) -> Result<Self> {
         options.check_cancelled()?;
         // parse_shared supplies the exact signature found in this buffer.
         let archive_len = input.len();
-        let (main, blocks) = parse_archive_blocks(
+        let data_limit = usize::MAX - sfx_offset;
+        let (main, blocks, truncation, damage) = parse_archive_blocks(
             archive_len,
+            sfx_offset,
             options,
+            &key_cache,
             |offset, budget| {
-                parse_block_header_bytes(input, offset, archive_len, sfx_offset, budget)
+                parse_block_header_bytes_to(
+                    input,
+                    offset,
+                    archive_len,
+                    sfx_offset,
+                    budget,
+                    data_limit,
+                )
             },
             |offset, keys, budget| {
-                parse_encrypted_block_header_bytes(
+                parse_encrypted_block_header_bytes_to(
                     input,
                     offset,
                     archive_len,
                     sfx_offset,
                     keys,
                     budget,
+                    data_limit,
                 )
             },
+            |offset, len| Ok(input[offset..archive_len.min(offset + len)].to_vec()),
         )?;
 
         options.check_cancelled()?;
@@ -708,6 +809,9 @@ impl Archive {
             main,
             blocks,
             source,
+            key_cache,
+            truncation,
+            damage,
         };
         if options.auto_repair && archive.has_recovery_record() {
             archive.auto_repaired(options)
@@ -723,35 +827,63 @@ impl Archive {
         source: ArchiveSource,
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
+        Self::parse_file_backed_cached(
+            file,
+            archive_len,
+            sfx_offset,
+            source,
+            options,
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn parse_file_backed_cached(
+        file: &mut (impl Read + std::io::Seek),
+        archive_len: usize,
+        sfx_offset: usize,
+        source: ArchiveSource,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
         options.check_cancelled()?;
         let signature = read_exact_at(file, sfx_offset, RAR50_SIGNATURE.len())?;
         if signature != RAR50_SIGNATURE {
             return Err(Error::UnsupportedSignature);
         }
 
-        let control = crate::read_control::ReadControl::new(options.cancellation);
-        let file_cell = std::cell::RefCell::new(control.reader(file));
-        let (main, blocks) = parse_archive_blocks(
+        let control = crate::read_control::ReadControl::for_options(&options);
+        let file_cell =
+            std::cell::RefCell::new(crate::io_util::ReadAhead::new(control.reader(file)));
+        let data_limit = usize::MAX - sfx_offset;
+        let (main, blocks, truncation, damage) = parse_archive_blocks(
             archive_len,
+            sfx_offset,
             options,
+            &key_cache,
             |offset, budget| {
-                read_block_header_at(
+                read_block_header_at_to(
                     &mut *file_cell.borrow_mut(),
                     offset,
                     archive_len,
                     sfx_offset,
                     budget,
+                    data_limit,
                 )
             },
             |offset, keys, budget| {
-                read_encrypted_block_header_at(
+                read_encrypted_block_header_at_to(
                     &mut *file_cell.borrow_mut(),
                     offset,
                     archive_len,
                     sfx_offset,
                     keys,
                     budget,
+                    data_limit,
                 )
+            },
+            |offset, len| {
+                let len = archive_len.saturating_sub(offset).min(len);
+                read_exact_at(&mut *file_cell.borrow_mut(), sfx_offset + offset, len)
             },
         )?;
 
@@ -761,6 +893,9 @@ impl Archive {
             main,
             blocks,
             source,
+            key_cache,
+            truncation,
+            damage,
         };
         if options.auto_repair && archive.has_recovery_record() {
             archive.auto_repaired(options)
@@ -773,6 +908,7 @@ impl Archive {
         self.source.read_range(range)
     }
 
+    #[cfg(any(all(test, feature = "write"), feature = "recovery"))]
     fn source_len(&self) -> Result<usize> {
         self.source.len()
     }
@@ -781,14 +917,15 @@ impl Archive {
         self.source.range_reader(range)
     }
 
-    fn copy_range_to(&self, range: Range<usize>, writer: &mut dyn Write) -> Result<()> {
-        let source_len = self.source_len()?;
-        if range.start > range.end || range.end > source_len {
-            return Err(Error::InvalidHeader("RAR 5 repair range is out of bounds"));
-        }
-        let mut reader = self.range_reader(range)?;
-        std::io::copy(&mut reader, writer)?;
-        Ok(())
+    /// Where the file ends early, when it is cut short after its last whole
+    /// member, such as inside the recovery record or before the end block.
+    /// The header damage a salvaging parse read past, in file order.
+    pub fn header_damage(&self) -> &[crate::HeaderDamage] {
+        &self.damage
+    }
+
+    pub fn truncation(&self) -> Option<&Truncation> {
+        self.truncation.as_ref()
     }
 
     pub fn files(&self) -> impl Iterator<Item = &FileHeader> {
@@ -826,9 +963,28 @@ impl Archive {
     }
 
     /// Decodes the archive comment under the same policy as [`crate::Archive::comment_with_options`].
+    /// Its checksum is not checked; [`Self::test_archive_comment_with_options`] checks it.
     pub fn archive_comment_with_options(
         &self,
         options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.decoded_archive_comment(options, CommentChecksum::Skip)
+    }
+
+    /// Decodes the archive comment, if there is one, and checks it against
+    /// its checksum, as [`crate::Archive::test_comment_with_options`] does.
+    pub fn test_archive_comment_with_options(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> Result<()> {
+        self.decoded_archive_comment(options, CommentChecksum::Verify)
+            .map(drop)
+    }
+
+    fn decoded_archive_comment(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        checksum: CommentChecksum,
     ) -> Result<Option<Vec<u8>>> {
         options.check_cancelled()?;
         for block in &self.blocks {
@@ -836,7 +992,7 @@ impl Archive {
                 Block::File(_) => return Ok(None),
                 Block::Service(service) if service.name == b"CMT" => {
                     return service
-                        .decoded_comment_with_options(self, options)
+                        .decoded_comment_with_options(self, options, checksum)
                         .map(Some);
                 }
                 _ => {}
@@ -994,8 +1150,29 @@ impl Archive {
         {
             options.check_cancelled()?;
             let password = options.password;
-            let control = crate::read_control::ReadControl::new(options.cancellation);
-            let recovery = self.recovery_service()?;
+            let control = crate::read_control::ReadControl::for_options(&options);
+            let recovery = match self.recovery_service() {
+                Ok(recovery) => recovery,
+                // The end of the file cut the record short, so its header is
+                // gone from the walk. Find its chunks in the raw bytes, as for
+                // an archive that doesn't parse.
+                Err(_) if self.truncation.is_some() && self.sfx_offset == 0 => {
+                    let bytes = self.read_range(0..self.source_len()?)?;
+                    let options = crate::recovery::rar5::InlineRepairOptions {
+                        password,
+                        control: control.clone(),
+                        record_range: None,
+                    };
+                    let (data, report) =
+                        crate::recovery::rar5::repair_inline_recovery_archive_with_report(
+                            &bytes, &options,
+                        )?;
+                    control.finish(control.write_all(writer, &data).map_err(Error::from))?;
+                    control.check()?;
+                    return Ok(report);
+                }
+                Err(error) => return Err(error),
+            };
             let recovery_data = recovery.decoded_recovery_data(self, password, &control)?;
             let (available, expected) =
                 crate::recovery::rar5::inline_recovery_chunk_counts_with_control(
@@ -1010,6 +1187,11 @@ impl Archive {
                     expected,
                     &control,
                 );
+            }
+            if let Some(report) =
+                self.repair_recovery_to_rebuilding(writer, &recovery_data, &control)?
+            {
+                return Ok(report);
             }
             let bytes = self.read_range(0..self.source_len()?)?;
             let options = crate::recovery::rar5::InlineRepairOptions {
@@ -1099,6 +1281,77 @@ impl Archive {
             expected_recovery_shards: Some(expected),
         })
     }
+    /// Rebuilds a recovery record that lost chunks, streaming as
+    /// [`Self::repair_recovery_to_legacy`] does: the repaired prefix and the
+    /// rebuilt record are written as they are made, and only the recovery
+    /// chunks and the new record's parity are held. The output is what the
+    /// whole-archive repair writes.
+    ///
+    /// `None` leaves the repair to the whole-archive path, before anything is
+    /// written: a record that is compressed or encrypted, that does not
+    /// protect everything before its own block, or that ends the archive, so
+    /// an end-of-archive header has to be framed from the repaired bytes.
+    #[cfg(feature = "recovery")]
+    fn repair_recovery_to_rebuilding(
+        &self,
+        writer: &mut dyn Write,
+        stored: &[u8],
+        control: &crate::read_control::ReadControl,
+    ) -> Result<Option<crate::RecoveryRepairReport>> {
+        use crate::recovery::rar5 as recovery;
+        control.check()?;
+        let service = self.recovery_service()?;
+        let source_len = self.source_len()?;
+        let mut layout = match recovery::record_layout(
+            &|range| Ok(stored[range].to_vec()),
+            stored.len(),
+            control,
+        ) {
+            Ok(layout) => layout,
+            Err(recovery::Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => return Ok(None),
+        };
+        let data = service.block.data_range.clone();
+        layout.record = data.start + layout.record.start..data.start + layout.record.end;
+        if self.sfx_offset != 0
+            || data.len() != stored.len()
+            || layout.protected_size != service.block.offset
+            || layout.record.start < layout.protected_size
+            || layout.record.end >= source_len
+            || !self.range_holds(data.clone(), stored, control)?
+        {
+            return Ok(None);
+        }
+        stream_record_repair(
+            &|range| self.read_range(range),
+            source_len,
+            &layout,
+            writer,
+            control,
+        )
+        .map(Some)
+    }
+
+    /// Whether the archive holds `expected` at `range` as it stands, compared
+    /// a block at a time.
+    #[cfg(feature = "recovery")]
+    fn range_holds(
+        &self,
+        range: Range<usize>,
+        expected: &[u8],
+        control: &crate::read_control::ReadControl,
+    ) -> Result<bool> {
+        for (index, start) in (range.start..range.end).step_by(64 * 1024).enumerate() {
+            control.check()?;
+            let end = start.saturating_add(64 * 1024).min(range.end);
+            let offset = index * 64 * 1024;
+            if self.read_range(start..end)? != expected[offset..offset + (end - start)] {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     #[cfg(feature = "recovery")]
     fn copy_repair_range(
         &self,
@@ -1106,12 +1359,161 @@ impl Archive {
         writer: &mut dyn Write,
         control: &crate::read_control::ReadControl,
     ) -> Result<()> {
-        for start in (range.start..range.end).step_by(64 * 1024) {
-            control.check()?;
-            let data = self.read_range(start..(start.saturating_add(64 * 1024)).min(range.end))?;
-            control.finish(control.write_all(writer, &data).map_err(Error::from))?;
+        copy_source_range(&|range| self.read_range(range), range, writer, control)
+    }
+}
+
+/// Reads a byte range of an archive being repaired.
+#[cfg(feature = "recovery")]
+type SourceRead<'a> = &'a dyn Fn(Range<usize>) -> Result<Vec<u8>>;
+
+#[cfg(feature = "recovery")]
+fn copy_source_range(
+    read: SourceRead<'_>,
+    range: Range<usize>,
+    writer: &mut dyn Write,
+    control: &crate::read_control::ReadControl,
+) -> Result<()> {
+    for start in (range.start..range.end).step_by(64 * 1024) {
+        control.check()?;
+        let data = read(start..(start.saturating_add(64 * 1024)).min(range.end))?;
+        control.finish(control.write_all(writer, &data).map_err(Error::from))?;
+    }
+    control.check()
+}
+
+/// A failed read during repair, kept as the error it was.
+#[cfg(feature = "recovery")]
+fn recovery_read_error(error: Error) -> crate::recovery::rar5::Error {
+    match error.kind() {
+        crate::ErrorKind::Cancelled => crate::recovery::rar5::Error::Cancelled,
+        _ => crate::recovery::rar5::Error::TypedIo(Box::new(error)),
+    }
+}
+
+/// Writes the `len`-byte archive `read` serves, repaired against the record
+/// `layout` places in it: damaged shards of the protected prefix repaired,
+/// and a record that lost chunks rebuilt where admitted. Streams as
+/// [`Archive::repair_recovery_to_legacy`] does; only the surviving chunks and
+/// a rebuilt record's parity are held. The output is what
+/// [`crate::recovery::rar5::repair_inline_recovery_archive_with_report`]
+/// writes for an archive whose end-of-archive header needs no framing.
+#[cfg(feature = "recovery")]
+fn stream_record_repair(
+    read: SourceRead<'_>,
+    len: usize,
+    layout: &crate::recovery::rar5::RecordLayout,
+    writer: &mut dyn Write,
+    control: &crate::read_control::ReadControl,
+) -> Result<crate::RecoveryRepairReport> {
+    use crate::recovery::rar5 as recovery;
+    let protected = layout.protected_size;
+    let record = layout.record.clone();
+    let repaired = recovery::repair_inline_recovery_prefix_shards_with_control(
+        protected,
+        &layout.recovery_data,
+        |range| read(range).map_err(recovery_read_error),
+        control,
+    )?;
+    let data_repaired = !repaired.is_empty();
+    let complete = layout.available == layout.plan.recovery_shards && record.end <= len;
+    // Refused rebuilds keep the incomplete record, as the whole-archive
+    // repair does when its own rebuild is refused.
+    let rebuild =
+        !complete && recovery::record_rebuild_admitted(layout.plan, protected as u64, len as u64);
+
+    let mut cursor = 0usize;
+    for (range, bytes) in &repaired {
+        control.check()?;
+        copy_source_range(read, cursor..range.start, writer, control)?;
+        control.finish(control.write_all(writer, bytes).map_err(Error::from))?;
+        cursor = range.end;
+    }
+    copy_source_range(read, cursor..protected, writer, control)?;
+    if rebuild {
+        copy_source_range(read, protected..record.start, writer, control)?;
+        let mut body = RepairedPrefix {
+            read,
+            len: protected,
+            shards: &repaired,
+            pos: 0,
+            control,
+        };
+        let written =
+            recovery::write_rebuilt_record(&mut body, protected as u64, layout.plan, writer);
+        control.check()?;
+        written?;
+        copy_source_range(read, record.end.min(len)..len, writer, control)?;
+    } else {
+        copy_source_range(read, protected..len, writer, control)?;
+    }
+    control.check()?;
+    Ok(crate::RecoveryRepairReport {
+        changed: data_repaired || rebuild,
+        data_repaired,
+        recovery_record_rebuilt: rebuild,
+        end_record_rebuilt: false,
+        available_recovery_shards: Some(layout.available),
+        expected_recovery_shards: Some(layout.plan.recovery_shards),
+    })
+}
+
+/// The protected prefix as it reads once repaired: the archive's bytes, with
+/// each repaired shard in place of the damaged one. Reads stop at
+/// cancellation.
+#[cfg(feature = "recovery")]
+struct RepairedPrefix<'a> {
+    read: SourceRead<'a>,
+    len: usize,
+    /// In order, as the repair returns them.
+    shards: &'a [(Range<usize>, Vec<u8>)],
+    pos: usize,
+    control: &'a crate::read_control::ReadControl,
+}
+
+#[cfg(feature = "recovery")]
+impl std::io::Read for RepairedPrefix<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.control
+            .check()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        if self.pos >= self.len || buffer.is_empty() {
+            return Ok(0);
         }
-        control.check()
+        let want = buffer.len().min(self.len - self.pos);
+        let next = self.shards.iter().find(|(range, _)| range.end > self.pos);
+        let count = match next {
+            Some((range, bytes)) if range.start <= self.pos => {
+                let from = self.pos - range.start;
+                let count = want.min(range.end - self.pos);
+                buffer[..count].copy_from_slice(&bytes[from..from + count]);
+                count
+            }
+            _ => {
+                let until = next.map_or(self.len, |(range, _)| range.start);
+                let count = want.min(until - self.pos);
+                let bytes = (self.read)(self.pos..self.pos + count)
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                buffer[..count].copy_from_slice(&bytes);
+                count
+            }
+        };
+        self.pos += count;
+        Ok(count)
+    }
+}
+
+#[cfg(feature = "recovery")]
+impl std::io::Seek for RepairedPrefix<'_> {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match from {
+            std::io::SeekFrom::Start(at) => Some(at),
+            std::io::SeekFrom::End(delta) => (self.len as u64).checked_add_signed(delta),
+            std::io::SeekFrom::Current(delta) => (self.pos as u64).checked_add_signed(delta),
+        }
+        .ok_or_else(|| std::io::Error::other("seek before the start of the prefix"))?;
+        self.pos = usize::try_from(target).map_err(std::io::Error::other)?;
+        Ok(target)
     }
 }
 
@@ -1366,6 +1768,86 @@ pub fn repair_inline_recovery_bytes_with_report(
     repair_inline_recovery_bytes_with_options(input, crate::ArchiveReadOptions::new())
 }
 
+/// [`repair_inline_recovery_bytes_with_options`] for an archive read from
+/// `reader` as needed, published to `path` as
+/// [`crate::RecoveryRepairResult::write_to_path`] publishes: written beside
+/// it, synced if it replaces an existing file, checked to parse, and renamed
+/// over it only then. The destination is
+/// untouched on failure.
+///
+/// Neither the archive nor its repaired copy is held, only the recovery
+/// chunks and a rebuilt record's parity. An archive that ends at its recovery
+/// record, whose end-of-archive header has to be framed from the repaired
+/// bytes, is still read whole.
+pub fn repair_inline_recovery_to_path_with_options<R: Read + std::io::Seek + Send + 'static>(
+    reader: R,
+    path: &std::path::Path,
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<crate::RecoveryRepairReport> {
+    #[cfg(not(feature = "recovery"))]
+    {
+        let _ = (reader, path, options);
+        Err(Error::FeatureDisabled {
+            feature: "recovery",
+        })
+    }
+    #[cfg(feature = "recovery")]
+    {
+        use crate::recovery::rar5 as recovery;
+        options.check_cancelled()?;
+        let control = crate::read_control::ReadControl::for_options(&options);
+        let source =
+            crate::source::ArchiveSource::Reader(crate::source::ReaderSource::new(reader)?);
+        let len = source.len()?;
+        if len < RAR50_SIGNATURE.len()
+            || source.read_range(0..RAR50_SIGNATURE.len())? != RAR50_SIGNATURE
+        {
+            return Err(Error::UnsupportedSignature);
+        }
+        let read = |range| source.read_range(range);
+        let layout = recovery::record_layout(
+            &|range| read(range).map_err(recovery_read_error),
+            len,
+            &control,
+        )?;
+        // The whole-archive repair refuses these too.
+        if layout.protected_size > len || layout.record.start < layout.protected_size {
+            return Err(recovery::Error::BadRecoveryChunk.into());
+        }
+        let protected = layout.protected_size as u64;
+        let complete = layout.available == layout.plan.recovery_shards && layout.record.end <= len;
+        let rebuild =
+            !complete && recovery::record_rebuild_admitted(layout.plan, protected, len as u64);
+        let frames_end =
+            (complete && len == layout.record.end) || (rebuild && len <= layout.record.end);
+
+        let (mut pending, mut output) = crate::pending_archive::PendingArchive::create(path)?;
+        let report = if frames_end {
+            let repaired = repair_inline_recovery_bytes_with_options(&read(0..len)?, options)?;
+            control.finish(
+                control
+                    .write_all(&mut output, &repaired.data)
+                    .map_err(Error::from),
+            )?;
+            repaired.report
+        } else {
+            stream_record_repair(&read, len, &layout, &mut output, &control)?
+        };
+        crate::publish::sync_if_replacing(&output, path)?;
+        drop(output);
+        let written = pending
+            .path
+            .clone()
+            .expect("the pending archive is not yet published");
+        // Published only if it parses, as the in-memory repair returns only then.
+        crate::ArchiveReader::read_path_with_options(&written, options)?;
+        control.check()?;
+        std::fs::rename(&written, path)?;
+        pending.path = None;
+        Ok(report)
+    }
+}
+
 pub fn repair_inline_recovery_bytes_with_options(
     input: &[u8],
     options: crate::ArchiveReadOptions<'_>,
@@ -1385,7 +1867,7 @@ pub fn repair_inline_recovery_bytes_with_options(
         }
         let repair_options = crate::recovery::rar5::InlineRepairOptions {
             password: options.password,
-            control: crate::read_control::ReadControl::new(options.cancellation),
+            control: crate::read_control::ReadControl::for_options(&options),
             ..Default::default()
         };
         let (repaired, report) = crate::recovery::rar5::repair_inline_recovery_archive_with_report(
@@ -1438,7 +1920,7 @@ pub(crate) fn recovery_end_header(
         &mut crate::parse_budget::ParseBudget::new(options),
     )?;
     let keys = if first.block.header_type == HEAD_CRYPT {
-        Some(parse_archive_encryption_header(&first, password)?.0)
+        Some(parse_archive_encryption_header(&first, password, &KeyCache::default())?.0)
     } else {
         None
     };
@@ -1446,7 +1928,7 @@ pub(crate) fn recovery_end_header(
     specific.vint(end_flags);
     let image = framing::HeaderImage::new(HEAD_END, 0, None, &specific, &[])?;
     let mut end = vec![0; image.image_len(keys.is_some(), 0)?];
-    image.render_into(keys.as_ref(), &[], &mut end)?;
+    image.render_into_with_iv(keys.as_ref(), None, &[], &mut end)?;
     Ok(end)
 }
 
@@ -1581,6 +2063,9 @@ fn parse_file_header_bytes(parsed: &ParsedBlockHeader) -> Result<FileHeader> {
     )?;
     let name = reader.read_bytes(name_len)?.to_vec();
     let mut file = FileHeader {
+        cut_short: false,
+        history_lost: false,
+        version: None,
         block: parsed.block.clone(),
         file_flags,
         rewrite_metadata_complete: reader.pos == reader.range.end,
@@ -1592,7 +2077,6 @@ fn parse_file_header_bytes(parsed: &ParsedBlockHeader) -> Result<FileHeader> {
         file_times: None,
         times: FileTimes::default(),
         owner: None,
-        version: None,
         data_crc32,
         compression_info,
         host_os,
@@ -1634,56 +2118,114 @@ fn parse_file_extra_area(
             file.rewrite_metadata_complete = false;
         }
         seen |= bit;
-        match record_type {
-            FHEXTRA_CRYPT => {
-                let encryption = parse_file_encryption_record(input, data)?;
-                file.rewrite_metadata_complete &=
-                    encryption.version == 0 && encryption.flags & !3 == 0;
-                file.encrypted = true;
-                file.encryption = Some(encryption);
+        let parsed = (|| -> Result<()> {
+            match record_type {
+                FHEXTRA_CRYPT => {
+                    let encryption = parse_file_encryption_record(input, data)?;
+                    file.rewrite_metadata_complete &=
+                        encryption.version == 0 && encryption.flags & !3 == 0;
+                    file.encrypted = true;
+                    file.encryption = Some(encryption);
+                }
+                FHEXTRA_HASH => {
+                    let (hash_type, hash_type_len) = read_vint_at(input, data.start, data.end)?;
+                    if hash_type == 0 && data.len() != hash_type_len + 32 && control.salvage() {
+                        // Without salvage, verification refuses the member.
+                        return Err(Error::InvalidHeader(
+                            "RAR 5 BLAKE2sp hash record has invalid length",
+                        ));
+                    }
+                    file.rewrite_metadata_complete &=
+                        hash_type == 0 && data.len() == hash_type_len + 32;
+                    file.hash = Some(FileHash {
+                        hash_type,
+                        data: input[data.start + hash_type_len..data.end].to_vec(),
+                    });
+                }
+                FHEXTRA_REDIR => {
+                    let link = parse_file_redirection_record(input, data)?;
+                    if link.target_name.is_empty() && control.salvage() {
+                        // Without salvage, extraction refuses the link.
+                        return Err(Error::InvalidHeader(
+                            "RAR 5 file redirection has an empty target",
+                        ));
+                    }
+                    file.rewrite_metadata_complete &= !is_service && link.is_supported();
+                    file.redirection = Some(link);
+                }
+                FHEXTRA_HTIME => {
+                    let flags = read_vint_at(input, data.start, data.end).ok();
+                    let times = flags.and_then(|(flags, len)| {
+                        crate::file_times::TimeRecord::parse(
+                            flags,
+                            &input[data.start + len..data.end],
+                        )
+                    });
+                    let parsed = parse_htime_mtime(input, data.clone());
+                    file.rewrite_metadata_complete &= times.is_some()
+                        && !(file.mtime.is_some()
+                            && times.is_some_and(|times| times.modified.is_some()));
+                    file.file_times = times;
+                    file.times = parse_htime(input, data).unwrap_or_default();
+                    file.htime_mtime = parsed.map(|(seconds, _)| seconds);
+                    file.htime_mtime_refinement = parsed.and_then(|(_, detail)| detail);
+                }
+                FHEXTRA_UOWNER => {
+                    file.owner = parse_unix_owner(input, data);
+                    file.rewrite_metadata_complete = false;
+                }
+                FHEXTRA_VERSION => {
+                    // RAR 5 file versioning: the record carries a flags vint
+                    // (no flags are defined) then the version-number vint.
+                    // Adopt the record by appending ";N" to the member name;
+                    // the newest version has no record at all. Version 0 is
+                    // "no version" and gets no suffix either. Service blocks
+                    // never carry versions, so those names must stay untouched.
+                    // Reference readers do not fail an archive over a record
+                    // they cannot read, so a short record counts as version 0.
+                    let flags_len = read_vint_at(input, data.start, data.end)
+                        .map(|(_, len)| len)
+                        .unwrap_or_default();
+                    let version = read_vint_at(input, data.start + flags_len, data.end)
+                        .map(|(version, _)| version)
+                        .unwrap_or_default();
+                    if !is_service && version != 0 {
+                        file.name
+                            .extend_from_slice(format!(";{version}").as_bytes());
+                        file.version = Some(version);
+                    }
+                    // The in-memory name no longer matches the stored header
+                    // bytes, and the writer does not re-emit this record, so a
+                    // rewrite could not reproduce the archive faithfully.
+                    file.rewrite_metadata_complete = false;
+                }
+                FHEXTRA_SUBDATA => {
+                    file.rewrite_metadata_complete &=
+                        is_service && (data.is_empty() || file.name == b"RR");
+                    file.service_data = Some(input[data].to_vec());
+                }
+                _ => {
+                    file.rewrite_metadata_complete = false;
+                }
             }
-            FHEXTRA_HASH => {
-                let (hash_type, hash_type_len) = read_vint_at(input, data.start, data.end)?;
-                file.rewrite_metadata_complete &=
-                    hash_type == 0 && data.len() == hash_type_len + 32;
-                file.hash = Some(FileHash {
-                    hash_type,
-                    data: input[data.start + hash_type_len..data.end].to_vec(),
-                });
-            }
-            FHEXTRA_REDIR => {
-                let link = parse_file_redirection_record(input, data)?;
-                file.rewrite_metadata_complete &= !is_service && link.is_supported();
-                file.redirection = Some(link);
-            }
-            FHEXTRA_HTIME => {
-                let flags = read_vint_at(input, data.start, data.end).ok();
-                let times = flags.and_then(|(flags, len)| {
-                    crate::FileTimes::parse(flags, &input[data.start + len..data.end])
-                });
-                let parsed = parse_htime_mtime(input, data.clone());
-                file.rewrite_metadata_complete &= times.is_some()
-                    && !(file.mtime.is_some()
-                        && times.is_some_and(|times| times.modified.is_some()));
-                file.file_times = times;
-                file.times = parse_htime(input, data.clone()).unwrap_or_default();
-                file.htime_mtime = parsed.map(|(seconds, _)| seconds);
-                file.htime_mtime_refinement = parsed.and_then(|(_, detail)| detail);
-            }
-            FHEXTRA_UOWNER => {
-                file.owner = parse_unix_owner(input, data);
-            }
-            FHEXTRA_VERSION => file.version = parse_file_version(input, data),
-            FHEXTRA_SUBDATA => {
-                file.rewrite_metadata_complete &=
-                    is_service && (data.is_empty() || file.name == b"RR");
-                file.service_data = Some(input[data].to_vec());
-            }
-            _ => {
+            Ok(())
+        })();
+        match parsed {
+            // Salvage drops a malformed optional record and keeps the rest of
+            // the header. An encryption record isn't optional.
+            Err(error) if control.salvage() && record_type != FHEXTRA_CRYPT => {
                 file.rewrite_metadata_complete = false;
+                control.report_damage(
+                    file.block.offset,
+                    crate::HeaderDamageKind::DroppedRecord {
+                        record: record_type,
+                        reason: crate::header_damage::record_reason(&error),
+                    },
+                );
+                Ok(())
             }
+            parsed => parsed,
         }
-        Ok(())
     })?;
     file.rewrite_metadata_complete &= complete;
     Ok(())
@@ -1823,13 +2365,6 @@ fn parse_unix_owner(input: &[u8], range: Range<usize>) -> Option<UnixOwner> {
     Some(owner)
 }
 
-fn parse_file_version(input: &[u8], range: Range<usize>) -> Option<u64> {
-    let (_flags, used) = read_vint_at(input, range.start, range.end).ok()?;
-    read_vint_at(input, range.start.checked_add(used)?, range.end)
-        .ok()
-        .map(|(version, _)| version)
-}
-
 fn read_owner_name(input: &[u8], at: &mut usize, end: usize) -> Option<Vec<u8>> {
     let (len, len_len) = read_vint_at(input, *at, end).ok()?;
     *at = at.checked_add(len_len)?;
@@ -1898,10 +2433,11 @@ fn parse_file_encryption_record(input: &[u8], range: Range<usize>) -> Result<Fil
 fn parse_archive_encryption_header(
     parsed: &ParsedBlockHeader,
     password: Option<&[u8]>,
+    key_cache: &KeyCache,
 ) -> Result<(Rar50Keys, bool)> {
     #[cfg(not(feature = "encryption"))]
     {
-        let _ = (parsed, password);
+        let _ = (parsed, password, key_cache);
         Err(Error::FeatureDisabled {
             feature: "encryption",
         })
@@ -1910,31 +2446,10 @@ fn parse_archive_encryption_header(
     {
         crate::crypto::require_encryption()?;
 
-        let mut reader = HeaderReader::new(&parsed.header, parsed.type_specific_range.clone());
-        let version = reader.read_vint()?;
-        let flags = reader.read_vint()?;
-        // The first encrypted-header fields are decoded before password refusal.
+        let (record, flags) = archive_encryption_record(parsed, password.is_some())?;
         let password = password.ok_or(Error::NeedPassword)?;
-        if version != 0 {
-            return Err(Error::UnsupportedFeature {
-                version: crate::version::ArchiveVersion::Rar50,
-                feature: "RAR 5 unknown header encryption version",
-            });
-        }
-        let kdf_count = reader.read_byte()?;
-        let salt = reader.read_array::<16>()?;
-        let check_value = if flags & 0x0001 != 0 {
-            Some(reader.read_array::<12>()?)
-        } else {
-            None
-        };
-        if reader.pos != reader.range.end {
-            return Err(Error::InvalidHeader(
-                "RAR 5 archive encryption header has trailing bytes",
-            ));
-        }
-        let keys = Rar50Keys::derive(password, salt, kdf_count).map_err(map_rar50_crypto_error)?;
-        if let Some(check_value) = check_value {
+        let keys = key_cache.rar50(password, record.salt, record.kdf_count)?;
+        if let Some(check_value) = record.check_value {
             keys.check_password(&check_value)
                 .map_err(map_rar50_crypto_error)?;
         }
@@ -1942,10 +2457,185 @@ fn parse_archive_encryption_header(
     }
 }
 
-fn attach_file_crypto(file: &mut FileHeader, password: Option<&[u8]>) -> Result<()> {
+/// Read apart from opening, so a password check needs no password to find it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveEncryptionRecord {
+    kdf_count: u8,
+    salt: [u8; 16],
+    check_value: Option<[u8; 12]>,
+}
+
+fn archive_encryption_record(
+    parsed: &ParsedBlockHeader,
+    has_password: bool,
+) -> Result<(ArchiveEncryptionRecord, u64)> {
+    let mut reader = HeaderReader::new(&parsed.header, parsed.type_specific_range.clone());
+    let version = reader.read_vint()?;
+    let flags = reader.read_vint()?;
+    // The first encrypted-header fields are decoded before password refusal.
+    if !has_password {
+        return Err(Error::NeedPassword);
+    }
+    if version != 0 {
+        return Err(Error::UnsupportedFeature {
+            version: crate::version::ArchiveVersion::Rar50,
+            feature: "RAR 5 unknown header encryption version",
+        });
+    }
+    let kdf_count = reader.read_byte()?;
+    let salt = reader.read_array::<16>()?;
+    let check_value = if flags & 0x0001 != 0 {
+        Some(reader.read_array::<12>()?)
+    } else {
+        None
+    };
+    if reader.pos != reader.range.end {
+        return Err(Error::InvalidHeader(
+            "RAR 5 archive encryption header has trailing bytes",
+        ));
+    }
+    Ok((
+        ArchiveEncryptionRecord {
+            kdf_count,
+            salt,
+            check_value,
+        },
+        flags,
+    ))
+}
+
+/// None for an all-zero value: WinRAR 5.21 and earlier wrote that, and it proves nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PasswordCheckValue {
+    salt: [u8; 16],
+    kdf_count: u8,
+    value: [u8; 12],
+}
+
+impl PasswordCheckValue {
+    fn new(salt: [u8; 16], kdf_count: u8, value: Option<[u8; 12]>) -> Option<Self> {
+        value
+            .filter(|value| value[..8] != [0; 8])
+            .map(|value| Self {
+                salt,
+                kdf_count,
+                value,
+            })
+    }
+
+    pub(crate) fn of_file(encryption: &FileEncryption) -> Option<Self> {
+        Self::new(
+            encryption.salt,
+            encryption.kdf_count,
+            encryption.check_value,
+        )
+    }
+
+    pub(crate) fn matches(&self, password: &[u8], key_cache: &KeyCache) -> Result<bool> {
+        #[cfg(not(feature = "encryption"))]
+        {
+            let _ = (password, key_cache);
+            Err(Error::FeatureDisabled {
+                feature: "encryption",
+            })
+        }
+        #[cfg(feature = "encryption")]
+        {
+            let keys = key_cache.rar50(password, self.salt, self.kdf_count)?;
+            match keys.check_password(&self.value) {
+                Ok(()) => Ok(true),
+                Err(crate::crypto::rar50::Error::BadPassword) => Ok(false),
+                Err(error) => Err(map_rar50_crypto_error(error)),
+            }
+        }
+    }
+}
+
+/// Kept so each candidate is checked against bytes already read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeaderEncryption {
+    record: ArchiveEncryptionRecord,
+    main_offset: usize,
+}
+
+/// None when the headers are not encrypted; `input` starts at the signature.
+pub(crate) fn header_encryption(
+    input: &[u8],
+    sfx_offset: usize,
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<Option<HeaderEncryption>> {
+    let mut budget = crate::parse_budget::ParseBudget::new(options);
+    let first = parse_block_header_bytes(
+        input,
+        RAR50_SIGNATURE.len(),
+        input.len(),
+        sfx_offset,
+        &mut budget,
+    )?;
+    if first.block.header_type != HEAD_CRYPT {
+        return Ok(None);
+    }
+    Ok(Some(HeaderEncryption {
+        record: archive_encryption_record(&first, true)?.0,
+        main_offset: first.next_offset,
+    }))
+}
+
+/// `at_volume_end` says a short main header is garbage from a wrong key, not a cut-off read.
+pub(crate) fn header_password_matches(
+    input: &[u8],
+    at_volume_end: bool,
+    sfx_offset: usize,
+    encryption: &HeaderEncryption,
+    password: &[u8],
+    key_cache: &KeyCache,
+    options: crate::ArchiveReadOptions<'_>,
+) -> Result<bool> {
+    let record = &encryption.record;
+    if let Some(check_value) =
+        PasswordCheckValue::new(record.salt, record.kdf_count, record.check_value)
+    {
+        return check_value.matches(password, key_cache);
+    }
     #[cfg(not(feature = "encryption"))]
     {
-        let _ = (file, password);
+        let _ = (input, at_volume_end, sfx_offset, options);
+        Err(Error::FeatureDisabled {
+            feature: "encryption",
+        })
+    }
+    #[cfg(feature = "encryption")]
+    {
+        // With no check value, the main header's CRC is the only evidence. A
+        // damaged main header reads as a wrong password: one CRC can't tell them apart.
+        let keys = key_cache.rar50(password, record.salt, record.kdf_count)?;
+        let mut budget = crate::parse_budget::ParseBudget::new(options);
+        match parse_encrypted_block_header_bytes(
+            input,
+            encryption.main_offset,
+            input.len(),
+            sfx_offset,
+            &keys,
+            &mut budget,
+        ) {
+            Ok(_) => Ok(true),
+            Err(Error::TooShort) if !at_volume_end => Err(Error::TooShort),
+            Err(Error::TooShort | Error::InvalidHeader(_) | Error::Crc32Mismatch { .. }) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn attach_file_crypto(
+    file: &mut FileHeader,
+    password: Option<&[u8]>,
+    key_cache: &KeyCache,
+) -> Result<()> {
+    #[cfg(not(feature = "encryption"))]
+    {
+        let _ = (file, password, key_cache);
         Ok(())
     }
     #[cfg(feature = "encryption")]
@@ -1970,8 +2660,7 @@ fn attach_file_crypto(file: &mut FileHeader, password: Option<&[u8]>) -> Result<
                 feature: "RAR 5 unknown file encryption version",
             });
         }
-        let keys = Rar50Keys::derive(password, encryption.salt, encryption.kdf_count)
-            .map_err(map_rar50_crypto_error)?;
+        let keys = key_cache.rar50(password, encryption.salt, encryption.kdf_count)?;
         if let Some(check_value) = encryption.check_value {
             keys.check_password(&check_value)
                 .map_err(map_rar50_crypto_error)?;
@@ -1984,7 +2673,11 @@ fn attach_file_crypto(file: &mut FileHeader, password: Option<&[u8]>) -> Result<
     }
 }
 
-fn attach_service_crypto(service: &mut FileHeader, password: Option<&[u8]>) -> Result<()> {
+fn attach_service_crypto(
+    service: &mut FileHeader,
+    password: Option<&[u8]>,
+    key_cache: &KeyCache,
+) -> Result<()> {
     // WinRAR can emit encrypted QO metadata whose service-local password
     // check does not validate with the archive password. QuickOpen is an
     // optional cache, so keep archive parsing and file extraction independent
@@ -1992,11 +2685,74 @@ fn attach_service_crypto(service: &mut FileHeader, password: Option<&[u8]>) -> R
     if service.name == b"QO" {
         return Ok(());
     }
-    attach_file_crypto(service, password)
+    attach_file_crypto(service, password, key_cache)
+}
+
+/// Checks the first key before fanning out, so a wrong password costs one derivation.
+fn attach_crypto(
+    blocks: &mut [Block],
+    headers: &[(usize, usize)],
+    options: crate::ArchiveReadOptions<'_>,
+    key_cache: &KeyCache,
+) -> Result<()> {
+    let password = options.password;
+    let mut warmed = false;
+    for &(index, offset) in headers {
+        let attached = match &mut blocks[index] {
+            Block::File(file) => {
+                attach_file_crypto(file, password, key_cache).map(|()| file.crypto.is_some())
+            }
+            Block::Service(service) => attach_service_crypto(service, password, key_cache)
+                .map(|()| service.crypto.is_some()),
+            _ => continue,
+        }
+        .map_err(|error| error.at_archive_offset(offset))?;
+        if !warmed && attached {
+            warmed = true;
+            #[cfg(feature = "encryption")]
+            derive_pending_keys(blocks, options, key_cache)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "encryption")]
-fn map_rar50_crypto_error(error: crate::crypto::rar50::Error) -> Error {
+fn derive_pending_keys(
+    blocks: &[Block],
+    options: crate::ArchiveReadOptions<'_>,
+    key_cache: &KeyCache,
+) -> Result<()> {
+    let Some(password) = options.password else {
+        return Ok(());
+    };
+    let mut salts: Vec<_> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::File(file) => Some(file),
+            Block::Service(service) if service.name != b"QO" => Some(service),
+            _ => None,
+        })
+        .filter(|header| header.encrypted && header.crypto.is_none())
+        .filter_map(|header| header.encryption.as_ref())
+        .filter(|encryption| encryption.version == 0)
+        .map(|encryption| (encryption.salt, encryption.kdf_count))
+        .collect();
+    salts.sort_unstable();
+    salts.dedup();
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
+    // No may_nest: opening never runs inside a fan-out item that can block.
+    for window in salts.chunks_mut(crate::parallel::default_window()) {
+        options.check_cancelled()?;
+        // Failures stay in the cache for the in-order attach to report.
+        crate::parallel::for_each_mut(window, |_, &mut (salt, kdf_count)| {
+            let _ = key_cache.rar50(password, salt, kdf_count);
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "encryption")]
+pub(crate) fn map_rar50_crypto_error(error: crate::crypto::rar50::Error) -> Error {
     match error {
         crate::crypto::rar50::Error::FeatureDisabled => Error::FeatureDisabled {
             feature: "encryption",
@@ -2022,15 +2778,33 @@ fn read_array_at<const N: usize>(input: &[u8], pos: &mut usize, end: usize) -> R
     Ok(out)
 }
 
-fn parse_archive_blocks<F, G>(
+/// What [`parse_archive_blocks`] reads: the main header, the blocks, where
+/// the file is cut short and the header damage a salvaging parse went past.
+type ParsedArchive = (
+    MainHeader,
+    Vec<Block>,
+    Option<Truncation>,
+    Vec<crate::HeaderDamage>,
+);
+
+/// Reads the blocks of an archive `archive_len` bytes long that starts at file
+/// offset `sfx_offset`. `read_block` and `read_encrypted_block` read one block
+/// header without checking that its data fits, and `peek` returns up to
+/// [`CUT_HEADER_PEEK`] bytes from an offset, so a block cut short by the end of
+/// the file can be told apart from a damaged one.
+fn parse_archive_blocks<F, G, H>(
     archive_len: usize,
+    sfx_offset: usize,
     options: crate::ArchiveReadOptions<'_>,
+    key_cache: &KeyCache,
     mut read_block: F,
     mut read_encrypted_block: G,
-) -> Result<(MainHeader, Vec<Block>)>
+    mut read: H,
+) -> Result<ParsedArchive>
 where
     F: FnMut(usize, &mut crate::parse_budget::ParseBudget) -> Result<ParsedBlockHeader>,
     G: FnMut(usize, &Rar50Keys, &mut crate::parse_budget::ParseBudget) -> Result<ParsedBlockHeader>,
+    H: FnMut(usize, usize) -> Result<Vec<u8>>,
 {
     options.check_cancelled()?;
     // Budget refusals already identify the header; do not duplicate its context.
@@ -2040,87 +2814,829 @@ where
     };
     let password = options.password;
     let mut budget = crate::parse_budget::ParseBudget::new(options);
+    let mut salvage = Salvage::new(archive_len);
     let mut pos = RAR50_SIGNATURE.len();
-    let first = read_block(pos, &mut budget).map_err(|error| at_offset(error, pos))?;
-    let (header_keys, header_metadata_complete) = if first.block.header_type == HEAD_CRYPT {
-        pos = first.next_offset;
-        let (keys, complete) = parse_archive_encryption_header(&first, password)?;
-        (Some(keys), complete)
-    } else {
-        (None, true)
-    };
-
     let main_pos = pos;
-    let main_block;
-    let first = if let Some(keys) = &header_keys {
-        main_block =
-            read_encrypted_block(pos, keys, &mut budget).map_err(|error| at_offset(error, pos))?;
-        &main_block
-    } else {
-        &first
+    let first = match read_block(pos, &mut budget) {
+        // Salvage reads on past a plaintext main header that is lost.
+        Err(error) if options.salvage && error.kind() == crate::ErrorKind::InvalidArchive => {
+            Err(crate::header_damage::record_reason(&error))
+        }
+        Ok(first)
+            if options.salvage && !matches!(first.block.header_type, HEAD_MAIN | HEAD_CRYPT) =>
+        {
+            Err("it is not a main header")
+        }
+        first => Ok(first.map_err(|error| at_offset(error, pos))?),
     };
-    if first.block.header_type != HEAD_MAIN {
-        return Err(Error::InvalidHeader("RAR 5 main header is missing"));
-    }
-    let mut main = parse_main_header_bytes(first).map_err(|error| at_offset(error, main_pos))?;
-    main.encrypted_headers = header_keys.is_some();
-    main.rewrite_metadata_complete &= header_metadata_complete;
-    pos = first.next_offset;
+    let (mut main, header_keys, main_end) = match first {
+        Ok(first) => {
+            let (header_keys, header_metadata_complete) = if first.block.header_type == HEAD_CRYPT {
+                pos = first.next_offset;
+                let (keys, complete) =
+                    parse_archive_encryption_header(&first, password, key_cache)?;
+                (Some(keys), complete)
+            } else {
+                (None, true)
+            };
+            let main_block;
+            let first = if let Some(keys) = &header_keys {
+                main_block = read_encrypted_block(pos, keys, &mut budget)
+                    .map_err(|error| at_offset(error, pos))?;
+                &main_block
+            } else {
+                &first
+            };
+            if first.block.header_type != HEAD_MAIN {
+                return Err(Error::InvalidHeader("RAR 5 main header is missing"));
+            }
+            let mut main = parse_main_header_bytes(first).map_err(|error| at_offset(error, pos))?;
+            main.encrypted_headers = header_keys.is_some();
+            main.rewrite_metadata_complete &= header_metadata_complete;
+            if first.next_offset > archive_len {
+                return Err(at_offset(Error::TooShort, pos));
+            }
+            pos = first.next_offset;
+            (main, header_keys, pos)
+        }
+        Err(reason) => {
+            // Nothing in it is known: the archive is read as a plain one.
+            salvage.lost = true;
+            salvage.start_lost = true;
+            let found = salvage.resume(
+                pos,
+                reason,
+                archive_len,
+                sfx_offset,
+                &mut Vec::new(),
+                &budget,
+                &mut read,
+            )?;
+            match found {
+                Some((next, _)) => pos = next,
+                None => {
+                    budget.control.report_damage(
+                        sfx_offset + pos,
+                        crate::HeaderDamageKind::Unreadable { reason },
+                    );
+                    pos = archive_len;
+                }
+            }
+            // Members may start anywhere after the lost header.
+            (MainHeader::lost(sfx_offset + main_pos), None, main_pos + 1)
+        }
+    };
+    let main_pos = if header_keys.is_some() {
+        // The main header follows the encryption header.
+        main.block.offset - sfx_offset
+    } else {
+        main_pos
+    };
+    // Where the locator says the quick-open and recovery blocks start, when
+    // that is at or past the end of the file.
+    let located_past_end = |offset: Option<u64>| {
+        offset
+            .map(|offset| (main_pos as u64).saturating_add(offset))
+            .filter(|&offset| offset >= archive_len as u64)
+    };
+    let (quick_open_due, recovery_due) = main.locator().map_or((None, None), |locator| {
+        (
+            located_past_end(locator.quick_open_offset),
+            located_past_end(locator.recovery_record_offset),
+        )
+    });
 
     let mut blocks = Vec::new();
-    while pos < archive_len {
-        let parsed = if let Some(keys) = &header_keys {
-            read_encrypted_block(pos, keys, &mut budget).map_err(|error| at_offset(error, pos))?
-        } else {
-            read_block(pos, &mut budget).map_err(|error| at_offset(error, pos))?
-        };
-        let next = parsed.next_offset;
-        match parsed.block.header_type {
-            HEAD_FILE => {
-                let mut file =
-                    parse_file_header_bytes(&parsed).map_err(|error| at_offset(error, pos))?;
-                attach_file_crypto(&mut file, password).map_err(|error| at_offset(error, pos))?;
-                blocks.push(Block::File(file));
+    let mut truncation = None;
+    // Keys attach after the walk so distinct salts can derive side by side; a
+    // header error found later still loses to an earlier member's key error.
+    let mut crypto_headers = Vec::new();
+    let walked = (|| {
+        // Under salvage, the next header that checks out after damage at
+        // `pos`, if there is one, and where the damage began.
+        macro_rules! resume {
+            ($pos:expr, $reason:expr) => {
+                if options.salvage && header_keys.is_none() {
+                    let found = salvage.resume(
+                        $pos,
+                        $reason,
+                        archive_len,
+                        sfx_offset,
+                        &mut blocks,
+                        &budget,
+                        &mut read,
+                    )?;
+                    if found.is_some() {
+                        crypto_headers.retain(|&(index, _)| index < blocks.len());
+                    }
+                    found
+                } else {
+                    None
+                }
+            };
+        }
+        while pos < archive_len {
+            let parsed = if let Some(keys) = &header_keys {
+                read_encrypted_block(pos, keys, &mut budget)
+            } else {
+                read_block(pos, &mut budget)
+            };
+            let parsed = match parsed {
+                // Salvage resyncs past a plaintext header that doesn't
+                // parse, or ends the walk there, keeping the members before
+                // it.
+                Err(error) if header_keys.is_none() && salvage_stops(&options, &error) => {
+                    let reason = crate::header_damage::record_reason(&error);
+                    if let Some((next, _)) = resume!(pos, reason) {
+                        pos = next;
+                        continue;
+                    }
+                    salvage.lost = true;
+                    budget.control.report_damage(
+                        sfx_offset + pos,
+                        crate::HeaderDamageKind::Unreadable { reason },
+                    );
+                    break;
+                }
+                // Only plaintext headers can be read when cut short.
+                Err(Error::TooShort) if header_keys.is_none() => {
+                    let rest = read(pos, CUT_HEADER_PEEK).map_err(|error| at_offset(error, pos))?;
+                    if let Some((next, _)) = resume!(pos, SIZES_PAST_END) {
+                        pos = next;
+                        continue;
+                    }
+                    match cut_header_block(&rest, archive_len - pos) {
+                        // A file header: its member is lost.
+                        Some(TruncatedBlock::Member(_)) if !options.salvages() => {
+                            return Err(at_offset(Error::TooShort, pos))
+                        }
+                        Some(block) => {
+                            truncation = Some(Truncation::new(sfx_offset + pos, block, true));
+                            break;
+                        }
+                        None if options.salvage => {
+                            salvage.lost = true;
+                            budget.control.report_damage(
+                                sfx_offset + pos,
+                                crate::HeaderDamageKind::Unreadable {
+                                    reason: SIZES_PAST_END,
+                                },
+                            );
+                            break;
+                        }
+                        None => return Err(at_offset(Error::TooShort, pos)),
+                    }
+                }
+                parsed => parsed.map_err(|error| at_offset(error, pos))?,
+            };
+            let known = matches!(
+                parsed.block.header_type,
+                HEAD_FILE | HEAD_SERVICE | HEAD_END
+            );
+            if let Some(reason) = salvage.read_header(pos, parsed.damaged, known) {
+                if let Some((next, _)) = resume!(pos, reason) {
+                    pos = next;
+                    continue;
+                }
             }
-            HEAD_SERVICE => {
-                let mut service =
-                    parse_file_header_bytes(&parsed).map_err(|error| at_offset(error, pos))?;
-                attach_service_crypto(&mut service, password)
-                    .map_err(|error| at_offset(error, pos))?;
-                blocks.push(Block::Service(service));
-            }
-            HEAD_CRYPT => {
-                return Err(Error::UnsupportedFeature {
-                    version: crate::version::ArchiveVersion::Rar50,
-                    feature: "RAR 5 encrypted headers",
-                });
-            }
-            HEAD_END => {
-                main.rewrite_metadata_complete &= next == archive_len;
-                // A block with no room for the vint reads as no flags rather
-                // than as a broken archive. Hand-built and truncated archives
-                // do turn up with an empty end block, and the field only says
-                // whether to look for another volume.
-                let flags = read_vint_at(
-                    &parsed.header,
-                    parsed.type_specific_range.start,
-                    parsed.type_specific_range.end,
-                )
-                .map(|(flags, _)| flags)
-                .unwrap_or(0);
-                blocks.push(Block::End(EndHeader {
-                    block: parsed.block,
-                    flags,
-                }));
+            let next = parsed.next_offset;
+            if next > archive_len {
+                if salvage.suspect.is_some() {
+                    // A damaged header whose sizes run past the end: if a
+                    // header follows, its member's data ends there.
+                    if let Some((next, start)) = resume!(pos, SIZES_PAST_END) {
+                        let data_start = parsed.block.data_range.start;
+                        if start == pos
+                            && parsed.block.header_type == HEAD_FILE
+                            && sfx_offset + next > data_start
+                        {
+                            if let Ok(mut file) = parse_file_header_bytes(&parsed) {
+                                file.block.data_range.end = sfx_offset + next;
+                                crypto_headers.push((blocks.len(), pos));
+                                blocks.push(Block::File(file));
+                            }
+                        }
+                        pos = next;
+                        continue;
+                    }
+                }
+                // The header is whole but its data is cut. A recovery record or
+                // other service block isn't needed to read the members before it.
+                let block = match parsed.block.header_type {
+                    HEAD_SERVICE => {
+                        let service = parse_file_header_bytes(&parsed)
+                            .map_err(|error| at_offset(error, pos))?;
+                        TruncatedBlock::service(&service.name)
+                    }
+                    HEAD_END => TruncatedBlock::End,
+                    HEAD_FILE if options.salvages() => match parse_file_header_bytes(&parsed) {
+                        // Salvage offers what is left of a member that isn't
+                        // split, to decode as far as it goes.
+                        Ok(mut file)
+                            if options.salvage
+                                && !file.is_split_before()
+                                && !file.is_split_after() =>
+                        {
+                            let name = file.name.clone();
+                            file.block.data_range.end = sfx_offset + archive_len;
+                            file.cut_short = true;
+                            crypto_headers.push((blocks.len(), pos));
+                            blocks.push(Block::File(file));
+                            TruncatedBlock::Member(name)
+                        }
+                        Ok(file) => TruncatedBlock::Member(file.name),
+                        // A damaged header whose fields run on into its data.
+                        Err(error) if options.salvage => {
+                            salvage.lost = true;
+                            parsed.control.report_damage(
+                                sfx_offset + pos,
+                                crate::HeaderDamageKind::Unreadable {
+                                    reason: crate::header_damage::record_reason(&error),
+                                },
+                            );
+                            break;
+                        }
+                        Err(error) => return Err(at_offset(error, pos)),
+                    },
+                    HEAD_FILE | HEAD_MAIN | HEAD_CRYPT => {
+                        return Err(at_offset(Error::TooShort, pos))
+                    }
+                    _ => TruncatedBlock::Unknown,
+                };
+                truncation = Some(Truncation::new(sfx_offset + pos, block, true));
                 break;
             }
-            _ => blocks.push(Block::Unknown(parsed.block)),
+            // Salvage passes over a file or service header whose block reads
+            // but whose own fields don't.
+            let file_header = |parsed: &ParsedBlockHeader| match parse_file_header_bytes(parsed) {
+                Err(error) if salvage_skips(&options, &error) => {
+                    parsed.control.report_damage(
+                        sfx_offset + pos,
+                        crate::HeaderDamageKind::Unreadable {
+                            reason: crate::header_damage::record_reason(&error),
+                        },
+                    );
+                    Ok(None)
+                }
+                parsed => parsed.map(Some).map_err(|error| at_offset(error, pos)),
+            };
+            match parsed.block.header_type {
+                HEAD_FILE => {
+                    if let Some(file) = file_header(&parsed)? {
+                        crypto_headers.push((blocks.len(), pos));
+                        blocks.push(Block::File(file));
+                    } else {
+                        salvage.lost = true;
+                    }
+                }
+                HEAD_SERVICE => {
+                    let Some(service) = file_header(&parsed)? else {
+                        // No member is lost with it.
+                        salvage
+                            .passed
+                            .push(parsed.block.offset..parsed.block.data_range.end);
+                        pos = next;
+                        continue;
+                    };
+                    crypto_headers.push((blocks.len(), pos));
+                    blocks.push(Block::Service(service));
+                }
+                HEAD_CRYPT => {
+                    return Err(Error::UnsupportedFeature {
+                        version: crate::version::ArchiveVersion::Rar50,
+                        feature: "RAR 5 encrypted headers",
+                    });
+                }
+                HEAD_END => {
+                    main.rewrite_metadata_complete &= next == archive_len;
+                    // A block with no room for the vint reads as no flags rather
+                    // than as a broken archive. Hand-built and truncated archives
+                    // do turn up with an empty end block, and the field only says
+                    // whether to look for another volume.
+                    let flags = read_vint_at(
+                        &parsed.header,
+                        parsed.type_specific_range.start,
+                        parsed.type_specific_range.end,
+                    )
+                    .map(|(flags, _)| flags)
+                    .unwrap_or(0);
+                    blocks.push(Block::End(EndHeader {
+                        block: parsed.block,
+                        flags,
+                    }));
+                    break;
+                }
+                _ => blocks.push(Block::Unknown(parsed.block)),
+            }
+            pos = next;
         }
-        pos = next;
+        Ok(())
+    })();
+    attach_crypto(&mut blocks, &crypto_headers, options, key_cache)?;
+    walked?;
+
+    if truncation.is_none() && !matches!(blocks.last(), Some(Block::End(_))) {
+        // Every RAR 5 archive ends in an end block, so the file stops at a
+        // block boundary before it. When the locator puts a quick-open or
+        // recovery block exactly there, that block is what is missing. When it
+        // puts one further on, blocks in between are lost too, and they may be
+        // members, so the archive is refused.
+        let due = |located: Option<u64>| located == Some(pos as u64);
+        let block = if due(recovery_due) {
+            TruncatedBlock::RecoveryRecord
+        } else if due(quick_open_due) {
+            TruncatedBlock::service(b"QO")
+        } else if recovery_due.is_some() || quick_open_due.is_some() {
+            return Err(at_offset(
+                Error::InvalidHeader(
+                    "RAR 5 main header locator points past the end of the archive",
+                ),
+                main_pos,
+            ));
+        } else {
+            TruncatedBlock::End
+        };
+        truncation = Some(Truncation::new(sfx_offset + pos, block, false));
+    }
+    main.rewrite_metadata_complete &= matches!(blocks.last(), Some(Block::End(_)));
+    // Writers put the quick-open block and recovery record after every member.
+    let past_trailing_block = blocks.iter().any(|block| {
+        matches!(block, Block::Service(service) if matches!(&service.name[..], b"QO" | b"RR"))
+    });
+    let truncation = truncation.map(|cut| cut.after_walk(main.is_volume(), past_trailing_block));
+    if options.salvage && header_keys.is_none() {
+        if salvage.lost {
+            let found = quick_open_members(
+                &blocks,
+                &main,
+                main_pos,
+                main_end,
+                archive_len,
+                sfx_offset,
+                &budget,
+                &mut read,
+            )?;
+            if !found.is_empty() {
+                let mut found: Vec<Block> = found.into_iter().map(Block::File).collect();
+                let crypto: Vec<_> = (0..found.len())
+                    .map(|index| (index, block_span(&found[index]).start - sfx_offset))
+                    .collect();
+                attach_crypto(&mut found, &crypto, options, key_cache)?;
+                blocks.extend(found);
+                blocks.sort_by_key(|block| block_span(block).start);
+            }
+        }
+        salvage.mark_history(&mut blocks, sfx_offset + main_end);
+    }
+    Ok((main, blocks, truncation, budget.control.take_damage()))
+}
+
+/// Why a salvaging walk resynced: a header whose sizes run past the file.
+const SIZES_PAST_END: &str = "the header's sizes run past the end of the file";
+/// Why a salvaging walk resynced: a header of no type a walk reads, which
+/// fails its checksum, is taken for no header at all.
+const UNKNOWN_DAMAGED: &str = "it fails its checksum and its type is unknown";
+/// Why a salvaging walk resynced: the header fails its checksum, as do the
+/// ones just before it.
+const DAMAGED_RUN: &str = "it fails its checksum, as do the headers before it";
+/// How many headers in a row a salvaging walk reads as stored when their
+/// checksums fail.
+const MAX_DAMAGED_RUN: usize = 3;
+
+/// Where a block's header starts and its data ends, in the file.
+fn block_span(block: &Block) -> Range<usize> {
+    let block = match block {
+        Block::File(file) | Block::Service(file) => &file.block,
+        Block::End(end) => &end.block,
+        Block::Unknown(block) => block,
+    };
+    block.offset..block.data_range.end.max(block.offset)
+}
+
+/// What a salvaging walk keeps to resync past a header that doesn't parse.
+struct Salvage {
+    resync: crate::resync::ResyncBudget,
+    /// The first of the blocks just read whose header failed its checksum,
+    /// by offset from the archive's start. Its sizes may be wrong, and so may
+    /// everything the walk read after it.
+    suspect: Option<usize>,
+    /// How many headers in a row failed their checksums.
+    run: usize,
+    /// Whether any member may have been lost.
+    lost: bool,
+    /// Whether the main header was lost, so members before the first block
+    /// found may have been too.
+    start_lost: bool,
+    /// Blocks passed over that hold no member, in the file.
+    passed: Vec<Range<usize>>,
+}
+
+impl Salvage {
+    fn new(archive_len: usize) -> Self {
+        Self {
+            resync: crate::resync::ResyncBudget::new(archive_len),
+            suspect: None,
+            run: 0,
+            lost: false,
+            start_lost: false,
+            passed: Vec::new(),
+        }
     }
 
-    main.rewrite_metadata_complete &= matches!(blocks.last(), Some(Block::End(_)));
-    Ok((main, blocks))
+    /// Notes a block header just read at `pos`, and whether its checksum
+    /// failed. Returns the reason to resync instead of reading it as stored:
+    /// it is of no type the walk reads, or too many damaged headers came in
+    /// a row. The walk got to those by the sizes of a damaged one, and
+    /// following them on would let a crafted file send it through the same
+    /// bytes again after every resync.
+    fn read_header(&mut self, pos: usize, damaged: bool, known: bool) -> Option<&'static str> {
+        if !damaged {
+            self.suspect = None;
+            self.run = 0;
+            return None;
+        }
+        if self.suspect.is_none() {
+            self.suspect = Some(pos);
+        }
+        self.run += 1;
+        if !known {
+            Some(UNKNOWN_DAMAGED)
+        } else if self.run > MAX_DAMAGED_RUN {
+            Some(DAMAGED_RUN)
+        } else {
+            None
+        }
+    }
+
+    /// Where the walk carries on after the header at `pos` failed with
+    /// `reason`: the next header after it that checks out, or after the first
+    /// damaged header of the run that led here, if one did. Blocks read since
+    /// that one are dropped, with what they reported, as the walk only got to
+    /// them by its sizes. Returns the header found and where the damage
+    /// began; `None` when no header is found, and then nothing is changed.
+    ///
+    /// `pos` and the result are relative to `archive_offset`, where the
+    /// archive starts in the file, and `archive_len` is its length from there.
+    #[allow(clippy::too_many_arguments)]
+    fn resume(
+        &mut self,
+        pos: usize,
+        reason: &'static str,
+        archive_len: usize,
+        archive_offset: usize,
+        blocks: &mut Vec<Block>,
+        budget: &crate::parse_budget::ParseBudget,
+        read: &mut dyn FnMut(usize, usize) -> Result<Vec<u8>>,
+    ) -> Result<Option<(usize, usize)>> {
+        let start = self.suspect.unwrap_or(pos);
+        let Some(next) = crate::resync::scan(
+            start + 1,
+            archive_len,
+            &mut self.resync,
+            &budget.control,
+            read,
+            &|prefix, left| resync_probe(prefix, left),
+            &mut |at, header| resync_confirm(at, header, archive_len, archive_offset, budget),
+        )?
+        else {
+            return Ok(None);
+        };
+        if self.suspect.is_some() {
+            blocks.retain(|block| block_span(block).start <= archive_offset + start);
+            budget
+                .control
+                .retract_damage(archive_offset + start + 1..archive_offset + pos + 1);
+        }
+        budget.control.report_damage(
+            archive_offset + start,
+            crate::HeaderDamageKind::Resynced {
+                reason,
+                next: (archive_offset + next) as u64,
+            },
+        );
+        self.suspect = None;
+        self.run = 0;
+        self.lost = true;
+        Ok(Some((next, start)))
+    }
+
+    /// Marks each solid member whose stream lost an earlier member: one
+    /// after a gap between the blocks read, until a member that starts a
+    /// fresh stream. `first` is where the first block after the main header
+    /// is due.
+    fn mark_history(&self, blocks: &mut [Block], first: usize) {
+        let mut spans: Vec<(Range<usize>, Option<usize>)> = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block_span(block), Some(index)))
+            .chain(self.passed.iter().map(|span| (span.clone(), None)))
+            .collect();
+        spans.sort_by_key(|(span, _)| span.start);
+        let mut due = first;
+        let mut broken = self.start_lost;
+        for (span, index) in spans {
+            // A block that starts inside the one before was over-read by a
+            // damaged size; only a gap can hide a lost member.
+            broken |= span.start > due;
+            due = span.end;
+            let Some(Block::File(file)) = index.map(|index| &mut blocks[index]) else {
+                continue;
+            };
+            if file.is_stored() {
+                continue;
+            }
+            if file.compression_info & 0x40 != 0 {
+                file.history_lost = broken;
+            } else {
+                broken = false;
+            }
+        }
+    }
+}
+
+/// Whether the bytes at an offset, `prefix`, with `left` bytes to the end of
+/// the archive, may start a header a resync can take: a file, service or end
+/// block whose header fits. Returns the header's size.
+fn resync_probe(prefix: &[u8], left: usize) -> Option<usize> {
+    // The format keeps the size to three bytes: headers are at most 2 MiB.
+    let (size, size_len) = read_vint_at(prefix, 4, prefix.len().min(7)).ok()?;
+    let total = 4 + size_len + usize::try_from(size).ok()?;
+    let header_type = u64::from(*prefix.get(4 + size_len)?);
+    let flags = *prefix.get(5 + size_len)?;
+    (size >= 2
+        && total <= left
+        && matches!(header_type, HEAD_FILE | HEAD_SERVICE | HEAD_END)
+        && flags & 0x80 == 0)
+        .then_some(total)
+}
+
+/// Whether `header`, the bytes of a candidate at `at`, is a header a resync
+/// can take: its checksum matches, its fields parse, its data ends inside the
+/// archive's `archive_len` bytes, and the reader's header limits allow it.
+fn resync_confirm(
+    at: usize,
+    header: Vec<u8>,
+    archive_len: usize,
+    sfx_offset: usize,
+    budget: &crate::parse_budget::ParseBudget,
+) -> Result<bool> {
+    if !budget.would_admit(header.len()) {
+        return Ok(false);
+    }
+    let parsed = parse_strict_header_image(header, at, archive_len, sfx_offset)?;
+    match parsed.block.header_type {
+        HEAD_FILE | HEAD_SERVICE => parse_file_header_bytes(&parsed).map(|_| true),
+        HEAD_END => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// A plaintext block header at `at` from its bytes, checksum and all,
+/// whatever the read options: salvage reads damaged headers as stored, and
+/// headers found past damage have to be whole. Its data must end inside the
+/// archive's `archive_len` bytes.
+fn parse_strict_header_image(
+    header: Vec<u8>,
+    at: usize,
+    archive_len: usize,
+    sfx_offset: usize,
+) -> Result<ParsedBlockHeader> {
+    let crc = u32::from_le_bytes(
+        header
+            .get(..4)
+            .ok_or(Error::TooShort)?
+            .try_into()
+            .expect("four bytes"),
+    );
+    let (size, size_len) = read_vint_at(&header, 4, header.len())?;
+    if Some(header.len()) != usize::try_from(size).ok().map(|size| 4 + size_len + size) {
+        return Err(Error::InvalidHeader("RAR 5 header size doesn't match"));
+    }
+    let total = header.len();
+    parse_block_header_image(
+        header,
+        at,
+        archive_len,
+        sfx_offset,
+        HeaderPrefix {
+            crc,
+            size,
+            size_len,
+            plaintext: true,
+        },
+        total,
+        &crate::read_control::ReadControl::default(),
+    )
+}
+
+/// The members a salvaging parse can still read from the quick-open block's
+/// copies of their headers, when the walk lost some: those whose block
+/// neither overlaps a block the walk read nor is split across volumes. Each
+/// copy is checked as a header found by a resync is, and each one taken is
+/// reported as [`crate::HeaderDamageKind::QuickOpenCopy`].
+///
+/// The quick-open block is the one the walk read, or else the one the main
+/// header's locator points to. Its records are read one at a time, and each
+/// must pass its own checksum.
+#[allow(clippy::too_many_arguments)]
+fn quick_open_members(
+    blocks: &[Block],
+    main: &MainHeader,
+    main_pos: usize,
+    main_end: usize,
+    archive_len: usize,
+    sfx_offset: usize,
+    budget: &crate::parse_budget::ParseBudget,
+    read: &mut dyn FnMut(usize, usize) -> Result<Vec<u8>>,
+) -> Result<Vec<FileHeader>> {
+    let walked = blocks.iter().find_map(|block| match block {
+        Block::Service(service) if service.name == b"QO" => Some(service.block.clone()),
+        _ => None,
+    });
+    let mut located = || -> Result<Option<BlockHeader>> {
+        let Some(offset) = main.locator().and_then(|locator| locator.quick_open_offset) else {
+            return Ok(None);
+        };
+        let Some(at) = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| main_pos.checked_add(offset))
+            .filter(|&at| at >= main_end && at < archive_len)
+        else {
+            return Ok(None);
+        };
+        let prefix = read(at, crate::resync::PROBE_LEN.min(archive_len - at))?;
+        let Some(len) = resync_probe(&prefix, archive_len - at) else {
+            return Ok(None);
+        };
+        if !budget.would_admit(len) {
+            return Ok(None);
+        }
+        let Ok(parsed) = parse_strict_header_image(read(at, len)?, at, archive_len, sfx_offset)
+        else {
+            return Ok(None);
+        };
+        Ok(match parse_file_header_bytes(&parsed) {
+            Ok(service) if parsed.block.header_type == HEAD_SERVICE && service.name == b"QO" => {
+                Some(service.block)
+            }
+            _ => None,
+        })
+    };
+    let Some(quick_open) = (match walked {
+        Some(block) => Some(block),
+        None => located()?,
+    }) else {
+        return Ok(Vec::new());
+    };
+
+    let quick_open_at = quick_open.offset - sfx_offset;
+    let mut taken: Vec<Range<usize>> = blocks.iter().map(block_span).collect();
+    let mut found = Vec::new();
+    let mut at = quick_open.data_range.start - sfx_offset;
+    let end = quick_open.data_range.end - sfx_offset;
+    while at < end {
+        budget.control.check()?;
+        // CRC32, then the size of the rest, which holds three small vints and
+        // a header of at most 2 MiB.
+        let prefix = read(at, (end - at).min(14))?;
+        let Ok((size, size_len)) = read_vint_at(&prefix, 4, prefix.len()) else {
+            break;
+        };
+        let Some(record_len) = usize::try_from(size)
+            .ok()
+            .map(|size| 4 + size_len + size)
+            .filter(|&len| len <= end - at && len <= (2 << 20) + 64)
+        else {
+            break;
+        };
+        let record_at = at;
+        at += record_len;
+        if !budget.would_admit(record_len) {
+            continue;
+        }
+        let record = read(record_at, record_len)?;
+        let crc = u32::from_le_bytes(record[..4].try_into().expect("four bytes"));
+        if crc32(&record[4..]) != crc {
+            continue;
+        }
+        let mut reader = SliceReader::new(&record, 4 + size_len, record_len);
+        let cached = (|| {
+            let _flags = reader.read_vint()?;
+            let distance = reader.read_vint()?;
+            let len = usize_from_u64(reader.read_vint()?, "RAR 5 quick-open record overflows")?;
+            let header = reader.read_bytes(len)?.to_vec();
+            let header_at = usize::try_from(distance)
+                .ok()
+                .and_then(|distance| quick_open_at.checked_sub(distance))
+                .filter(|&header_at| header_at >= main_end)
+                .ok_or(Error::InvalidHeader(
+                    "RAR 5 quick-open record points outside the archive",
+                ))?;
+            let parsed = parse_strict_header_image(header, header_at, archive_len, sfx_offset)?;
+            if parsed.block.header_type != HEAD_FILE {
+                return Ok(None);
+            }
+            parse_file_header_bytes(&parsed).map(Some)
+        })();
+        let Ok(Some(file)) = cached else {
+            continue;
+        };
+        let span = file.block.offset..file.block.data_range.end;
+        if file.is_split_before()
+            || file.is_split_after()
+            || taken
+                .iter()
+                .any(|taken| taken.start < span.end && span.start < taken.end)
+        {
+            continue;
+        }
+        budget.control.report_damage(
+            file.block.offset,
+            crate::HeaderDamageKind::QuickOpenCopy {
+                name: file.name.clone(),
+            },
+        );
+        taken.push(span);
+        found.push(file);
+    }
+    Ok(found)
+}
+
+/// Whether a salvaging parse passes over a header whose block was read
+/// whole but whose own fields fail with `error`. Here even a field that runs
+/// past the header is damage, not a cut.
+fn salvage_skips(options: &crate::ArchiveReadOptions<'_>, error: &Error) -> bool {
+    options.salvage && error.kind() == crate::ErrorKind::InvalidArchive
+}
+
+/// Whether a salvaging parse goes past `error` in a header, rather than
+/// failing: damage, not cancellation, a limit or a missing password.
+fn salvage_stops(options: &crate::ArchiveReadOptions<'_>, error: &Error) -> bool {
+    options.salvage
+        && error.kind() == crate::ErrorKind::InvalidArchive
+        && !matches!(error.root_cause(), Error::TooShort)
+}
+
+/// How many bytes [`cut_header_block`] reads to name a block cut short.
+const CUT_HEADER_PEEK: usize = 256;
+
+/// What the block header at the start of `rest` is, when the end of the file
+/// cuts it short. `rest` holds up to [`CUT_HEADER_PEEK`] of the `remaining`
+/// bytes before the end. `None` when the header is whole, so its error is not a
+/// cut. A cut file header is a [`TruncatedBlock::Member`]: its member is lost.
+///
+/// The header CRC can't be checked, so the type and name are a best reading.
+fn cut_header_block(rest: &[u8], remaining: usize) -> Option<TruncatedBlock> {
+    let unknown = Some(TruncatedBlock::Unknown);
+    let whole = rest.len() == remaining;
+    let Ok((size, size_len)) = read_vint_at(rest, 4, rest.len()) else {
+        return if whole { unknown } else { None };
+    };
+    let header_total = (4 + size_len) as u64 + size;
+    if header_total <= remaining as u64 {
+        return None;
+    }
+    let mut pos = 4 + size_len;
+    let vint = |pos: &mut usize| {
+        let (value, len) = read_vint_at(rest, *pos, rest.len()).ok()?;
+        *pos += len;
+        Some(value)
+    };
+    let Some(header_type) = vint(&mut pos) else {
+        return unknown;
+    };
+    match header_type {
+        HEAD_END => return Some(TruncatedBlock::End),
+        HEAD_FILE | HEAD_SERVICE => {}
+        _ => return unknown,
+    }
+    // The fields before a file or service header's name, as parse_file_header_bytes reads them.
+    let mut name = || {
+        let flags = vint(&mut pos)?;
+        for present in [flags & HFL_EXTRA != 0, flags & HFL_DATA != 0] {
+            if present {
+                vint(&mut pos)?;
+            }
+        }
+        let file_flags = vint(&mut pos)?;
+        vint(&mut pos)?;
+        vint(&mut pos)?;
+        for flag in [FHFL_MTIME, FHFL_CRC32] {
+            if file_flags & flag != 0 {
+                pos += 4;
+            }
+        }
+        vint(&mut pos)?;
+        vint(&mut pos)?;
+        let len = usize::try_from(vint(&mut pos)?).ok()?;
+        rest.get(pos..pos.checked_add(len)?)
+    };
+    let name = name().unwrap_or_default();
+    Some(if header_type == HEAD_FILE {
+        TruncatedBlock::Member(name.to_vec())
+    } else {
+        TruncatedBlock::service(name)
+    })
 }
 
 /// Walks the records of a RAR 5 extra area, handing each one to `handle`.
@@ -2180,6 +3696,8 @@ where
 
 struct ParsedBlockHeader {
     control: crate::read_control::ReadControl,
+    /// Whether the header failed its checksum and was read as stored.
+    damaged: bool,
     block: BlockHeader,
     header: Vec<u8>,
     type_specific_range: Range<usize>,
@@ -2191,6 +3709,8 @@ struct HeaderPrefix {
     crc: u32,
     size: u64,
     size_len: usize,
+    /// Whether the header was stored as is, rather than encrypted.
+    plaintext: bool,
 }
 
 fn parse_block_header_bytes(
@@ -2199,6 +3719,17 @@ fn parse_block_header_bytes(
     archive_len: usize,
     sfx_offset: usize,
     budget: &mut crate::parse_budget::ParseBudget,
+) -> Result<ParsedBlockHeader> {
+    parse_block_header_bytes_to(input, offset, archive_len, sfx_offset, budget, archive_len)
+}
+
+fn parse_block_header_bytes_to(
+    input: &[u8],
+    offset: usize,
+    archive_len: usize,
+    sfx_offset: usize,
+    budget: &mut crate::parse_budget::ParseBudget,
+    data_limit: usize,
 ) -> Result<ParsedBlockHeader> {
     let remaining = archive_len.saturating_sub(offset);
     if remaining < 5 {
@@ -2228,18 +3759,20 @@ fn parse_block_header_bytes(
     parse_block_header_image(
         header,
         offset,
-        archive_len,
+        data_limit,
         sfx_offset,
         HeaderPrefix {
             crc: header_crc,
             size: header_size,
             size_len: header_size_len,
+            plaintext: true,
         },
         header_total,
         &budget.control,
     )
 }
 
+#[cfg(feature = "encryption")]
 fn parse_encrypted_block_header_bytes(
     input: &[u8],
     offset: usize,
@@ -2248,9 +3781,37 @@ fn parse_encrypted_block_header_bytes(
     keys: &Rar50Keys,
     budget: &mut crate::parse_budget::ParseBudget,
 ) -> Result<ParsedBlockHeader> {
+    parse_encrypted_block_header_bytes_to(
+        input,
+        offset,
+        archive_len,
+        sfx_offset,
+        keys,
+        budget,
+        archive_len,
+    )
+}
+
+fn parse_encrypted_block_header_bytes_to(
+    input: &[u8],
+    offset: usize,
+    archive_len: usize,
+    sfx_offset: usize,
+    keys: &Rar50Keys,
+    budget: &mut crate::parse_budget::ParseBudget,
+    data_limit: usize,
+) -> Result<ParsedBlockHeader> {
     #[cfg(not(feature = "encryption"))]
     {
-        let _ = (input, offset, archive_len, sfx_offset, keys, budget);
+        let _ = (
+            input,
+            offset,
+            archive_len,
+            sfx_offset,
+            keys,
+            budget,
+            data_limit,
+        );
         Err(Error::FeatureDisabled {
             feature: "encryption",
         })
@@ -2302,12 +3863,13 @@ fn parse_encrypted_block_header_bytes(
         parse_block_header_image(
             header,
             offset,
-            archive_len,
+            data_limit,
             sfx_offset,
             HeaderPrefix {
                 crc: header_crc,
                 size: header_size,
                 size_len: header_size_len,
+                plaintext: false,
             },
             disk_header_len,
             &budget.control,
@@ -2315,12 +3877,24 @@ fn parse_encrypted_block_header_bytes(
     }
 }
 
+#[cfg(all(test, feature = "write"))]
 fn read_block_header_at(
     file: &mut (impl Read + std::io::Seek),
     offset: usize,
     archive_len: usize,
     sfx_offset: usize,
     budget: &mut crate::parse_budget::ParseBudget,
+) -> Result<ParsedBlockHeader> {
+    read_block_header_at_to(file, offset, archive_len, sfx_offset, budget, archive_len)
+}
+
+fn read_block_header_at_to(
+    file: &mut (impl Read + std::io::Seek),
+    offset: usize,
+    archive_len: usize,
+    sfx_offset: usize,
+    budget: &mut crate::parse_budget::ParseBudget,
+    data_limit: usize,
 ) -> Result<ParsedBlockHeader> {
     let remaining = archive_len.saturating_sub(offset);
     if remaining < 5 {
@@ -2345,18 +3919,20 @@ fn read_block_header_at(
     parse_block_header_image(
         header,
         offset,
-        archive_len,
+        data_limit,
         sfx_offset,
         HeaderPrefix {
             crc: header_crc,
             size: header_size,
             size_len: header_size_len,
+            plaintext: true,
         },
         header_total,
         &budget.control,
     )
 }
 
+#[cfg(all(test, feature = "write", feature = "encryption"))]
 fn read_encrypted_block_header_at(
     file: &mut (impl Read + std::io::Seek),
     offset: usize,
@@ -2365,9 +3941,37 @@ fn read_encrypted_block_header_at(
     keys: &Rar50Keys,
     budget: &mut crate::parse_budget::ParseBudget,
 ) -> Result<ParsedBlockHeader> {
+    read_encrypted_block_header_at_to(
+        file,
+        offset,
+        archive_len,
+        sfx_offset,
+        keys,
+        budget,
+        archive_len,
+    )
+}
+
+fn read_encrypted_block_header_at_to(
+    file: &mut (impl Read + std::io::Seek),
+    offset: usize,
+    archive_len: usize,
+    sfx_offset: usize,
+    keys: &Rar50Keys,
+    budget: &mut crate::parse_budget::ParseBudget,
+    data_limit: usize,
+) -> Result<ParsedBlockHeader> {
     #[cfg(not(feature = "encryption"))]
     {
-        let _ = (file, offset, archive_len, sfx_offset, keys, budget);
+        let _ = (
+            file,
+            offset,
+            archive_len,
+            sfx_offset,
+            keys,
+            budget,
+            data_limit,
+        );
         Err(Error::FeatureDisabled {
             feature: "encryption",
         })
@@ -2417,12 +4021,13 @@ fn read_encrypted_block_header_at(
         parse_block_header_image(
             header,
             offset,
-            archive_len,
+            data_limit,
             sfx_offset,
             HeaderPrefix {
                 crc: header_crc,
                 size: header_size,
                 size_len: header_size_len,
+                plaintext: false,
             },
             disk_header_len,
             &budget.control,
@@ -2433,7 +4038,7 @@ fn read_encrypted_block_header_at(
 fn parse_block_header_image(
     header: Vec<u8>,
     offset: usize,
-    archive_len: usize,
+    data_limit: usize,
     sfx_offset: usize,
     prefix: HeaderPrefix,
     disk_header_len: usize,
@@ -2443,7 +4048,20 @@ fn parse_block_header_image(
     let header_total = header.len();
     // All four callers decoded this same immutable size prefix before reading
     // or decrypting the complete header image.
-    validate_block_header_crc(&header, prefix.crc)?;
+    let mut damaged = false;
+    match validate_block_header_crc(&header, prefix.crc) {
+        // Salvage reads the header as stored, and the walk stops if it
+        // doesn't parse.
+        // An encrypted header that fails is more likely a wrong password.
+        Err(Error::Crc32Mismatch { expected, actual }) if prefix.plaintext && control.salvage() => {
+            damaged = true;
+            control.report_damage(
+                sfx_offset + offset,
+                crate::HeaderDamageKind::Checksum { expected, actual },
+            )
+        }
+        checked => checked?,
+    }
     let type_start = 4 + prefix.size_len;
     let mut reader = SliceReader::new(&header, type_start, header_total);
     let header_type = reader.read_vint()?;
@@ -2474,17 +4092,19 @@ fn parse_block_header_image(
         .checked_add(disk_header_len)
         .and_then(|pos| pos.checked_add(data_len))
         .ok_or(Error::InvalidHeader("RAR 5 data size overflows usize"))?;
-    if next_offset > archive_len {
+    if next_offset > data_limit {
         return Err(Error::TooShort);
     }
     let type_specific_start = reader.pos;
-    // Both source adapters set archive_len = source_len-sfx_offset. Since
-    // next_offset <= archive_len, these absolute positions fit the source.
+    // Both source adapters set archive_len = source_len-sfx_offset, and pass
+    // it or at most usize::MAX-sfx_offset as data_limit. Since next_offset <=
+    // data_limit, these absolute positions fit a usize.
     let data_start = sfx_offset + offset + disk_header_len;
     let data_end = data_start + data_len;
 
     Ok(ParsedBlockHeader {
         control: control.clone(),
+        damaged,
         block: BlockHeader {
             header_crc: prefix.crc,
             header_size: prefix.size,
@@ -2538,7 +4158,6 @@ impl<'a> HeaderReader<'a> {
         self.read_array::<4>().map(u32::from_le_bytes)
     }
 
-    #[cfg(feature = "encryption")]
     fn read_byte(&mut self) -> Result<u8> {
         if self.pos >= self.range.end {
             return Err(Error::TooShort);
@@ -2728,7 +4347,7 @@ mod tests {
             let mut file = archive.files().next().unwrap().clone();
             file.encrypted = true;
             file.encryption = Some(plain.clone());
-            attach_file_crypto(&mut file, Some(b"password")).unwrap();
+            attach_file_crypto(&mut file, Some(b"password"), &KeyCache::default()).unwrap();
             assert!(file.crypto.is_some());
 
             let mut unsupported = archive.files().next().unwrap().clone();
@@ -2738,7 +4357,7 @@ mod tests {
                 ..plain
             });
             assert!(matches!(
-                attach_file_crypto(&mut unsupported, Some(b"password")),
+                attach_file_crypto(&mut unsupported, Some(b"password"), &KeyCache::default()),
                 Err(Error::UnsupportedFeature {
                     feature: "RAR 5 unknown file encryption version",
                     ..
@@ -2960,6 +4579,52 @@ mod tests {
             assert!(file.file_times.is_none());
             assert!(!file.rewrite_metadata_complete);
         }
+        // RAR 5 file-version records append ";N" to regular member names;
+        // service names stay untouched and the in-memory name no longer matches
+        // the stored header bytes, so rewrites refuse to touch these members.
+        for (flags, version) in [(0u8, 1u8), (0, 2)] {
+            let file = parse(
+                FHEXTRA_VERSION as u8,
+                &[flags, version],
+                false,
+                b"f.txt",
+                None,
+            );
+            assert_eq!(file.name, format!("f.txt;{version}").into_bytes());
+            assert_eq!(file.version, Some(u64::from(version)));
+            assert!(!file.rewrite_metadata_complete);
+        }
+        assert_eq!(
+            parse(FHEXTRA_VERSION as u8, &[0, 1], true, b"CMT", None).name,
+            b"CMT"
+        );
+        // A version of 0 reads as "no version" and gets no suffix.
+        {
+            let file = parse(FHEXTRA_VERSION as u8, &[0, 0], false, b"f.txt", None);
+            assert_eq!(file.name, b"f.txt");
+            assert_eq!(file.version, None);
+            assert!(!file.rewrite_metadata_complete);
+        }
+        // A version record too short to parse (empty, or flags without the
+        // version number) reads as version 0 instead of failing to open.
+        for payload in [vec![], vec![0]] {
+            let file = parse(FHEXTRA_VERSION as u8, &payload, false, b"f.txt", None);
+            assert_eq!(file.name, b"f.txt");
+            assert!(!file.rewrite_metadata_complete);
+        }
+        // A version needing more than one vint byte exercises the flags
+        // offset arithmetic before the version number.
+        {
+            let file = parse(
+                FHEXTRA_VERSION as u8,
+                &[0, 0xd0, 0x0f],
+                false,
+                b"f.txt",
+                None,
+            );
+            assert_eq!(file.name, b"f.txt;2000");
+            assert!(!file.rewrite_metadata_complete);
+        }
         let mut no_extras = original.clone();
         no_extras.block.extra_area_size = None;
         parse_file_extra_area(&[0x80], 0..1, false, &mut no_extras, &control).unwrap();
@@ -3006,7 +4671,7 @@ mod tests {
             assert!(file.rewrite_metadata_complete);
             assert_eq!(
                 file.file_times.unwrap().modified,
-                Some(crate::FileTimestamp::WindowsFiletime(ticks))
+                Some(crate::file_times::RecordTime::WindowsFiletime(ticks))
             );
         }
     }
@@ -3175,6 +4840,69 @@ mod tests {
         ));
         file.verify_hash(&data).unwrap();
         file.verify_integrity(&data).unwrap();
+    }
+
+    #[test]
+    fn winrar_htb_fragments_hash_the_bytes_each_volume_stores() {
+        let parts: [&[u8]; 3] = [
+            include_bytes!("../tests/fixtures/rar50/htb_multivol.part1.rar"),
+            include_bytes!("../tests/fixtures/rar50/htb_multivol.part2.rar"),
+            include_bytes!("../tests/fixtures/rar50/htb_multivol.part3.rar"),
+        ];
+        let mut member = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let archive = Archive::parse(part).unwrap();
+            let file = archive.files().next().unwrap();
+            let stored = file.packed_data(&archive).unwrap();
+            member.extend_from_slice(&stored);
+            assert_eq!(file.data_crc32, None, "volume {}", index + 1);
+            let hash = &file.hash.as_ref().unwrap().data;
+            match file.is_split_after() {
+                true => assert_eq!(hash, &blake2sp::hash(&stored), "volume {}", index + 1),
+                false => assert_eq!(hash, &blake2sp::hash(&member)),
+            }
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_winrar_htb_fragments_hash_their_ciphertext_unkeyed() {
+        // Header-encrypted sets key no fragment; `-p` keys only the final one.
+        let sets: [(&[&[u8]], bool); 2] = [
+            (
+                &[
+                    include_bytes!("../tests/fixtures/rar50/htb_multivol_p.part1.rar"),
+                    include_bytes!("../tests/fixtures/rar50/htb_multivol_p.part2.rar"),
+                    include_bytes!("../tests/fixtures/rar50/htb_multivol_p.part3.rar"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    include_bytes!("../tests/fixtures/rar50/htb_multivol_hp.part1.rar"),
+                    include_bytes!("../tests/fixtures/rar50/htb_multivol_hp.part2.rar"),
+                    include_bytes!("../tests/fixtures/rar50/htb_multivol_hp.part3.rar"),
+                    include_bytes!("../tests/fixtures/rar50/htb_multivol_hp.part4.rar"),
+                ],
+                false,
+            ),
+        ];
+        for (parts, final_keyed) in sets {
+            for (index, part) in parts.iter().enumerate() {
+                let archive = Archive::parse_with_password(part, Some(b"password")).unwrap();
+                let file = archive.files().next().unwrap();
+                assert!(file.encrypted);
+                assert_eq!(file.data_crc32, None, "volume {}", index + 1);
+                if !file.is_split_after() {
+                    assert_eq!(file.uses_hash_mac(), final_keyed);
+                    continue;
+                }
+                assert!(!file.uses_hash_mac(), "volume {}", index + 1);
+                let stored = file.packed_data(&archive).unwrap();
+                let hash = &file.hash.as_ref().unwrap().data;
+                assert_eq!(hash, &blake2sp::hash(&stored), "volume {}", index + 1);
+            }
+        }
     }
 
     #[test]
@@ -3412,7 +5140,11 @@ mod tests {
                     let parsed = parse(&header).unwrap();
                     assert!(
                         matches!(
-                            parse_archive_encryption_header(&parsed, Some(b"pw")),
+                            parse_archive_encryption_header(
+                                &parsed,
+                                Some(b"pw"),
+                                &KeyCache::default()
+                            ),
                             Err(Error::TooShort)
                         ),
                         "flags {flags}, end {end}"
@@ -3420,11 +5152,20 @@ mod tests {
                 }
                 if flags == 0 {
                     let header = image(&body);
-                    parse_archive_encryption_header(&parse(&header).unwrap(), Some(b"pw")).unwrap();
+                    parse_archive_encryption_header(
+                        &parse(&header).unwrap(),
+                        Some(b"pw"),
+                        &KeyCache::default(),
+                    )
+                    .unwrap();
                     body.push(0);
                     let header = image(&body);
                     assert!(matches!(
-                        parse_archive_encryption_header(&parse(&header).unwrap(), Some(b"pw")),
+                        parse_archive_encryption_header(
+                            &parse(&header).unwrap(),
+                            Some(b"pw"),
+                            &KeyCache::default(),
+                        ),
                         Err(Error::InvalidHeader(
                             "RAR 5 archive encryption header has trailing bytes"
                         ))
@@ -3896,7 +5637,9 @@ mod tests {
         };
         assert_eq!(parse(usize::MAX, None).unwrap().blocks, source.blocks);
         let count = operations.load(Ordering::Relaxed);
-        assert!(count > 4);
+        // A seek and a read for the signature, and the same for the window
+        // of read-ahead every header of this small archive falls in.
+        assert!(count >= 4);
         let pre_cancelled = crate::ReadCancellation::new();
         pre_cancelled.cancel();
         assert!(matches!(
@@ -4012,7 +5755,7 @@ mod tests {
         file.encrypted = true;
         file.encryption = None;
         assert!(matches!(
-            attach_file_crypto(&mut file, Some(b"pw")),
+            attach_file_crypto(&mut file, Some(b"pw"), &KeyCache::default()),
             Err(Error::InvalidHeader(
                 "RAR 5 encrypted file is missing encryption record"
             ))
@@ -4026,7 +5769,7 @@ mod tests {
             check_value: Some([0; 12]),
         });
         assert!(matches!(
-            attach_file_crypto(&mut file, Some(b"pw")),
+            attach_file_crypto(&mut file, Some(b"pw"), &KeyCache::default()),
             Err(Error::UnsupportedFeature {
                 feature: "RAR 5 KDF count",
                 ..
@@ -4035,11 +5778,11 @@ mod tests {
         file.encryption.as_mut().unwrap().kdf_count = 0;
         // WinRAR 5.21 and earlier wrote an all-zero password check, which
         // deliberately defers verification to the data checksum.
-        attach_file_crypto(&mut file, Some(b"pw")).unwrap();
+        attach_file_crypto(&mut file, Some(b"pw"), &KeyCache::default()).unwrap();
         let mut bad_check = file.clone();
         bad_check.encryption.as_mut().unwrap().check_value = Some([1; 12]);
         assert!(matches!(
-            attach_file_crypto(&mut bad_check, Some(b"pw")),
+            attach_file_crypto(&mut bad_check, Some(b"pw"), &KeyCache::default()),
             Err(Error::WrongPasswordOrCorruptData)
         ));
     }
@@ -4145,6 +5888,8 @@ mod tests {
             (vec![0], None, None, true),
             (vec![1, 0], Some(0), None, true),
             (vec![1, 127], Some(127), None, true),
+            // A writer reserves the offset's width before it is known.
+            (vec![1, 0x85, 0x80, 0], Some(5), None, true),
             (vec![2, 0x80, 1], None, Some(128), true),
             (vec![3, 12, 34], Some(12), Some(34), true),
             (vec![4], None, None, false),
@@ -4447,7 +6192,7 @@ mod tests {
     #[test]
     fn header_budget_refuses_full_reads_after_plain_and_encrypted_prefixes() {
         use crate::parse_budget::{ParseBudget, PrefixReader};
-        let mut plain = vec![0u8; 16];
+        let mut plain = [0u8; 16];
         plain[4] = 60; // 65 plaintext header bytes, larger than the prefix.
         let mut reader = PrefixReader::new(plain[..14].to_vec());
         let options = crate::ArchiveReadOptions::new().with_max_header_bytes(64);
@@ -4515,6 +6260,18 @@ mod tests {
             read_vint_at(&overlong, 0, overlong.len()),
             Err(Error::InvalidHeader("RAR 5 vint is too long"))
         );
+    }
+
+    #[test]
+    fn read_vint_at_accepts_a_value_padded_wider_than_it_needs() {
+        // A writer can reserve a size field before it knows the size.
+        assert_eq!(
+            read_vint_at(&[0x85, 0x80, 0x80, 0x00], 0, 4).unwrap(),
+            (5, 4)
+        );
+        assert_eq!(read_vint_at(&[0x80, 0x00], 0, 2).unwrap(), (0, 2));
+        let padded = [0x80 | 0x7f, 0x80 | 0x01, 0x80, 0x80, 0x80, 0x00];
+        assert_eq!(read_vint_at(&padded, 0, padded.len()).unwrap(), (255, 6));
     }
 
     #[test]
@@ -4598,6 +6355,9 @@ mod tests {
     #[test]
     fn file_header_name_bytes_preserve_non_utf8_names() {
         let file = FileHeader {
+            cut_short: false,
+            history_lost: false,
+            version: None,
             block: BlockHeader {
                 header_crc: 0,
                 header_size: 0,
@@ -4619,7 +6379,6 @@ mod tests {
             file_times: None,
             times: FileTimes::default(),
             owner: None,
-            version: None,
             data_crc32: None,
             compression_info: 0,
             host_os: 0,
@@ -4646,7 +6405,11 @@ mod tests {
 
     fn build_archive_with_optional_comment(comment: Option<&[u8]>) -> Archive {
         use crate::FeatureSet;
-        let features = FeatureSet::store_only();
+        // The hash record gives the file header an extra area to parse.
+        let features = FeatureSet {
+            blake2sp: true,
+            ..FeatureSet::store_only()
+        };
         let entries = [rar50_entry(b"payload.txt", b"payload bytes")
             .with_attributes(0x20)
             .with_host_os(3)];
@@ -4921,6 +6684,138 @@ fn redirection_preservation_refuses_inconsistent_header_metadata() {
                 Err(Error::InvalidArgument("unsupported redirection metadata"))
             );
             assert!(output.is_empty());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "encryption", feature = "write"))]
+mod open_key_tests {
+    use super::*;
+
+    // One write per member, spliced together, so every member keeps its own salt.
+    fn encrypted(password: &[u8], names: &[&str]) -> Vec<u8> {
+        let single = |name: &str| {
+            let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar50)
+                .store(true)
+                .password(Some(password.to_vec()));
+            builder
+                .add_bytes(name.as_bytes().to_vec(), b"payload".to_vec(), None, None)
+                .unwrap();
+            builder.to_bytes().unwrap()
+        };
+        let span = |bytes: &[u8]| {
+            let archive = Archive::parse(bytes).unwrap();
+            let file = archive.files().next().unwrap();
+            file.block.offset..file.block.data_range.end
+        };
+        let first = single(names[0]);
+        let end = span(&first).end;
+        let mut bytes = first[..end].to_vec();
+        for name in &names[1..] {
+            let part = single(name);
+            bytes.extend_from_slice(&part[span(&part)]);
+        }
+        bytes.extend_from_slice(&first[end..]);
+        bytes
+    }
+
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    mod pool {
+        use super::*;
+
+        fn derivations() -> usize {
+            crate::crypto::rar50::DERIVATIONS.with(std::cell::Cell::get)
+        }
+
+        fn derivations_opening(bytes: &[u8]) -> usize {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let before: usize = pool.broadcast(|_| derivations()).into_iter().sum();
+            let archive = pool
+                .install(|| {
+                    Archive::parse_with_options(
+                        bytes,
+                        crate::ArchiveReadOptions::with_password(b"password"),
+                    )
+                })
+                .unwrap();
+            assert!(archive.files().all(|file| file.crypto.is_some()));
+            pool.broadcast(|_| derivations()).into_iter().sum::<usize>() - before
+        }
+
+        #[test]
+        fn opening_derives_each_distinct_salt_once() {
+            let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+            assert_eq!(derivations_opening(&encrypted(b"password", &names)), 8);
+
+            let single = encrypted(b"password", &["a"]);
+            let archive = Archive::parse(&single).unwrap();
+            let file = archive.files().next().unwrap();
+            let member = &single[file.block.offset..file.block.data_range.end];
+            let mut shared = single[..file.block.data_range.end].to_vec();
+            shared.extend_from_slice(member);
+            shared.extend_from_slice(member);
+            shared.extend_from_slice(&single[file.block.data_range.end..]);
+            assert_eq!(derivations_opening(&shared), 1);
+        }
+
+        #[test]
+        fn opening_leaves_all_but_the_first_key_to_the_pool() {
+            if rayon::current_num_threads() < 2 {
+                return;
+            }
+            // Four salts after the first fill two whole windows, so none runs alone on the caller.
+            let bytes = encrypted(b"password", &["a", "b", "c", "d", "e"]);
+            let on_caller = std::thread::spawn(move || {
+                let before = derivations();
+                Archive::parse_with_options(
+                    &bytes,
+                    crate::ArchiveReadOptions::with_password(b"password").with_threads(2),
+                )
+                .unwrap();
+                derivations() - before
+            })
+            .join()
+            .unwrap();
+            assert_eq!(on_caller, 1);
+        }
+    }
+
+    #[test]
+    fn a_wrong_password_reports_the_first_failing_member_in_archive_order() {
+        let right_bytes = encrypted(b"password", &["a"]);
+        let right = Archive::parse(&right_bytes).unwrap();
+        let wrong_bytes = encrypted(b"other", &["b", "c", "d", "e"]);
+        let wrong = Archive::parse(&wrong_bytes).unwrap();
+        let span = |file: &FileHeader| file.block.offset..file.block.data_range.end;
+        let first = right.files().next().unwrap();
+        let mut bytes = right_bytes[..span(first).end].to_vec();
+        let first_wrong = bytes.len();
+        for file in wrong.files() {
+            bytes.extend_from_slice(&wrong_bytes[span(file)]);
+        }
+        let end = wrong.blocks.last().unwrap();
+        let Block::End(end) = end else {
+            panic!("expected end block")
+        };
+        bytes.extend_from_slice(&wrong_bytes[end.block.offset..]);
+
+        let error = Archive::parse_with_options(
+            &bytes,
+            crate::ArchiveReadOptions::with_password(b"password"),
+        )
+        .unwrap_err();
+        match error {
+            Error::AtArchiveOffset { offset, source } => {
+                assert_eq!(offset, first_wrong);
+                assert!(matches!(*source, Error::WrongPasswordOrCorruptData));
+            }
+            other => panic!("unexpected error {other:?}"),
         }
     }
 }

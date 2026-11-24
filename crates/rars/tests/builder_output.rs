@@ -59,9 +59,9 @@ fn legacy_volumes_accept_regular_unix_mode_files() {
         ArchiveVersion::Rar29,
         ArchiveVersion::Rar40,
     ] {
-        let mut builder = Builder::new(version).store(true).volume_size(Some(64));
+        let mut builder = Builder::new(version).store(true).volume_size(Some(512));
         builder
-            .add_bytes(b"file".to_vec(), vec![42; 128], None, Some(0o100640))
+            .add_bytes(b"file".to_vec(), vec![42; 2048], None, Some(0o100640))
             .unwrap();
         let volumes = builder.build_volumes(None).unwrap();
         assert!(volumes.len() > 1, "{version:?}");
@@ -182,6 +182,7 @@ fn resource_aware_byte_output_matches_the_standard_builder_path() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn header_encryption_uses_a_shared_entry_password_without_a_builder_default() {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -207,6 +208,7 @@ fn header_encryption_uses_a_shared_entry_password_without_a_builder_default() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn missing_header_password_fails_before_reading_a_source() {
     let mut builder = Builder::new(ArchiveVersion::Rar50)
         .store(true)
@@ -388,7 +390,8 @@ fn volume_builder_rejects_unsupported_settings_before_opening_sources() {
         ))
     ));
 
-    let mut multiple = Builder::new(ArchiveVersion::Rar20)
+    // The RAR 1.3 writer splits one packed payload; later formats take any number.
+    let mut multiple = Builder::new(ArchiveVersion::Rar14)
         .store(true)
         .volume_size(Some(1024));
     for name in [b"first".as_slice(), b"second".as_slice()] {
@@ -401,6 +404,31 @@ fn volume_builder_rejects_unsupported_settings_before_opening_sources() {
         Err(rars::Error::InvalidArgument(
             "legacy volumes support one input"
         ))
+    ));
+    let mut multiple = Builder::new(ArchiveVersion::Rar20)
+        .store(true)
+        .volume_size(Some(1024));
+    for name in [b"first".as_slice(), b"second".as_slice()] {
+        multiple
+            .add_bytes(name.to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+    }
+    assert_eq!(multiple.build_volumes(None).unwrap().len(), 1);
+
+    // A RAR 1.3 set has nowhere to put an archive comment.
+    let mut commented = Builder::new(ArchiveVersion::Rar14)
+        .store(true)
+        .comment(Some(b"comment".to_vec()))
+        .volume_size(Some(1024));
+    commented
+        .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+        .unwrap();
+    assert!(matches!(
+        commented.build_volumes(None),
+        Err(rars::Error::UnsupportedWriterOption {
+            option: rars::WriterOption::ArchiveComment,
+            ..
+        })
     ));
 }
 
@@ -423,11 +451,19 @@ fn legacy_builder_rejects_modern_streaming_outputs_before_creating_files() {
             ..
         })
     ));
+    // A legacy set streams to a sink too, but only as a volume set.
     let mut sink = rars::rar50::CollectedVolumes::new();
     assert!(matches!(
         builder.write_volumes_to(&mut sink, &resources, None),
+        Err(rars::Error::InvalidArgument("volume_size is required"))
+    ));
+    assert!(sink.take().is_empty());
+    let quota = resources.clone().with_max_memory_bytes(1024);
+    let builder = builder.volume_size(Some(1024));
+    assert!(matches!(
+        builder.write_volumes_to(&mut sink, &quota, None),
         Err(rars::Error::UnsupportedFamilyFeature {
-            feature: "streaming managed volume output",
+            feature: "managed writer memory policy",
             ..
         })
     ));

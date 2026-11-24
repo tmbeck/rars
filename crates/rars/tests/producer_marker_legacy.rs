@@ -1,14 +1,49 @@
 #![cfg(feature = "write")]
 
-use rars::rar15_40::{Archive, Block, NewSubKind};
+#[path = "support/volume_size.rs"]
+mod volume_size;
+use rars::rar15_40::{Archive, Block, NewSubHeader, NewSubKind};
 use rars::{ArchiveReader, ArchiveVersion, Builder};
 
 const DATA: &[u8] = concat!("rars/", env!("CARGO_PKG_VERSION"), "\nmarker-schema=1\n").as_bytes();
 
 fn marker(archive: &Archive) {
-    let index = usize::from(matches!(archive.blocks.first(), Some(Block::Comment(_))));
-    let Block::NewSub(sub) = &archive.blocks[index] else {
-        panic!("producer must follow any old-style comment and precede files");
+    let index = usize::from(matches!(
+        archive.blocks.first(),
+        Some(Block::Comment(_))
+            | Some(Block::NewSub(NewSubHeader {
+                kind: NewSubKind::ArchiveComment,
+                ..
+            }))
+    ));
+    assert!(
+        matches!(&archive.blocks[index], Block::NewSub(sub) if sub.file.name == b"RARS"),
+        "producer must follow any leading comment and precede files"
+    );
+    check_marker(archive, index);
+}
+
+/// Later volumes start with their split member, as RAR writes them, and carry
+/// the producer after it.
+fn volume_marker(archive: &Archive, index: usize) {
+    if index == 0 {
+        return marker(archive);
+    }
+    assert!(matches!(&archive.blocks[0], Block::File(_)));
+    let at = archive
+        .blocks
+        .iter()
+        .position(|block| matches!(block, Block::NewSub(sub) if sub.file.name == b"RARS"))
+        .expect("every volume has a producer record");
+    assert!(archive.blocks[at..]
+        .iter()
+        .all(|block| !matches!(block, Block::File(_))));
+    check_marker(archive, at);
+}
+
+fn check_marker(archive: &Archive, at: usize) {
+    let Block::NewSub(sub) = &archive.blocks[at] else {
+        unreachable!("checked by the caller");
     };
     assert_eq!(sub.file.name, b"RARS");
     assert_eq!(sub.file.block.flags, 0xc000);
@@ -104,9 +139,12 @@ fn legacy_producer_preserves_members_comments_and_format_requirement() {
                             parsed.new_subs().next().unwrap().file.unp_ver,
                             expected_unp_ver
                         );
-                        assert!(!parsed
-                            .new_subs()
-                            .any(|sub| sub.kind == NewSubKind::ArchiveComment));
+                        assert_eq!(
+                            parsed
+                                .new_subs()
+                                .any(|sub| sub.kind == NewSubKind::ArchiveComment),
+                            version == ArchiveVersion::Rar29 && comment.is_some()
+                        );
                     }
                 }
             }
@@ -124,14 +162,17 @@ fn each_legacy_volume_has_a_producer() {
         ArchiveVersion::Rar40,
     ] {
         for store in [false, true] {
-            let mut builder = Builder::new(version).store(store).volume_size(Some(16));
+            let mut builder = Builder::new(version).store(store);
             builder
                 .add_bytes(b"file".to_vec(), (0..128).collect(), None, None)
                 .unwrap();
-            let volumes = builder.build_volumes(None).unwrap();
+            let volumes = volume_size::sized_for_payload(16, |size| {
+                builder.clone().volume_size(Some(size)).build_volumes(None)
+            })
+            .unwrap();
             assert!(volumes.len() > 1);
-            for volume in volumes {
-                marker(&Archive::parse(&volume).unwrap());
+            for (index, volume) in volumes.iter().enumerate() {
+                volume_marker(&Archive::parse(volume).unwrap(), index);
             }
         }
     }
@@ -141,13 +182,18 @@ fn each_legacy_volume_has_a_producer() {
 #[test]
 fn encrypted_legacy_headers_leave_only_producer_payload_public() {
     for version in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
-        let mut builder = Builder::new(version)
-            .store(true)
-            .password(Some(b"secret".to_vec()))
-            .header_encryption(true);
-        builder
-            .add_bytes(b"private-name".to_vec(), (0..49).collect(), None, None)
-            .unwrap();
+        let builder_of = |data: Vec<u8>| {
+            let mut builder = Builder::new(version)
+                .store(true)
+                .password(Some(b"secret".to_vec()))
+                .header_encryption(true);
+            builder
+                .add_bytes(b"private-name".to_vec(), data, None, None)
+                .unwrap();
+            builder
+        };
+        let builder = builder_of((0..49).collect());
+        let probe = builder_of(vec![0]);
         let bytes = builder.to_bytes().unwrap();
         assert!(bytes.windows(DATA.len()).any(|part| part == DATA));
         assert!(!bytes
@@ -158,8 +204,19 @@ fn encrypted_legacy_headers_leave_only_producer_payload_public() {
         assert!(rars::Archive::Rar15To40(raw)
             .preserving_builder(Some(b"secret"))
             .is_ok());
-        for volume in builder.volume_size(Some(16)).build_volumes(None).unwrap() {
-            marker(&Archive::parse_with_password(&volume, Some(b"secret")).unwrap());
+        for (index, volume) in volume_size::sized_for_payload_probed(
+            16,
+            |size| probe.clone().volume_size(Some(size)).build_volumes(None),
+            |size| builder.clone().volume_size(Some(size)).build_volumes(None),
+        )
+        .unwrap()
+        .iter()
+        .enumerate()
+        {
+            volume_marker(
+                &Archive::parse_with_password(volume, Some(b"secret")).unwrap(),
+                index,
+            );
         }
     }
 }

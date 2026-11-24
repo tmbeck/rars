@@ -9,6 +9,7 @@ A Rust implementation of RAR.
   * 📜 [npm](https://www.npmjs.com/package/@bitplane/rars)
 * 🐱 [source](https://github.com/bitplane/rars)
   * 📃 [spec](https://github.com/bitplane/rar-research)
+  * 📏 [writer limits](https://github.com/bitplane/rars/blob/master/docs/writer-limits.md)
 
 `rars` is free software for compression, decompression and recovery of RAR
 archives. It supports all the archive types I could find - from the early `RE~^`
@@ -17,9 +18,9 @@ library, a CLI, Python and TypeScript bindings.
 
 It started as an
 [agentic development experiment](https://bitplane.net/log/2026/05/rars/), and
-has since matured as it gained some users. It's still a bit slower than WinRAR,
-uses more memory and has slightly worse compression. It could use more testing
-at volume, too. Other than that it's in pretty good shape.
+has since matured as it gained some users. It compresses slower than WinRAR in
+the general case, but is faster to unpack. It could use more testing at volume,
+too. Other than that it's in pretty good shape.
 
 Volume coverage, ordering rules, feature combinations, and deliberate writer
 refusals are summarized in the [volume capability matrix](VOLUME_CAPABILITY_MATRIX.md).
@@ -40,5 +41,10 @@ rars x archive.rar out/
 rars a --format rar29 --solid archive.rar files...
 rars a --format rar70 --volume-size 10m archive.part1.rar files...
 ```
+
+For programs that run the `unrar` command, rars-cli also installs `unrars`,
+which takes unrar's commands, switches and exit codes. For programs that link
+against libunrar, bgermann's [unrars](https://crates.io/crates/unrars) crate
+wraps rars in the same C ABI.
 
 Licensed under the [Apache License, Version 2.0](COPYING).

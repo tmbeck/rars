@@ -5,15 +5,86 @@ use crate::codec::rar50::EncodeOptions;
 use crate::streaming::preparation::Records;
 use crate::{Result, WriterResources};
 
+/// How much of a run one filter search covers when a member is too large to
+/// search whole. Larger dictionaries make longer runs, and this keeps each
+/// search inside the one-thread default budget at every level.
+pub(super) const FILTER_SEARCH_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(test)]
+std::thread_local! {
+    static FILTER_SEARCH_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(FILTER_SEARCH_BYTES) };
+}
+
+/// [`FILTER_SEARCH_BYTES`], or what a test lowered it to on this thread, so a
+/// member crosses it without coding 4 MiB in a debug build.
+pub(super) fn filter_search_bytes() -> usize {
+    #[cfg(test)]
+    {
+        FILTER_SEARCH_HERE.get()
+    }
+    #[cfg(not(test))]
+    {
+        FILTER_SEARCH_BYTES
+    }
+}
+
+/// Runs `run` with filter searches covering at most `bytes`, on this thread
+/// and on the workers of the pool it runs in.
+#[cfg(test)]
+pub(super) fn with_filter_search_bytes<T: Send>(bytes: usize, run: impl FnOnce() -> T + Send) -> T {
+    let was = FILTER_SEARCH_HERE.replace(bytes);
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    let result = rayon::ThreadPoolBuilder::new()
+        .num_threads(rayon::current_num_threads())
+        .start_handler(move |_| FILTER_SEARCH_HERE.set(bytes))
+        .build()
+        .unwrap()
+        .install(run);
+    #[cfg(any(
+        not(feature = "parallel"),
+        all(target_arch = "wasm32", target_os = "unknown")
+    ))]
+    let result = run();
+    FILTER_SEARCH_HERE.set(was);
+    result
+}
+
+/// The most one filter search covers: a run, or a piece of one.
+fn search_piece(settings: &CompressPlan) -> u64 {
+    super::compress::run_size(settings).min(filter_search_bytes()) as u64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FallbackReason {
-    AutomaticFilterWorkspace { required: u64, limit: u64 },
+    AutomaticFilterWorkspace {
+        required: u64,
+        limit: u64,
+    },
+    /// The requested filter is applied to each run instead of the member.
+    ExplicitFilterWorkspace {
+        required: u64,
+        limit: u64,
+    },
+    /// The member goes out as it is packed, which only runs can do.
+    InPlace,
+    /// The member fits whole but codes the same in runs, which run in
+    /// parallel where a whole member runs on one thread: see
+    /// [`codes_alike_in_runs`].
+    LazyRuns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Execution {
     WholeMember,
-    Blocks { fallback: FallbackReason },
+    /// `run_filters` when each run's filter search fits the budget too, and
+    /// always for an explicit filter, which each run applies without a search.
+    Blocks {
+        fallback: FallbackReason,
+        run_filters: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -21,11 +92,21 @@ pub(super) struct MemberPlan {
     pub(super) execution: Execution,
     /// Whole-member workspace or one streaming job's workspace, never both.
     pub(super) workspace: u64,
+    /// What one of its block jobs is admitted for: see [`block_admission`].
+    /// A whole member is admitted for its `workspace`.
+    pub(super) admission: u64,
 }
 
 pub(super) enum ExecutionPlan {
     Stored,
-    Blocks { workspace: u64 },
+    /// `run_filters` when the members share one solid window and each run's
+    /// filter search fits the budget beside it.
+    Blocks {
+        workspace: u64,
+        /// What each job is admitted for: see [`block_admission`].
+        admission: u64,
+        run_filters: bool,
+    },
     IndependentMembers(Records<MemberPlan>),
 }
 
@@ -44,7 +125,9 @@ impl ExecutionPlan {
         sizes: impl ExactSizeIterator<Item = u64>,
         resources: &WriterResources,
     ) -> Result<Self> {
-        let limit = resources.memory_limit();
+        // Output follows from these decisions, so they use the budget for one
+        // job, which a thread count never changes.
+        let limit = resources.planning_memory_limit();
         // Select the requested mode before estimating its active workspace.
         if settings.method == 0 {
             return Ok(Self::Stored);
@@ -52,8 +135,27 @@ impl ExecutionPlan {
         let whole_members = !settings.solid
             && (settings.filter_policy != FilterPolicy::None || settings.candidates.len() > 1);
         if !whole_members {
+            // A solid job's window can span members; an independent one cannot.
+            let largest = if settings.solid {
+                sizes.fold(0u64, u64::saturating_add)
+            } else {
+                sizes.max().unwrap_or(0)
+            };
+            let workspace = streaming_workspace(settings, true, largest);
+            // A solid chain cannot search a member whole: its members code
+            // against each other. It searches each run on its own instead, as
+            // a member too large to search whole does, when that fits.
+            let search = whole_member_workspace(largest.min(search_piece(settings)), settings);
+            let run_filters =
+                settings.solid && settings.filter_policy == FilterPolicy::Auto && search <= limit;
             return Ok(Self::Blocks {
-                workspace: streaming_workspace(settings, true),
+                workspace: if run_filters {
+                    workspace.max(search)
+                } else {
+                    workspace
+                },
+                admission: block_admission(settings, true, largest, run_filters),
+                run_filters,
             });
         }
         Ok(Self::IndependentMembers(Records::collect(
@@ -63,28 +165,61 @@ impl ExecutionPlan {
                 } else {
                     whole_member_workspace(size, settings)
                 };
-                Ok(
-                    if required <= limit || settings.filter_policy != FilterPolicy::Auto {
-                        MemberPlan {
-                            execution: Execution::WholeMember,
-                            workspace: required,
-                        }
-                    } else {
-                        MemberPlan {
-                            execution: Execution::Blocks {
-                                fallback: FallbackReason::AutomaticFilterWorkspace {
-                                    required,
-                                    limit,
-                                },
-                            },
-                            // Automatic fallback uses only the base encoder candidate.
-                            workspace: streaming_workspace(settings, false),
-                        }
-                    },
-                )
+                // A run's search is a piece of the member's, so it fits too.
+                if required <= limit && codes_alike_in_runs(settings, size) {
+                    return Ok(MemberPlan::in_runs(
+                        settings,
+                        size,
+                        FallbackReason::LazyRuns,
+                        limit,
+                    ));
+                }
+                let fallback = match &settings.filter_policy {
+                    _ if required <= limit => None,
+                    FilterPolicy::Auto => {
+                        Some(FallbackReason::AutomaticFilterWorkspace { required, limit })
+                    }
+                    // A range the member cannot hold is left to fail as it
+                    // would whole.
+                    FilterPolicy::Explicit(spec) if spec_fits(spec, size) => {
+                        Some(FallbackReason::ExplicitFilterWorkspace { required, limit })
+                    }
+                    _ => None,
+                };
+                let Some(fallback) = fallback else {
+                    return Ok(MemberPlan {
+                        execution: Execution::WholeMember,
+                        workspace: required,
+                        admission: required,
+                    });
+                };
+                Ok(MemberPlan::in_runs(settings, size, fallback, limit))
             }),
             resources,
         )?))
+    }
+
+    /// Coded whole, an explicit-filter member could not go out as it is packed.
+    pub(super) fn in_place(
+        &mut self,
+        settings: &CompressPlan,
+        member: usize,
+        size: u64,
+        resources: &WriterResources,
+    ) {
+        let (Self::IndependentMembers(members), FilterPolicy::Explicit(spec)) =
+            (self, &settings.filter_policy)
+        else {
+            return;
+        };
+        if members[member].execution == Execution::WholeMember && spec_fits(spec, size) {
+            members[member] = MemberPlan::in_runs(
+                settings,
+                size,
+                FallbackReason::InPlace,
+                resources.planning_memory_limit(),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -96,7 +231,66 @@ impl ExecutionPlan {
     }
 }
 
-fn streaming_workspace(settings: &CompressPlan, include_candidates: bool) -> u64 {
+impl MemberPlan {
+    fn in_runs(settings: &CompressPlan, size: u64, fallback: FallbackReason, limit: u64) -> Self {
+        let blocks = streaming_workspace(settings, false, size);
+        // Fallback uses only the base encoder candidate. Automatic filters
+        // search each run as if it were a member of its own when that fits; an
+        // explicit filter is coded the same way, without the search, so it is
+        // charged the same.
+        let search = whole_member_workspace(size.min(search_piece(settings)), settings);
+        let run_filters =
+            search <= limit || matches!(settings.filter_policy, FilterPolicy::Explicit(_));
+        Self {
+            execution: Execution::Blocks {
+                fallback,
+                run_filters,
+            },
+            workspace: if run_filters {
+                blocks.max(search)
+            } else {
+                blocks
+            },
+            admission: block_admission(settings, false, size, run_filters),
+        }
+    }
+}
+
+/// Whether a member that fits whole packs to the same bytes run by run, so
+/// it can take the runs.
+///
+/// The whole path parses the member with one finder on one thread, so a
+/// 32 MiB tar took the same time at 22 threads as at one (#545). The runs
+/// path parses each run against a finder seeded from the dictionary before
+/// it, and runs as many runs at once as there are threads.
+///
+/// The two agree when the parse is the lazy one, which walks hash chains on
+/// both paths, and the member is longer than one filter search, which the
+/// whole path then makes a piece at a time on the grid the runs are searched
+/// on ([`super::filter_policy`]'s `choose_owned_filter`). One difference
+/// is left: a member mostly of text is judged so whole and left unsearched,
+/// where each of its runs is judged by its own samples, so a run of code
+/// inside it is searched.
+///
+/// The shortest-path parse searches a tree on one path and can walk chains
+/// over a member's short last run on the other, so its members stay whole.
+/// A member trying several encoder settings needs them whole, and an
+/// explicit filter is applied over the whole member at once.
+fn codes_alike_in_runs(settings: &CompressPlan, size: u64) -> bool {
+    settings.filter_policy == FilterPolicy::Auto
+        && !settings.encode_options.optimal_parse
+        && matches!(&settings.candidates[..], [only] if !only.optimal_parse)
+        && size > filter_search_bytes() as u64
+}
+
+fn spec_fits(spec: &crate::FilterSpec, size: u64) -> bool {
+    spec.range
+        .as_ref()
+        .is_none_or(|range| range.start < range.end && range.end as u64 <= size)
+}
+
+/// A job never holds more than its input, so small members are not charged a 1 MiB block.
+fn streaming_workspace(settings: &CompressPlan, include_candidates: bool, input: u64) -> u64 {
     let optimal = settings.encode_options.optimal_parse
         || (include_candidates
             && settings
@@ -105,9 +299,81 @@ fn streaming_workspace(settings: &CompressPlan, include_candidates: bool) -> u64
                 .any(|options| options.optimal_parse));
     super::streaming_lz_workspace(
         settings.dictionary_size,
-        crate::codec::rar50::MAX_LZ_BLOCK_SIZE,
+        input.min(crate::codec::rar50::MAX_LZ_BLOCK_SIZE as u64) as usize,
         optimal,
     )
+}
+
+/// What one block job is admitted for when the writer decides how many run at
+/// once: the budget divided by this, up to the thread count. Unlike the
+/// planning charges above, it decides nothing about the output, so it can
+/// follow what a job holds rather than what a member would hold coded whole.
+///
+/// A job's peak is the larger of its two phases, plus what the coordinator
+/// keeps for it through both:
+///
+/// - **Coding the run.** The streaming charge, which #407 measured job by job:
+///   finder links over the window, the window itself and up to a block's
+///   worth of match runs, worst on noise of two to four symbols.
+/// - **Searching its filters.** One search at a time per job, over a piece of
+///   at most [`FILTER_SEARCH_BYTES`] coded without history: the same parts
+///   over the piece, plus its filtered copy and the packed finalists. The
+///   planning charge prices this search as a whole member, with the tree's
+///   coefficients and four copies of the piece, which is why a filtered job
+///   was charged 247 MiB at a 4 MiB dictionary while peaking near 130.
+/// - **Held by the coordinator.** The member's history kept for its next run,
+///   and the run's bytes while its filters are searched. The planning charge
+///   leaves these out, and at 16 MiB they took a single job past it.
+///
+/// Live allocation peaks in MiB, counted by a global allocator over a whole
+/// write at one thread, where each wave holds one job, on members two and a
+/// half runs long:
+///
+/// ```text
+/// input                level 3, 4 MiB   level 4, 8 MiB   level 5, 16 MiB
+/// text                       55.5                            188.1
+/// shared libraries           57.3                            221.2
+/// random                     54.2                            198.2
+/// all zeros                  68.7                            200.7
+/// eight-symbol noise         57.2                            200.9
+/// four-symbol noise         128.3                            260.3
+/// two-symbol noise          130.9            174.9           263.0
+/// three-symbol noise        133.7            178.4           268.2
+/// filter search alone       133.4            143.3           167.3
+/// charged here           159 (151 unfiltered)  195           283
+/// planning charge        247 (143 unfiltered)  247 (179)     251
+/// ```
+///
+/// Several jobs of one member share a window, so a wave of them peaks below
+/// as many lone jobs: at four threads, two-symbol noise peaked at 117.8 MiB a
+/// job at level 3, and 225.7 at level 5. A wave still reserves this for every
+/// job it could hold.
+///
+/// At level 5 this is above the planning charge. One thread's default budget,
+/// 256 MiB, is below it, so a lone job is given the whole budget there, and
+/// on noise peaks past it as it did before. What glibc keeps after a free is
+/// not counted here, as in the other charges.
+pub(super) fn block_admission(
+    settings: &CompressPlan,
+    include_candidates: bool,
+    input: u64,
+    run_filters: bool,
+) -> u64 {
+    let code = streaming_workspace(settings, include_candidates, input);
+    let search = if run_filters {
+        let piece = input.min(search_piece(settings));
+        super::streaming_lz_workspace(
+            piece,
+            piece.min(crate::codec::rar50::MAX_LZ_BLOCK_SIZE as u64) as usize,
+            settings.encode_options.optimal_parse,
+        )
+        .saturating_add(piece.saturating_mul(2))
+    } else {
+        0
+    };
+    let history = (settings.encode_options.max_match_distance as u64).min(input);
+    let run = (super::compress::run_size(settings) as u64).min(input);
+    code.max(search).saturating_add(history).saturating_add(run)
 }
 
 #[derive(Debug)]
@@ -121,10 +387,14 @@ pub(super) struct CompressPlan {
     /// The RAR 5 compression method. Method zero means the members are stored
     /// verbatim, so nothing is compressed at all.
     pub(super) method: u8,
-    /// Filters and multi-candidate encoding both need the whole member at
-    /// once, so they only run for members that fit the memory budget.
+    /// Multi-candidate encoding needs the whole member at once. Automatic
+    /// filters search the whole member when it fits the memory budget, and
+    /// each run of it when it does not.
     pub(super) filter_policy: FilterPolicy,
     pub(super) candidates: Records<EncodeOptions>,
+    /// Hash members with BLAKE2sp as well as CRC32, for an archive that
+    /// stores the hash.
+    pub(super) blake2sp: bool,
 }
 
 /// Working memory a member needs to be filtered as a whole: the member, the
@@ -146,9 +416,11 @@ pub(super) fn whole_member_workspace(input_size: u64, plan: &CompressPlan) -> u6
     let block = input_size.min(crate::codec::rar50::MAX_LZ_BLOCK_SIZE as u64) as usize;
     // Input, transformed input and competing packed outputs stay live alongside
     // the finder and the per-block token/parse workspace, not instead of them.
-    input_size
-        .saturating_mul(4)
-        .saturating_add(super::streaming_lz_workspace(reach, block, optimal))
+    input_size.saturating_mul(4).saturating_add(if optimal {
+        super::tree_lz_workspace(reach, block)
+    } else {
+        super::streaming_lz_workspace(reach, block, false)
+    })
 }
 
 #[cfg(test)]
@@ -166,6 +438,7 @@ mod tests {
             method: 1,
             filter_policy: FilterPolicy::Auto,
             candidates: vec![encode_options].into(),
+            blake2sp: true,
         }
     }
 
@@ -184,28 +457,159 @@ mod tests {
                     required,
                     limit: required - 1
                 },
+                run_filters: true,
             }
         );
-        assert!(below.members()[0].workspace < required);
+        // Charged for one run's filter search, which is smaller than the member.
+        let search = whole_member_workspace(search_piece(&settings), &settings);
+        assert_eq!(below.members()[0].workspace, search);
+        assert!(search < required);
+
+        // A member no longer than one search cannot search a part of itself.
+        let size = search_piece(&settings);
+        let required = whole_member_workspace(size, &settings);
+        let below = ExecutionPlan::new(&settings, [size].into_iter(), required - 1);
+        assert!(matches!(
+            below.members()[0].execution,
+            Execution::Blocks {
+                run_filters: false,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn explicit_filters_and_candidate_trials_cannot_silently_fall_back() {
+    fn a_lazy_member_longer_than_one_search_takes_its_runs() {
+        let settings = settings();
+        assert!(!settings.encode_options.optimal_parse);
+        let search = filter_search_bytes() as u64;
+        let long = ExecutionPlan::new(&settings, [search + 1].into_iter(), u64::MAX);
+        assert_eq!(
+            long.members()[0].execution,
+            Execution::Blocks {
+                fallback: FallbackReason::LazyRuns,
+                run_filters: true,
+            }
+        );
+        // One search long, the whole member is searched as one piece, which
+        // its runs are not.
+        let short = ExecutionPlan::new(&settings, [search].into_iter(), u64::MAX);
+        assert_eq!(short.members()[0].execution, Execution::WholeMember);
+        // The shortest-path parse searches a tree whole and can walk chains
+        // over the last run, so it stays whole.
+        let mut optimal = settings.clone();
+        optimal.encode_options = optimal.encode_options.with_optimal_parse(true);
+        optimal.candidates = vec![optimal.encode_options].into();
+        let optimal = ExecutionPlan::new(&optimal, [search + 1].into_iter(), u64::MAX);
+        assert_eq!(optimal.members()[0].execution, Execution::WholeMember);
+    }
+
+    #[test]
+    fn explicit_filters_fall_back_to_filtered_runs() {
         let mut settings = settings();
-        settings.filter_policy =
-            FilterPolicy::Explicit(crate::FilterSpec::whole(crate::FilterKind::Delta {
-                channels: 1,
-            }));
-        for filter in [settings.filter_policy.clone(), FilterPolicy::None] {
-            settings.filter_policy = filter;
-            settings
-                .candidates
-                .push_growing(settings.encode_options)
-                .unwrap();
-            let execution = ExecutionPlan::new(&settings, [16].into_iter(), 1);
-            assert_eq!(execution.members()[0].execution, Execution::WholeMember);
-            assert!(execution.members()[0].workspace > 1);
+        let delta = crate::FilterKind::Delta { channels: 1 };
+        settings.filter_policy = FilterPolicy::Explicit(crate::FilterSpec::whole(delta));
+        let size = 2 * search_piece(&settings);
+        let required = whole_member_workspace(size, &settings);
+        let at_limit = ExecutionPlan::new(&settings, [size].into_iter(), required);
+        assert_eq!(at_limit.members()[0].execution, Execution::WholeMember);
+        // Even when a run's search would not fit, the filter is still applied.
+        for limit in [required - 1, 1] {
+            let below = ExecutionPlan::new(&settings, [size].into_iter(), limit);
+            assert_eq!(
+                below.members()[0].execution,
+                Execution::Blocks {
+                    fallback: FallbackReason::ExplicitFilterWorkspace { required, limit },
+                    run_filters: true,
+                }
+            );
         }
+        // A range past the member's end fails whole, as it always has.
+        settings.filter_policy =
+            FilterPolicy::Explicit(crate::FilterSpec::range(delta, 0..size as usize + 1));
+        let past = ExecutionPlan::new(&settings, [size].into_iter(), 1);
+        assert_eq!(past.members()[0].execution, Execution::WholeMember);
+    }
+
+    #[test]
+    fn candidate_trials_cannot_silently_fall_back() {
+        let mut settings = settings();
+        settings.filter_policy = FilterPolicy::None;
+        settings
+            .candidates
+            .push_growing(settings.encode_options)
+            .unwrap();
+        let execution = ExecutionPlan::new(&settings, [16].into_iter(), 1);
+        assert_eq!(execution.members()[0].execution, Execution::WholeMember);
+        assert!(execution.members()[0].workspace > 1);
+    }
+
+    #[test]
+    fn streaming_blocks_are_charged_for_the_input_not_a_full_block() {
+        let mut settings = settings();
+        settings.filter_policy = FilterPolicy::None;
+        settings.encode_options = settings.encode_options.with_optimal_parse(true);
+        settings.candidates = vec![settings.encode_options].into();
+        let member = 160 * 1024;
+        let charge = |input: u64| {
+            super::super::streaming_lz_workspace(settings.dictionary_size, input as usize, true)
+        };
+        let full = charge(crate::codec::rar50::MAX_LZ_BLOCK_SIZE as u64);
+        for (solid, expected) in [(false, charge(member)), (true, charge(2 * member))] {
+            settings.solid = solid;
+            let plan = ExecutionPlan::new(&settings, [member, member].into_iter(), u64::MAX);
+            assert!(
+                matches!(plan, ExecutionPlan::Blocks { workspace, .. } if workspace == expected)
+            );
+            assert!(expected < full);
+        }
+        settings.solid = false;
+        let large = ExecutionPlan::new(&settings, [16 * 1024 * 1024].into_iter(), u64::MAX);
+        assert!(matches!(large, ExecutionPlan::Blocks { workspace, .. } if workspace == full));
+    }
+
+    #[test]
+    fn a_solid_chain_searches_each_run_when_the_search_fits() {
+        let mut settings = settings();
+        settings.solid = true;
+        let sizes = || [3 * 1024 * 1024u64, 5 * 1024 * 1024].into_iter();
+        let streaming = streaming_workspace(&settings, true, 8 * 1024 * 1024);
+        let search = whole_member_workspace(search_piece(&settings), &settings);
+        assert!(search > streaming);
+
+        // The search is charged beside the chain, and decides nothing about
+        // the output when it does not fit.
+        let roomy = ExecutionPlan::new(&settings, sizes(), search);
+        assert!(matches!(
+            roomy,
+            ExecutionPlan::Blocks { workspace, run_filters: true, .. } if workspace == search
+        ));
+        let tight = ExecutionPlan::new(&settings, sizes(), search - 1);
+        assert!(matches!(
+            tight,
+            ExecutionPlan::Blocks { workspace, run_filters: false, .. } if workspace == streaming
+        ));
+
+        // Only the automatic policy searches. A chain has nowhere to put a
+        // filter named for the whole archive, and none was asked for here.
+        settings.filter_policy = FilterPolicy::None;
+        let unfiltered = ExecutionPlan::new(&settings, sizes(), u64::MAX);
+        assert!(matches!(
+            unfiltered,
+            ExecutionPlan::Blocks { workspace, run_filters: false, .. } if workspace == streaming
+        ));
+
+        // Members that do not share a window are planned one by one, and
+        // never as a chain.
+        settings.solid = false;
+        let apart = ExecutionPlan::new(&settings, sizes(), u64::MAX);
+        assert!(matches!(
+            apart,
+            ExecutionPlan::Blocks {
+                run_filters: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -220,7 +624,50 @@ mod tests {
         settings.method = 1;
         settings.solid = true;
         let solid = ExecutionPlan::new(&settings, [16, u64::MAX].into_iter(), u64::MAX);
-        assert!(matches!(solid, ExecutionPlan::Blocks { workspace } if workspace > 0));
+        assert!(matches!(solid, ExecutionPlan::Blocks { workspace, .. } if workspace > 0));
+    }
+
+    /// #315's acceptance: with automatic filters at level 3, the default
+    /// budget admits a job per thread at every thread count, where the
+    /// planning charge admitted 5 of 8 and 21 of 32.
+    #[test]
+    fn filtered_jobs_fill_every_thread_of_the_default_budget() {
+        use crate::streaming::{DEFAULT_WRITER_MEMORY_LIMIT, DEFAULT_WRITER_MEMORY_PER_THREAD};
+        let dictionary = 4 * 1024 * 1024;
+        let options =
+            super::super::filter_policy::encode_options_for_level(Some(3), dictionary).unwrap();
+        let settings = CompressPlan {
+            encode_options: options,
+            dictionary_size: dictionary,
+            candidates: vec![options].into(),
+            blake2sp: true,
+            ..settings()
+        };
+        let size = 256 * 1024 * 1024;
+        for threads in 1..=32u64 {
+            let budget =
+                DEFAULT_WRITER_MEMORY_LIMIT + (threads - 1) * DEFAULT_WRITER_MEMORY_PER_THREAD;
+            let resources = WriterResources::default().with_memory_limit(budget);
+            let plan =
+                ExecutionPlan::with_resources(&settings, [size].into_iter(), &resources).unwrap();
+            let member = plan.members()[0];
+            assert_eq!(
+                member.execution,
+                Execution::Blocks {
+                    fallback: FallbackReason::AutomaticFilterWorkspace {
+                        required: whole_member_workspace(size, &settings),
+                        limit: DEFAULT_WRITER_MEMORY_LIMIT,
+                    },
+                    run_filters: true,
+                }
+            );
+            assert!(budget / member.admission >= threads);
+            match threads {
+                8 => assert_eq!(budget / member.workspace, 5),
+                32 => assert_eq!(budget / member.workspace, 21),
+                _ => {}
+            }
+        }
     }
 
     #[test]

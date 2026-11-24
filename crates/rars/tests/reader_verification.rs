@@ -76,16 +76,12 @@ fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
     let buffered_budget =
         ArchiveReadOptions::new().with_max_reader_workspace_bytes(7 * 1024 * 1024);
     archive.test_with_options(buffered_budget).unwrap();
-    assert_eq!(
-        archive
-            .extract_to_parallel_buffered_with_options(buffered_budget, |_| Ok(
-                Box::new(io::sink())
-            ))
-            .unwrap_err()
-            .kind(),
-        ErrorKind::ResourceLimit,
-        "ordinary publication retains a second output buffer"
-    );
+    // Ordinary publication would retain a second output buffer, so the batch
+    // refuses the member within its share; it then streams inline with the
+    // whole workspace, as sequential extraction does.
+    archive
+        .extract_to_parallel_buffered_with_options(buffered_budget, |_| Ok(Box::new(io::sink())))
+        .unwrap();
     archive
         .test_with_options(budget.with_rar50_buffered_decode_limit(0))
         .unwrap();
@@ -289,7 +285,7 @@ fn cancellation_during_payload_read_is_not_hidden_or_reported_as_success() {
 fn filtered_member_above_the_default_buffer_limit_streams_once() {
     let (bytes, _) = late_filtered();
     let (mut archive, attempts) = reader(bytes, false, None);
-    let required = 512 * 1024 * 1024 + 1;
+    let required = 16 * 1024 * 1024 + 1;
     let Archive::Rar50Plus(typed) = &mut archive else {
         unreachable!()
     };
@@ -298,14 +294,15 @@ fn filtered_member_above_the_default_buffer_limit_streams_once() {
             file.unpacked_size = required;
         }
     }
-    let error = archive.test(None).unwrap_err();
     // The size claims more output than the packed stream holds, so streaming
-    // it runs out of input, and the reader does not go back for a second pass.
-    assert!(matches!(
-        cause(&error),
-        Error::Codec(rars::codec::Error::NeedMoreInput)
-    ));
-    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    // it ends early. What it produced matches the checksum, so the member
+    // passes (#488), and the reader does not go back for a second pass.
+    archive.test(None).unwrap();
+    let error = archive
+        .test_with_options(ArchiveReadOptions::new().with_strict_member_sizes(true))
+        .unwrap_err();
+    assert!(matches!(cause(&error), Error::MemberEndedEarly { .. }));
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
 }
 
 #[cfg(feature = "encryption")]
@@ -621,10 +618,7 @@ fn split_callbacks_preserve_cancellation_errors_and_incomplete_volume_detection(
         Error::InvalidArgument("callback refused")
     );
     let error = test_volumes_with_options(&volumes[..2], ArchiveReadOptions::new()).unwrap_err();
-    assert!(matches!(
-        cause(&error),
-        Error::InvalidHeader("RAR 5 split entry is incomplete")
-    ));
+    assert!(matches!(cause(&error), Error::MissingVolume));
     let error = test_volumes_with_options(&volumes[1..], ArchiveReadOptions::new()).unwrap_err();
     assert!(matches!(
         cause(&error),

@@ -1,5 +1,7 @@
 #![cfg(feature = "write")]
 
+#[path = "support/volume_size.rs"]
+mod volume_size;
 use rars::rar50::{self, Archive, Block};
 use rars::{ArchiveReadOptions, Error};
 use std::cell::RefCell;
@@ -82,6 +84,9 @@ fn streamed_split_members_match_buffered_plain_encrypted_and_solid_fixtures() {
         ("encrypted_multivol", 3, false, Some(b"password".as_slice())),
         ("solid_multivol", 6, true, None),
     ] {
+        if password.is_some() && !cfg!(feature = "encryption") {
+            continue;
+        }
         let volumes = fixtures(prefix, count, padded, password);
         let expected = collect(&volumes, u64::MAX, password).unwrap();
         let streamed = collect(&volumes, 1, password).unwrap();
@@ -97,20 +102,22 @@ fn oversized_filtered_split_member_streams_like_unsplit() {
         b"filtered".to_vec(),
         rars::EntrySource::from_bytes(payload.clone()),
     );
-    let mut sink = rar50::CollectedVolumes::new();
     let root = scratch::case("filtered-split-limit");
-    rar50::write_streaming_volumes_to(
-        &[entry],
-        rar50::WriterOptions::new(rars::ArchiveVersion::Rar50, rars::FeatureSet::store_only()),
-        rar50::ArchiveExtras::default()
-            .with_filter_policy(rar50::FilterPolicy::explicit(rar50::FilterKind::E8)),
-        32,
-        &mut sink,
-        &rars::WriterResources::new(128 * 1024 * 1024).with_temp_dir(root.to_path_buf()),
-    )
+    let volumes = volume_size::sized_for_payload(32, |volume_size| {
+        let mut sink = rar50::CollectedVolumes::new();
+        rar50::write_streaming_volumes_to(
+            std::slice::from_ref(&entry),
+            rar50::WriterOptions::new(rars::ArchiveVersion::Rar50, rars::FeatureSet::store_only()),
+            rar50::ArchiveExtras::default()
+                .with_filter_policy(rar50::FilterPolicy::explicit(rar50::FilterKind::E8)),
+            volume_size as u64,
+            &mut sink,
+            &rars::WriterResources::new(128 * 1024 * 1024).with_temp_dir(root.to_path_buf()),
+        )?;
+        Ok::<_, rars::Error>(sink.take())
+    })
     .unwrap();
-    let volumes: Vec<_> = sink
-        .take()
+    let volumes: Vec<_> = volumes
         .into_iter()
         .map(|bytes| Archive::parse_owned(bytes).unwrap())
         .collect();
@@ -175,4 +182,57 @@ fn split_streaming_preserves_sink_io_failure() {
         matches!(cause(&error), Error::Io(error) if error.kind == io::ErrorKind::PermissionDenied),
         "{error:?}"
     );
+}
+
+#[test]
+fn stored_split_member_reads_its_source_at_most_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    struct Counted(io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+    impl io::Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.0.read(buf)?;
+            self.1.fetch_add(read, Ordering::SeqCst);
+            Ok(read)
+        }
+    }
+    impl io::Seek for Counted {
+        fn seek(&mut self, from: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(from)
+        }
+    }
+    let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i * 31 + i / 7) as u8).collect();
+    let read = Arc::new(AtomicUsize::new(0));
+    let source = {
+        let (payload, read) = (payload.clone(), read.clone());
+        rars::EntrySource::from_opener(payload.len() as u64, move || {
+            Ok(Box::new(Counted(
+                io::Cursor::new(payload.clone()),
+                read.clone(),
+            )))
+        })
+    };
+    let root = scratch::case("stored-split-reads");
+    let mut sink = rar50::CollectedVolumes::new();
+    rar50::write_streaming_volumes_to(
+        &[rar50::ArchiveEntry::new(b"stored".to_vec(), source)],
+        rar50::WriterOptions::new(rars::ArchiveVersion::Rar50, rars::FeatureSet::store_only())
+            .with_compression_level(0),
+        rar50::ArchiveExtras::default(),
+        4096,
+        &mut sink,
+        &rars::WriterResources::default().with_temp_dir(root.to_path_buf()),
+    )
+    .unwrap();
+    let volumes: Vec<_> = sink
+        .take()
+        .into_iter()
+        .map(|bytes| Archive::parse_owned(bytes).unwrap())
+        .collect();
+    assert!(volumes.len() > 10);
+    assert_eq!(
+        collect(&volumes, payload.len() as u64, None).unwrap(),
+        vec![payload.clone()]
+    );
+    assert!(read.load(Ordering::SeqCst) <= 2 * payload.len() + 1);
 }

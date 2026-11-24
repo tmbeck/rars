@@ -1,7 +1,9 @@
 #[cfg(feature = "write")]
 mod encoder;
 #[cfg(feature = "write")]
-pub(crate) use encoder::unpack20_encode_auto_with_options_and_progress;
+pub(crate) use encoder::{
+    coding_workspace, unpack20_encode_auto_with_options_and_progress, unpack20_encode_streamed,
+};
 #[cfg(feature = "write")]
 pub use encoder::{
     unpack20_encode_auto, unpack20_encode_auto_with_options, unpack20_encode_literals,
@@ -15,8 +17,9 @@ mod history_tests;
 #[cfg(test)]
 mod match_copy_tests;
 
+use super::packed_window::DRAINED;
 use super::workspace::{Allowance, Budget, Buffer};
-use super::{Error, Result};
+use super::{Error, Result, RAR20_ENDED_EARLY};
 use std::io::{Read, Write};
 
 const MAIN_COUNT: usize = 298;
@@ -32,6 +35,12 @@ const MAX_HISTORY: usize = 1024 * 1024;
 const HISTORY_TRIM_BATCH: usize = 64 * 1024;
 // Longest match that stays on the scalar copy path.
 const SHORT_MATCH: usize = 64;
+// Reader-based decoding writes and trims its history this often, so its
+// memory does not grow with the member.
+const STREAM_CHUNK: usize = 256 * 1024;
+// The most history a streamed member holds: the window, up to a quarter
+// window not yet trimmed, and the chunk being decoded.
+const STREAM_HISTORY: usize = MAX_HISTORY + MAX_HISTORY / 4 + STREAM_CHUNK;
 
 const LENGTH_BASES: [usize; LENGTH_COUNT] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128,
@@ -208,12 +217,11 @@ impl<B: Budget> Reader20State<B> {
             self.bits = BitReader::with_allowance(&self.output.allowance());
         }
         self.bits.append(input)?;
-        self.decode_until(target).map_err(|error| match error {
-            Error::NeedMoreInput => Error::InvalidData("RAR 2.0 bitstream is truncated"),
-            error => error,
-        })?;
-        self.read_last_tables()?;
+        let src = &mut std::io::empty();
+        self.decode_until(target, src).map_err(truncated)?;
+        self.read_last_tables(src)?;
         let out = Buffer::copied(self.raw_range(start, target), &self.output.allowance())?;
+        self.keep_overrun()?;
         self.finish_history();
         Ok(out)
     }
@@ -242,29 +250,108 @@ impl<B: Budget> Reader20State<B> {
         let target = start
             .checked_add(output_size)
             .ok_or(Error::InvalidData("RAR 2.0 output size overflows"))?;
-        self.prepare_history(output_size);
-        self.bits = BitReader::with_allowance(&self.output.allowance());
-        self.bits.input.read_to_end(input)?;
+        let src: &mut dyn Read = input;
+        self.bits = BitReader::streaming(&self.output.allowance());
+        self.bits.top_up(src)?;
         if !self.in_block && self.bits.remaining_bytes_from_current() > 0 {
-            self.read_tables().map_err(|error| match error {
-                Error::NeedMoreInput => Error::InvalidData("RAR 2.0 bitstream is truncated"),
-                error => error,
-            })?;
+            self.read_tables().map_err(truncated)?;
             self.in_block = true;
         }
-        self.decode_until(target).map_err(|error| match error {
-            Error::NeedMoreInput => Error::InvalidData("RAR 2.0 bitstream is truncated"),
-            error => error,
-        })?;
-        self.read_last_tables()?;
-
-        let decoded = self.raw_range(start, target);
-        out.write_all(decoded).map_err(Error::from)?;
+        let mut flushed = start;
+        while flushed < target {
+            let end = flushed.saturating_add(STREAM_CHUNK).min(target);
+            // A member that will fill the window gets its steady size at once,
+            // rather than growing through copies that briefly hold both.
+            let len = self.output.len();
+            let next = end.saturating_sub(self.current_pos());
+            let rest = target.saturating_sub(self.current_pos());
+            let total = (len + rest).min(STREAM_HISTORY).max(len + next);
+            self.output.reserve_up_to(total, STREAM_HISTORY)?;
+            if let Err(error) = self.decode_until(end, src) {
+                let error = truncated(error);
+                if error == RAR20_ENDED_EARLY {
+                    // The packed data holds no more of this member. Write
+                    // what it did hold, for its CRC to say whether that is
+                    // the whole file and only the declared size is wrong.
+                    out.write_all(self.raw_range(flushed, self.current_pos()))
+                        .map_err(Error::from)?;
+                } else if self.read_control.salvage() {
+                    // Salvage delivers what decoded before the failure.
+                    let end = self.current_pos().clamp(flushed, end);
+                    out.write_all(self.raw_range(flushed, end))
+                        .map_err(Error::from)?;
+                }
+                return Err(error);
+            }
+            out.write_all(self.raw_range(flushed, end))
+                .map_err(Error::from)?;
+            flushed = end;
+            // Keep the window and drop the rest, a quarter window at a time
+            // so the move is amortized.
+            if flushed.saturating_sub(MAX_HISTORY) >= self.base_offset + MAX_HISTORY / 4 {
+                self.trim_history(flushed, flushed);
+            }
+        }
+        self.read_last_tables(src)?;
+        self.keep_overrun()?;
         self.finish_history();
         Ok(())
     }
 
-    fn decode_until(&mut self, target: usize) -> Result<()> {
+    // A final match's bytes past the declared size go to the window only.
+    fn keep_overrun(&mut self) -> Result<()> {
+        self.drain_pending_match(usize::MAX)
+    }
+
+    /// Decodes the rest of a failed member's packed data into the window
+    /// only. RAR 2.0 has no end-of-file marker, so a member whose declared
+    /// size is short of its stream would otherwise leave a solid successor
+    /// starting from the middle of it.
+    ///
+    /// The run-on is kept only if it ends cleanly, where only the zero bits
+    /// that pad the last byte are left. Damage that has thrown the decoder
+    /// out of step with the stream usually ends some other way, and then the
+    /// declared size is the better guess at where the next member starts.
+    ///
+    /// Returns whether the stream went on cleanly past the declared size.
+    pub(crate) fn run_on(&mut self, input: &mut impl Read) -> bool {
+        let allowance = self.output.allowance();
+        let bits = std::mem::replace(&mut self.bits, BitReader::with_allowance(&allowance));
+        let saved = self.try_clone().ok();
+        self.bits = bits;
+        let control = self.read_control.clone();
+        let src: &mut dyn Read = &mut control.reader(input);
+        let mut decoded = false;
+        let clean = loop {
+            if self.pending_match.is_none() {
+                if self.bits.top_up(src).is_err() {
+                    break false;
+                }
+                if self.bits.only_zero_padding_left() {
+                    break true;
+                }
+            }
+            let pos = self.current_pos();
+            if self.decode_until(pos + 1, src).is_err() || self.current_pos() == pos {
+                break false;
+            }
+            decoded = true;
+            if pos.saturating_sub(MAX_HISTORY) >= self.base_offset + MAX_HISTORY / 4 {
+                self.trim_history(pos, pos);
+            }
+        };
+        match saved {
+            Some(saved) if !clean => *self = saved,
+            // Nothing of this member may reach the next one's output.
+            _ => {
+                let _ = self.keep_overrun();
+                self.finish_history();
+            }
+        }
+        clean && decoded
+    }
+
+    fn decode_until(&mut self, target: usize, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
         while self.current_pos() < target {
             poller.check_codec(self.current_pos())?;
@@ -272,11 +359,12 @@ impl<B: Budget> Reader20State<B> {
             if self.current_pos() >= target {
                 break;
             }
+            self.bits.top_up(src)?;
             if !self.in_block {
                 self.read_tables()?;
                 self.in_block = true;
             }
-            self.decode_lz(target)?;
+            self.decode_lz(target, src)?;
         }
         Ok(())
     }
@@ -332,7 +420,10 @@ impl<B: Budget> Reader20State<B> {
             }
         }
 
-        self.levels = new_levels;
+        // A block replaces only the lengths it read, a run past the table
+        // included. An LZ block between two audio blocks leaves the later
+        // channels' lengths for the next block's deltas to build on.
+        self.levels[..pos].copy_from_slice(&new_levels[..pos]);
         if self.audio_block {
             for channel in 0..self.channels {
                 let start = channel * AUDIO_COUNT;
@@ -364,10 +455,11 @@ impl<B: Budget> Reader20State<B> {
         Ok(lengths)
     }
 
-    fn decode_lz(&mut self, output_size: usize) -> Result<()> {
+    fn decode_lz(&mut self, output_size: usize, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
         while self.current_pos() < output_size {
             poller.check_codec(self.current_pos())?;
+            self.bits.top_up(src)?;
             if self.audio_block {
                 self.decode_audio_byte()?;
                 if !self.in_block {
@@ -603,28 +695,42 @@ impl<B: Budget> Reader20State<B> {
         self.copy_match_with_window(length, offset, output_size, before_window)
     }
 
-    fn read_last_tables(&mut self) -> Result<()> {
+    fn read_last_tables(&mut self, src: &mut dyn Read) -> Result<()> {
+        self.bits.top_up(src)?;
         if self.bits.remaining_bytes_from_current() < 5 {
             return Ok(());
         }
+        let symbol_start = self.bits.bit_pos;
         if self.audio_block {
             if self.audio_tables[self.cur_channel].state.is_empty() {
                 return Ok(());
             }
             if self.audio_tables[self.cur_channel].decode(&mut self.bits)? == 256 {
-                self.read_tables()?;
-                self.in_block = true;
+                return self.read_trailing_tables();
             }
         } else {
             if self.main.state.is_empty() {
                 return Ok(());
             }
             if self.main.decode(&mut self.bits)? == 269 {
-                self.read_tables()?;
-                self.in_block = true;
+                return self.read_trailing_tables();
             }
         }
+        // Left unread, for `run_on`.
+        self.bits.bit_pos = symbol_start;
         Ok(())
+    }
+
+    // The trailing header only feeds the next member, so a cut one must not fail this one.
+    fn read_trailing_tables(&mut self) -> Result<()> {
+        match self.read_tables() {
+            Ok(()) => {
+                self.in_block = true;
+                Ok(())
+            }
+            Err(Error::NeedMoreInput) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     fn push_old_offset(&mut self, offset: usize) {
@@ -799,6 +905,8 @@ fn validate_huffman_counts(count: &[u16; 16]) -> Result<()> {
 struct BitReader<B: Budget = Allowance> {
     input: Buffer<u8, B>,
     bit_pos: usize,
+    // Bit position to refill the window at; `DRAINED` once the source is.
+    refill_at: usize,
 }
 
 impl<B: Budget> BitReader<B> {
@@ -806,13 +914,30 @@ impl<B: Budget> BitReader<B> {
         Self {
             input: Buffer::new(allowance),
             bit_pos: 0,
+            refill_at: DRAINED,
         }
+    }
+
+    fn streaming(allowance: &B) -> Self {
+        Self {
+            refill_at: 0,
+            ..Self::with_allowance(allowance)
+        }
+    }
+
+    #[inline]
+    fn top_up(&mut self, src: &mut dyn Read) -> Result<()> {
+        if self.bit_pos >= self.refill_at {
+            self.refill_at = super::packed_window::refill(&mut self.input, &mut self.bit_pos, src)?;
+        }
+        Ok(())
     }
 
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             input: Buffer::copied(&self.input, &self.input.allowance())?,
             bit_pos: self.bit_pos,
+            refill_at: self.refill_at,
         })
     }
     fn append(&mut self, input: &[u8]) -> Result<()> {
@@ -890,11 +1015,25 @@ impl<B: Budget> BitReader<B> {
     fn remaining_bytes_from_current(&self) -> usize {
         self.input.len().saturating_sub(self.bit_pos / 8)
     }
+
+    /// Whether all that is left of the packed data is the zero bits that pad
+    /// its last byte.
+    fn only_zero_padding_left(&self) -> bool {
+        let left = (self.input.len() * 8).saturating_sub(self.bit_pos);
+        self.refill_at == DRAINED && left < 8 && self.peek_bits(left as u8) == Ok(0)
+    }
 }
 
 #[cfg(all(test, feature = "write"))]
 impl BitReader<Allowance> {
     fn new() -> Self {
         Self::with_allowance(&Allowance::default())
+    }
+}
+
+fn truncated(error: Error) -> Error {
+    match error {
+        Error::NeedMoreInput => RAR20_ENDED_EARLY,
+        error => error,
     }
 }

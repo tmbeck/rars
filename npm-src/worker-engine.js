@@ -34,30 +34,13 @@ async function sourceBytes(source, platform) {
   throw new TypeError("unsupported binary source");
 }
 
-function dosDate(value) {
-  if (value === undefined) return undefined;
-  const date = value >>> 16;
-  const time = value & 0xffff;
-  const day = date & 0x1f;
-  const month = (date >>> 5) & 0x0f;
-  const year = ((date >>> 9) & 0x7f) + 1980;
-  const second = (time & 0x1f) * 2;
-  const minute = (time >>> 5) & 0x3f;
-  const hour = (time >>> 11) & 0x1f;
-  return Date.UTC(year, month - 1, day, hour, minute, second);
-}
-
-function toDosDate(milliseconds) {
-  if (milliseconds === undefined) return undefined;
-  const date = new Date(milliseconds);
-  const year = Math.min(2107, Math.max(1980, date.getUTCFullYear()));
-  const time = (date.getUTCHours() << 11) |
-    (date.getUTCMinutes() << 5) |
-    Math.floor(date.getUTCSeconds() / 2);
-  const day = ((year - 1980) << 9) |
-    ((date.getUTCMonth() + 1) << 5) |
-    date.getUTCDate();
-  return ((day << 16) | time) >>> 0;
+// The first `limit` bytes, read no further than that.
+async function sourcePrefix(source, platform, limit) {
+  if (source?.kind === "path") return platform.readPrefix(source.path, limit);
+  if (typeof Blob !== "undefined" && source instanceof Blob) {
+    return new Uint8Array(await source.slice(0, limit).arrayBuffer());
+  }
+  return (await sourceBytes(source, platform)).subarray(0, limit);
 }
 
 function metadata(archive, password, options) {
@@ -71,7 +54,9 @@ function metadata(archive, password, options) {
       nameBytes: info.nameBytes,
       size: info.size,
       compressedSize: info.packedSize,
-      modifiedAt: dosDate(info.fileTime),
+      mtime: info.mtime === undefined ? undefined : info.mtime * 1000,
+      atime: info.atime === undefined ? undefined : info.atime * 1000,
+      birthtime: info.birthtime === undefined ? undefined : info.birthtime * 1000,
       crc32: info.crc,
       isDirectory: info.isDirectory,
       isEncrypted: info.isEncrypted,
@@ -79,6 +64,8 @@ function metadata(archive, password, options) {
       isSolid: info.isSolid,
       isSplitBefore: info.isSplitBefore,
       isSplitAfter: info.isSplitAfter,
+      volumeIndex: info.volumeIndex,
+      isLink: info.isLink,
     };
     info.free();
     return entry;
@@ -88,8 +75,53 @@ function metadata(archive, password, options) {
     family: archive.family,
     sfxOffset: archive.sfxOffset,
     needsPassword: archive.needsPassword,
+    isVolume: archive.isVolume,
+    volumeIndex: archive.volumeIndex,
+    isFirstVolume: archive.isFirstVolume,
+    volumeNaming: archive.volumeNaming,
     comment: archive.readComment(password, options),
+    truncation: archive.truncation(),
+    headerDamage: archive.headerDamage(),
+    incompleteMembers: archive.incompleteMembers(),
   };
+}
+
+// A set opened from its first volume's path finds the later ones by the names the core
+// gives them, as Python and the CLI do, and stops at the first that isn't there, which
+// it returns as `notFound` so a missing volume can be named.
+async function discoverVolumes(wasm, source, password, platform, options) {
+  const first = new wasm.RarFile(await platform.readFile(source.path), password, options);
+  try {
+    // Undefined when the headers can't tell, as in RAR 1.3 to 2.0 sets.
+    if (!first.isVolume || first.isFirstVolume === false) return { sources: [source] };
+    const found = [source];
+    const seen = new Set([source.path]);
+    const name = platform.baseName(source.path);
+    for (let index = 1; ; index++) {
+      const next = first.volumeName(name, index);
+      if (next === undefined) break;
+      const file = platform.sibling(source.path, next);
+      if (seen.has(file)) break;
+      if (!(await platform.isFile(file))) return { sources: found, notFound: { index, path: file } };
+      seen.add(file);
+      found.push({ kind: "path", path: file });
+    }
+    return { sources: found };
+  } finally {
+    first.free();
+  }
+}
+
+// The path a set opened by path looked for and didn't find, added to the missing-volume
+// error for that volume, as Python's MissingVolume has it.
+function nameMissingVolume(error, notFound) {
+  if (error?.code !== "MISSING_VOLUME" || notFound === undefined
+      || error.details?.volumeIndex !== notFound.index) {
+    return error;
+  }
+  error.message += `: ${notFound.path}`;
+  error.details.path = notFound.path;
+  return error;
 }
 
 async function openArchive(wasm, sources, password, platform, options) {
@@ -100,64 +132,169 @@ async function openArchive(wasm, sources, password, platform, options) {
     : wasm.RarFile.openVolumes(volumes, password, options);
 }
 
-async function build(wasm, payload, platform, volumes) {
+// The builder that writes `rewrite`'s archive again, from its sources.
+async function rewriteBuilder(wasm, rewrite, platform) {
+  const archive = await openArchive(wasm, rewrite.sources, rewrite.password, platform, rewrite.readOptions);
+  try {
+    return wasm.RarBuilder.fromArchive(archive, rewrite.preserve, rewrite.password,
+      rewrite.readOptions, rewrite.maxStagedBytes);
+  } finally {
+    archive.free();
+  }
+}
+
+const sameBytes = (left, right) =>
+  left.length === right.length && left.every((value, index) => value === right[index]);
+
+async function build(wasm, payload, platform, volumes, report) {
   const options = payload.writerOptions;
-  const builder = new wasm.RarBuilder({
-    format: options.format,
+  const builder = payload.rewrite ? await rewriteBuilder(wasm, payload.rewrite, platform) : new wasm.RarBuilder({
+    format: options.version,
     compression: options.level,
     store: options.level === 0,
     solid: options.solid,
     password: options.password,
     encryptHeaders: options.encryptHeaders,
+    blake2sp: options.blake2sp,
     comment: options.comment,
     recoveryPercent: options.recoveryPercent,
     maxMemoryBytes: options.maxMemoryBytes,
-    volumeSize: volumes ? payload.size : undefined,
+    volumeSize: options.volumeSize,
   });
   try {
+    const bytes = (value) => typeof value === "string" ? new TextEncoder().encode(value) : value;
+    if (payload.rewrite) {
+      // The archive's own members keep their ids through the writer's edits.
+      const kept = new Map(payload.entries.filter((entry) => entry.kind === "archived")
+        .map((entry) => [entry.id, entry]));
+      for (const id of builder.memberIds()) {
+        const entry = kept.get(id);
+        if (entry === undefined) builder.removeId(id);
+        else if (!sameBytes(bytes(entry.name), entry.stored)) builder.renameId(id, bytes(entry.name));
+      }
+    }
     for (const entry of payload.entries) {
+      if (entry.kind === "archived") continue;
+      const entryOptions = { ...entry.options };
+      if (entry.kind === "directory") {
+        builder.addDirectory(bytes(entry.name), entryOptions);
+        continue;
+      }
+      if (entry.kind === "symlink") {
+        builder.addSymlink(bytes(entry.name), bytes(entry.target), entryOptions);
+        continue;
+      }
       const data = entry.data?.kind === "file"
         ? await platform.readFile(entry.data.path)
         : typeof entry.data === "string"
           ? new TextEncoder().encode(entry.data)
           : await sourceBytes(entry.data, platform);
-      const entryOptions = {
-        mtime: toDosDate(entry.options.modifiedAt),
-        mode: entry.options.mode,
-      };
       if (typeof entry.name === "string") builder.addBytes(entry.name, data, entryOptions);
       else builder.addBytesRaw(entry.name, data, entryOptions);
     }
-    return volumes ? builder.toVolumes() : builder.toBytes();
+    return volumes ? builder.toVolumes(report) : builder.toBytes(report);
   } finally {
     builder.free();
   }
 }
 
+// The phase names Python's ProgressPhase uses, plus repairing, which Python reports none for.
+const PHASES = {
+  open: "reading", read: "reading", readMany: "reading", readComment: "reading",
+  readMemberComment: "reading", readLink: "reading", extract: "extracting",
+  test: "testing", build: "compressing", buildVolumes: "compressing", writeTo: "compressing",
+  repair: "repairing", probe: "reading", checkPassword: "testing", rewritePlan: "reading",
+};
+
+// Bytes the call produced, where its result is bytes.
+function producedBytes(result) {
+  if (result instanceof Uint8Array) return result.length;
+  if (Array.isArray(result) && result.every((part) => part instanceof Uint8Array)) {
+    return result.reduce((sum, part) => sum + part.length, 0);
+  }
+  if (result?.data instanceof Uint8Array) return result.data.length;
+  return 0;
+}
+
 export function startWorker(port, wasm, platform) {
   port.onMessage(async (message) => {
     const { id, operation, payload } = message;
+    // The engine calls this while it works, a mebibyte or a stage at a time.
+    const report = message.progress
+      ? (phase, completed, total) => port.post({ id, progress: { operation, phase, completed, total } })
+      : undefined;
+    // A member that fails is posted as it happens, and the engine carries on past it;
+    // the client gives it to the caller's onMemberError. A callback can't cross the
+    // worker boundary, so the engine never waits for one.
+    const memberError = message.memberErrors
+      ? (error) => port.post({ id, memberError: { ...errorRecord(error), member: error.member } })
+      : undefined;
+    // Volumes as they arrive come from the caller, not from where the set was opened.
+    let notFound = payload?.volumeFeed === undefined ? payload?.volumeNotFound : undefined;
     try {
-      port.post({ id, progress: { operation, phase: "working", completed: 0 } });
+      const phase = PHASES[operation];
+      // The engine reports nothing while it runs, so the total is unknown until it ends.
+      port.post({ id, progress: { operation, phase, completed: 0 } });
       let result;
       if (operation === "open" || operation === "read" || operation === "readMany"
-          || operation === "test" || operation === "readComment") {
+          || operation === "test" || operation === "readComment" || operation === "readMemberComment"
+          || operation === "extract" || operation === "readLink") {
+        if (operation === "open" && payload.sources.length === 1 && payload.sources[0]?.kind === "path") {
+          ({ sources: payload.sources, notFound } = await discoverVolumes(
+            wasm, payload.sources[0], payload.password, platform, payload.readOptions));
+        }
         const archive = await openArchive(wasm, payload.sources, payload.password, platform, payload.readOptions);
         try {
           switch (operation) {
-            case "open": result = metadata(archive, payload.password, payload.readOptions); break;
-            case "read": result = archive.readAt(payload.index, payload.password, payload.readOptions); break;
-            case "readMany": result = archive.readMany(payload.indices, payload.password, payload.readOptions); break;
-            case "test": archive.test(payload.password, payload.readOptions); break;
+            case "open":
+              result = { ...metadata(archive, payload.password, payload.readOptions),
+                sources: payload.sources, volumeNotFound: notFound };
+              break;
+            case "read":
+              result = archive.readAt(payload.index, payload.password, payload.readOptions, report, memberError);
+              break;
+            case "readMany":
+              result = archive.readMany(payload.indices, payload.password, payload.readOptions, report, memberError);
+              break;
+            case "test":
+              archive.test(payload.password, payload.readOptions, report,
+                platform.nextVolume?.(payload.volumeFeed), memberError);
+              break;
             case "readComment": result = archive.readComment(payload.password, payload.readOptions); break;
+            case "readMemberComment": result = archive.readMemberComment(payload.index, payload.password, payload.readOptions); break;
+            case "readLink": result = archive.readLink(payload.index, payload.password, payload.readOptions); break;
+            case "extract": {
+              const output = platform.extractor(payload.directory, payload);
+              archive.extractEach(payload.indices, payload.password, payload.readOptions,
+                payload.flatten, platform.posix, output.deliver, output.readLink,
+                platform.nextVolume?.(payload.volumeFeed), report, memberError, payload.keepBroken ?? false);
+              result = output.finish();
+              break;
+            }
           }
         } finally {
           archive.free();
         }
-      } else if (operation === "repair") {
+      } else if (operation === "checkPassword") {
         const bytes = await sourceBytes(payload.sources[0], platform);
-        result = wasm.repair(bytes, payload.password);
-      } else if (operation === "repairDetailed") {
+        result = wasm.checkPassword(bytes, payload.candidates, payload.readOptions);
+      } else if (operation === "probe") {
+        // Only the signature at offset 0, or an archive start within the SFX scan; a
+        // source that can't be read is not RAR, as Python's is_rarfile has it.
+        const limit = payload.sfx ? wasm.sfxProbeBytes() : 8;
+        let prefix;
+        try {
+          prefix = await sourcePrefix(payload.sources[0], platform, limit);
+        } catch (error) {
+          if (typeof error?.errno !== "number") throw error;
+        }
+        result = prefix !== undefined
+          && (payload.sfx ? wasm.isRarFileSfx(prefix) : wasm.isRarFile(prefix));
+      } else if (operation === "repair") {
+        // An existing output is refused before the work, not after it.
+        if (payload.output !== undefined && !payload.overwrite) {
+          await platform.refuseExisting(payload.output);
+        }
         const bytes = await sourceBytes(payload.sources[0], platform);
         const detailed = wasm.repairDetailed(bytes, payload.password);
         const report = detailed.report;
@@ -174,21 +311,35 @@ export function startWorker(port, wasm, platform) {
           report.free();
           detailed.free();
         }
+        if (payload.output !== undefined) {
+          await platform.writeAtomic(payload.output, result.data, payload.overwrite);
+          result.data = undefined;
+        }
+      } else if (operation === "rewritePlan") {
+        const builder = await rewriteBuilder(wasm, payload.rewrite, platform);
+        try {
+          result = { names: builder.rawNames(), ids: Array.from(builder.memberIds()) };
+        } finally {
+          builder.free();
+        }
       } else if (operation === "build") {
-        result = await build(wasm, payload, platform, false);
+        result = await build(wasm, payload, platform, false, report);
       } else if (operation === "buildVolumes") {
-        result = await build(wasm, payload, platform, true);
+        result = await build(wasm, payload, platform, true, report);
       } else if (operation === "writeTo") {
-        const bytes = await build(wasm, payload, platform, false);
-        await platform.writeAtomic(payload.path, bytes);
-        result = undefined;
-      } else if (operation === "writeVolumesTo") {
-        const parts = await build(wasm, payload, platform, true);
-        result = await platform.writeVolumes(payload.path, parts, payload.writerOptions.format);
+        if (payload.writerOptions.volumeSize === undefined) {
+          const bytes = await build(wasm, payload, platform, false, report);
+          await platform.writeAtomic(payload.path, bytes, payload.overwrite);
+          result = [payload.path];
+        } else {
+          const parts = await build(wasm, payload, platform, true, report);
+          result = await platform.writeVolumes(payload.path, parts, payload.writerOptions.version, payload.overwrite);
+        }
       } else {
         throw new Error(`unknown worker operation: ${operation}`);
       }
-      port.post({ id, progress: { operation, phase: "complete", completed: 1, total: 1 } });
+      const produced = producedBytes(result);
+      port.post({ id, progress: { operation, phase, completed: produced, total: produced } });
       const transfers = [];
       if (result instanceof Uint8Array) transfers.push(result.buffer);
       else if (Array.isArray(result)) {
@@ -196,7 +347,7 @@ export function startWorker(port, wasm, platform) {
       }
       port.post({ id, result }, transfers);
     } catch (error) {
-      port.post({ id, error: errorRecord(error) });
+      port.post({ id, error: errorRecord(nameMissingVolume(error, notFound)) });
     }
   });
 }

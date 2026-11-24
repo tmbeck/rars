@@ -25,9 +25,9 @@ fn final_literal_flag_crosses_into_a_terminal_flags_group() {
     let input: Vec<u8> = [b'A'; 24].into_iter().chain(*b"XYZ").collect();
     let mut planned = encoder.clone_for_planning();
     planned.emit_literal(b'A');
-    let buckets = long_lz_buckets(&input);
+    let mut buckets = long_lz_buckets(&input);
     assert_eq!(
-        planned.choose_lz_token(&input, 1, &buckets, planned.lz_plan_state()),
+        planned.choose_lz_token(&input, 1, &mut buckets, planned.lz_plan_state()),
         Some(MatchToken::LongLz(LongLz {
             distance: 1,
             length: 23
@@ -138,16 +138,56 @@ fn invalid_flag_rank_preserves_the_table_and_match_overrun_writes_nothing() {
         .unwrap();
     assert_eq!(output, [0; 2]);
     assert_eq!(streaming.state.ch_set_c, alphabet);
+    // Empty input holds no step at all: none starts past the end.
     assert_eq!(
         super::Unpack15::new().decode_member(&[], 1, false),
-        Err(Error::InvalidData("RAR 1.3 match exceeds output size"))
+        Err(crate::codec::RAR15_ENDED_EARLY)
     );
     output.clear();
     assert_eq!(
         super::Unpack15::new().decode_member_from_reader(&mut &[][..], 1, false, &mut output),
-        Err(Error::InvalidData("RAR 1.3 match exceeds output size"))
+        Err(crate::codec::RAR15_ENDED_EARLY)
     );
     assert!(output.is_empty());
+}
+
+#[test]
+fn a_match_crossing_the_declared_size_truncates_and_keeps_the_overrun() {
+    let first = b"repeated tail ".repeat(256);
+    let second = b"repeated tail, then a fresh ending".to_vec();
+    let mut encoder = super::Unpack15Encoder::new();
+    let first_packed = encoder.encode_member(&first).unwrap();
+    let second_packed = encoder.encode_member(&second).unwrap();
+    let declared = first.len() - 5;
+
+    let mut from_slice = super::Unpack15::new();
+    assert_eq!(
+        from_slice
+            .decode_member(&first_packed, declared, false)
+            .unwrap(),
+        first[..declared]
+    );
+    // The encoder never matches across members, so check the window itself.
+    assert_eq!(from_slice.state.unp_ptr, first.len());
+    assert_eq!(from_slice.state.window[..first.len()], first);
+    assert_eq!(
+        from_slice
+            .decode_member(&second_packed, second.len(), true)
+            .unwrap(),
+        second
+    );
+
+    let mut from_reader = super::Unpack15::new();
+    for (packed, size, solid, expected) in [
+        (&first_packed, declared, false, &first[..declared]),
+        (&second_packed, second.len(), true, &second[..]),
+    ] {
+        let mut out = Vec::new();
+        from_reader
+            .decode_member_from_reader(&mut packed.as_slice(), size, solid, &mut out)
+            .unwrap();
+        assert_eq!(out, expected);
+    }
 }
 
 #[test]
@@ -801,17 +841,20 @@ fn literal_only_encoder_follows_match_heavy_solid_history() {
 }
 
 #[test]
-fn final_input_zero_pads_missing_bits_in_both_decode_paths() {
+fn a_step_does_not_start_past_the_input_in_either_decode_path() {
     let mut decoder = Unpack15::new();
-    let direct = decoder.decode_member(&[], 8, false).unwrap();
-    assert_eq!(direct.len(), 8);
+    assert_eq!(
+        decoder.decode_member(&[], 8, false),
+        Err(crate::codec::RAR15_ENDED_EARLY)
+    );
 
     let mut decoder = Unpack15::new();
     let mut from_reader = Vec::new();
-    decoder
-        .decode_member_from_reader(&mut &[][..], 8, false, &mut from_reader)
-        .unwrap();
-    assert_eq!(from_reader, direct);
+    assert_eq!(
+        decoder.decode_member_from_reader(&mut &[][..], 8, false, &mut from_reader),
+        Err(crate::codec::RAR15_ENDED_EARLY)
+    );
+    assert!(from_reader.is_empty());
 }
 
 #[test]
@@ -1034,12 +1077,17 @@ fn near_candidates_do_not_spend_the_far_match_budget() {
     let mut positions = vec![128];
     positions.extend(far_distractors);
     positions.extend(near_distractors);
-    let mut buckets = vec![Vec::new(); 1 << super::LONG_LZ_HASH_BITS];
-    buckets[Rar13MatchFinder::hash(&input, pos)] = positions;
-    let finder = Rar13MatchFinder { buckets };
+    // Only these positions are chained, oldest first, as the encoder would have.
+    let mut finder = Rar13MatchFinder::new();
+    let hash = Rar13MatchFinder::hash(&input, pos);
+    for position in positions {
+        finder.prev[position & (super::HISTORY - 1)] = finder.head[hash];
+        finder.head[hash] = position;
+    }
+    finder.inserted = pos;
 
     assert_eq!(
-        find_long_lz_with_buckets(&input, pos, 0x8000, &finder, 64),
+        find_long_lz_with_buckets(&input, pos, 0x8000, &mut finder, 64),
         Some(LongLz {
             distance: (pos - 128) as u32,
             length: pattern.len() as u32,
@@ -1050,11 +1098,11 @@ fn near_candidates_do_not_spend_the_far_match_budget() {
 #[test]
 fn encoder_selects_and_round_trips_a_near_long_lz_match() {
     let input = b"abcdefghijklmnop".repeat(64);
-    let buckets = long_lz_buckets(&input);
+    let mut buckets = long_lz_buckets(&input);
     let encoder = Unpack15Encoder::new();
 
     assert!(matches!(
-        encoder.choose_lz_token(&input, 16, &buckets, encoder.lz_plan_state()),
+        encoder.choose_lz_token(&input, 16, &mut buckets, encoder.lz_plan_state()),
         Some(MatchToken::LongLz(LongLz {
             distance: 16,
             length: 258,
@@ -1202,12 +1250,12 @@ fn planner_emits_safe_old_distance_token() {
     input.extend_from_within(pos - 33..pos - 13);
 
     let encoder = Unpack15Encoder::new();
-    let buckets = long_lz_buckets(&input);
+    let mut buckets = long_lz_buckets(&input);
     let token = encoder
         .choose_lz_token(
             &input,
             pos,
-            &buckets,
+            &mut buckets,
             LzPlanState {
                 last_dist: u32::MAX,
                 last_length: 0,
@@ -1303,11 +1351,11 @@ fn long_lz_search_rejects_unencodable_32k_distance() {
 #[test]
 fn lazy_match_prefers_longer_next_position_match() {
     let input = b"abcXbcQRSTabcQRSTUV";
-    let buckets = long_lz_buckets(input);
+    let mut buckets = long_lz_buckets(input);
     let token = find_lz_token(
         input,
         10,
-        &buckets,
+        &mut buckets,
         LzPlanState {
             last_dist: u32::MAX,
             last_length: 0,
@@ -1329,7 +1377,7 @@ fn lazy_match_prefers_longer_next_position_match() {
     assert!(should_lazy_emit_literal(
         input,
         10,
-        &buckets,
+        &mut buckets,
         token,
         0x2001,
         EncodeOptions::default()
@@ -1352,12 +1400,12 @@ fn cost_aware_selection_prefers_better_bits_per_byte_token() {
 
     let mut encoder = Unpack15Encoder::new();
     encoder.old_dist = [u32::MAX, u32::MAX, u32::MAX, 33];
-    let buckets = long_lz_buckets(&input);
+    let mut buckets = long_lz_buckets(&input);
     let token = encoder
         .choose_lz_token(
             &input,
             pos,
-            &buckets,
+            &mut buckets,
             LzPlanState {
                 last_dist: u32::MAX,
                 last_length: 0,
@@ -1397,11 +1445,11 @@ fn planner_uses_simulated_max_dist3_for_old_distance_candidates() {
 
     let mut encoder = Unpack15Encoder::new();
     encoder.max_dist3 = 0x7f00;
-    let buckets = long_lz_buckets(&input);
+    let mut buckets = long_lz_buckets(&input);
     let token = encoder.choose_lz_token(
         &input,
         pos,
-        &buckets,
+        &mut buckets,
         LzPlanState {
             last_dist: u32::MAX,
             last_length: 0,
@@ -1435,9 +1483,8 @@ fn encoder_round_trips_source_shaped_payload() {
 
 /// Match-heavy input drives `nlzb` above `nhfb`, which widens the literal
 /// flag to two bits, which is what lets a flag reach the last bit of a
-/// flags byte with a bit still to place. The encoder used to pad the byte
-/// and start the next group cleanly; the decoder read that padding as a
-/// flag and everything after it decoded to the wrong bytes.
+/// flags byte with a bit still to place. The encoder must not pad the byte:
+/// the decoder reads padding as a flag.
 #[test]
 fn a_flag_straddling_two_flags_bytes_round_trips() {
     let input = match_heavy_payload(176, 8000);

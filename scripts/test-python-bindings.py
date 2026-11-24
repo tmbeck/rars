@@ -36,10 +36,10 @@ def create_venv(path: Path, keep: bool) -> Path:
 def install_dev_tools(python: Path) -> None:
     uv = shutil.which("uv")
     if uv:
-        run([uv, "pip", "install", "--python", str(python), "maturin>=1.8,<2", "pytest"])
+        run([uv, "pip", "install", "--python", str(python), "maturin>=1.8,<2", "pytest", "mypy"])
     else:
         run([str(python), "-m", "pip", "install", "--upgrade", "pip"])
-        run([str(python), "-m", "pip", "install", "maturin>=1.8,<2", "pytest"])
+        run([str(python), "-m", "pip", "install", "maturin>=1.8,<2", "pytest", "mypy"])
 
 
 def smoke_script() -> str:
@@ -56,10 +56,10 @@ archive.testrar()
 first = archive.read(names[0])
 assert isinstance(first, bytes)
 
-builder = rars.RarBuilder(format="rar50", store=True)
+builder = rars.RarBuilder(version="rar50", level=0)
 builder.add_bytes(b"alpha", "alpha.txt")
 builder.add_bytes(b"beta", "nested/beta.txt")
-rebuilt = rars.RarFile.from_bytes(builder.to_bytes())
+rebuilt = rars.RarFile(builder.to_bytes())
 assert rebuilt.namelist() == ["alpha.txt", "nested/beta.txt"]
 assert rebuilt.read("alpha.txt") == b"alpha"
 assert rebuilt.read(b"nested/beta.txt") == b"beta"
@@ -112,10 +112,29 @@ def main() -> int:
             "crates/rars-python/Cargo.toml",
             "--features",
             "extension-module",
+            "--profile",
+            "dev",
+        ],
+        env=env,
+    )
+    # Fails when rars.pyi and the compiled module disagree on a name or signature.
+    run(
+        [
+            str(python),
+            "-m",
+            "mypy.stubtest",
+            "rars",
+            "--allowlist",
+            str(ROOT / "scripts/stubtest-allowlist.txt"),
         ],
         env=env,
     )
     if not args.skip_pytest:
+        # The tests compare the installed `unrars` command with the binary.
+        run(["cargo", "build", "-p", "rars-cli", "--bin", "unrars"], env=env)
+        target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+        exe = ".exe" if os.name == "nt" else ""
+        env["RARS_UNRARS_BIN"] = str(target / "debug" / f"unrars{exe}")
         # --basetemp keeps pytest's tmp_path fixtures off /tmp too.
         run(
             [

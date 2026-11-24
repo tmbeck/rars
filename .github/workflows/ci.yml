@@ -9,12 +9,18 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request supersedes its last run. Pushes to master all
+# finish: each one saves the dependency caches pull requests restore, and a
+# cancelled run saves nothing.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  # File and line in backtraces, without the full debug info that dominates
+  # compile and link time for test binaries.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   msrv:
@@ -32,6 +38,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          workspaces: |
+            . -> target
+            scripts/reader-consumer -> target
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -44,7 +56,7 @@ jobs:
   rust:
     name: Rust checks
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,6 +65,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      # Dependencies only: rust-cache drops the workspace's own crates. Pull
+      # requests restore master's cache and do not save their own, which keeps
+      # the repository under its cache quota. Every Rust job below does the same.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - uses: taiki-e/install-action@nextest
+
+      # Test runs dominate this job, and unoptimised rars spends them decoding.
+      # Only here: jobs that build with one core or run few tests got slower.
+      # Local debug builds keep opt-level 0 for debugging and fast rebuilds.
+      - name: Optimise the rars crates in test builds
+        shell: bash
+        run: |
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+          printf '[profile.dev.package.rars]\nopt-level = 1\n[profile.dev.package.rars-cli]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
 
       # The workspace includes PyO3 tests that embed Python.
       - uses: actions/setup-python@v7
@@ -67,21 +97,154 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Includes unit, integration and doc tests, but does not run benchmarks.
-      # External-decoder tests skip unavailable tools; the release gate requires them.
+      # Unit and integration tests, every binary at once rather than one after
+      # another; nextest does not run doctests, so they follow. External-decoder
+      # tests skip unavailable tools; the release gate requires them.
+      # Pull requests skip the slow tests listed in .config/nextest.toml unless
+      # labelled `full-tests`; pushes to master run every test.
       - name: Tests
-        run: cargo test --workspace --locked
+        env:
+          NEXTEST_PROFILE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-tests') && 'pr' || 'default' }}
+        run: |
+          cargo nextest run --workspace --locked --no-fail-fast
+          cargo test --workspace --locked --doc
+
       # Fuzzing is not a PR-time random campaign, but all deterministic harnesses
       # must continue to compile as codec APIs evolve.
       - name: Fuzz harnesses compile
-        run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
+        run: RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 
-      - name: Frozen runner real-binary smoke and portable checks
-        env:
-          RARS_SMOKE_BINARY: ${{ github.workspace }}/target/debug/rars
+  python:
+    name: Python bindings (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # The oldest version the abi3 wheels claim to support.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      # Several tests check rewritten archives with unrar and skip without it.
+      # Built from source like the release gate: Ubuntu's unrar-free cannot
+      # read RAR 5. Each OS caches its own binary and both share the source
+      # download, whose hash is checked whenever a build needs it.
+      - id: unrar-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/unrar-bin
+          key: unrar-7.1.6-${{ runner.os }}-${{ runner.arch }}-ca5e1da37dd6fa1b78bb5ed675486413f79e4a917709744aa04b6f93dfd914f0
+
+      - if: steps.unrar-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/rarlab-downloads
+          key: unrarsrc-7.1.6-ca5e1da37dd6fa1b78bb5ed675486413f79e4a917709744aa04b6f93dfd914f0
+          enableCrossOsArchive: true
+
+      - name: Fetch unrar source
+        if: steps.unrar-cache.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          cargo build -p rars-cli --locked
-          python3 -m unittest discover -s scripts/hybrid -v
+          set -euo pipefail
+          mkdir -p ~/rarlab-downloads
+          cd ~/rarlab-downloads
+          [ -f unrarsrc-7.1.6.tar.gz ] || curl -sSfLO https://www.rarlab.com/rar/unrarsrc-7.1.6.tar.gz
+          echo "ca5e1da37dd6fa1b78bb5ed675486413f79e4a917709744aa04b6f93dfd914f0  unrarsrc-7.1.6.tar.gz" | sha256sum -c -
+          cd "$GITHUB_WORKSPACE"
+          tar xf ~/rarlab-downloads/unrarsrc-7.1.6.tar.gz
+          mkdir -p ~/unrar-bin
+
+      - name: Build unrar
+        if: runner.os == 'Linux' && steps.unrar-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          make -C unrar -j"$(nproc)"
+          cp unrar/unrar ~/unrar-bin/unrar
+
+      # The project targets an old toolset and SDK, so build with the runner's.
+      - name: Build unrar
+        if: runner.os == 'Windows' && steps.unrar-cache.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          & $msbuild unrar\UnRAR.vcxproj -m -p:Configuration=Release -p:Platform=x64 -p:PlatformToolset=v143 -p:WindowsTargetPlatformVersion=10.0
+          if ($LASTEXITCODE -ne 0) { throw "msbuild failed: $LASTEXITCODE" }
+          Copy-Item unrar\build\unrar64\Release\UnRAR.exe "$HOME\unrar-bin\unrar.exe"
+
+      - name: Install unrar
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo install -m 0755 ~/unrar-bin/unrar /usr/local/bin/unrar
+          unrar | head -2
+
+      - name: Install unrar
+        if: runner.os == 'Windows'
+        run: |
+          "$HOME\unrar-bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          if (-not (Test-Path "$HOME\unrar-bin\unrar.exe")) { throw 'unrar.exe not built' }
+
+      # Until this job existed the suite only ran in the release gate, so a
+      # change could break it on master without any PR showing a failure.
+      - name: Build the extension and run python/tests
+        run: python scripts/test-python-bindings.py
+
+  npm:
+    name: npm package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # build-npm.sh reads the wasm-bindgen version from Cargo.lock.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      # The generated glue only loads a module built against the same
+      # wasm-bindgen crate, so the CLI version follows Cargo.lock. wasm-opt
+      # is left out: build-npm.sh ships unoptimised modules without it, which
+      # is enough to test them.
+      - name: Install wasm-bindgen
+        run: |
+          set -euo pipefail
+          cargo install wasm-bindgen-cli --version "$(python3 scripts/wasm-bindgen-version.py)" --locked
+          wasm-bindgen --version
+
+      # Until this job existed the npm checks only ran in the release gate, so
+      # a change could break them on master without any PR showing a failure.
+      - name: Build the npm package and run its checks
+        run: |
+          ./scripts/build-npm.sh
+          node scripts/test-npm-package.js
 
   native-cli:
     name: Native CLI (${{ matrix.os }})
@@ -100,8 +263,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Test the CLI on the native filesystem
         run: cargo test -p rars-cli --locked
+      # The only aarch64 runner, so the only one that runs the NEON BLAKE2s kernel.
+      - name: Test BLAKE2sp on NEON
+        if: runner.arch == 'ARM64'
+        run: cargo test -p rars --lib --locked blake2s
 
   reader-features:
     name: Independent reader feature matrix
@@ -118,6 +288,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # The consumer builds under target/, which this caches.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Fetch locked dependencies
         run: |
           cargo fetch --locked
@@ -162,51 +336,90 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: powerpc-unknown-linux-gnu
-      # Criterion's alloca dependency builds C even during cargo check.
-      - name: Install PowerPC C compiler
-        run: sudo apt-get update && sudo apt-get install -y gcc-powerpc-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # Compile the binary and tests on a target that exercises the mutex
-      # fallback, without needing an emulator to run them.
+      # fallback, without needing an emulator to run them. Benches are left
+      # out: criterion is only a dev-dependency where 64-bit atomics exist.
       - name: Check library, CLI and tests
-        run: cargo check -p rars -p rars-cli --all-targets --locked --target powerpc-unknown-linux-gnu
+        run: cargo check -p rars -p rars-cli --lib --bins --tests --locked --target powerpc-unknown-linux-gnu
 
+  # Every optional-feature combination of the library, without workspace
+  # feature unification. Running the unit tests is most of each set's time, so
+  # every write set gets a job of its own; the read and recovery sets are
+  # quicker and share two jobs, reusing their dependency builds.
   unit-features:
-    name: Library unit features (${{ matrix.features }})
+    name: Library unit features (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix:
-        features:
-          - none
-          - parallel
-          - encryption
-          - encryption,parallel
-          - recovery
-          - recovery,parallel
-          - recovery,encryption
-          - recovery,encryption,parallel
-          - write
-          - write,parallel
-          - write,encryption
-          - write,encryption,parallel
-          - write,recovery
-          - write,recovery,parallel
-          - write,recovery,encryption
-          - write,recovery,encryption,parallel
+        include:
+          - group: read
+            features: none parallel encryption encryption,parallel
+          - group: recovery
+            features: recovery recovery,parallel recovery,encryption recovery,encryption,parallel
+          - group: write
+            features: write
+            memory: write
+          - group: write+parallel
+            features: write,parallel
+            memory: write,parallel
+          - group: write+encryption
+            features: write,encryption
+          - group: write+encryption+parallel
+            features: write,encryption,parallel
+          - group: write+recovery
+            features: write,recovery
+          - group: write+recovery+parallel
+            features: write,recovery,parallel
+          - group: write+recovery+encryption
+            features: write,recovery,encryption
+          - group: write+recovery+encryption+parallel
+            features: write,recovery,encryption,parallel
     env:
-      CARGO_BUILD_JOBS: 1
+      CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
-      RUST_TEST_THREADS: 2
+      RUST_TEST_THREADS: 4
       RAYON_NUM_THREADS: 2
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test the library without workspace feature unification
-        run: python3 scripts/check-unit-features.py --features '${{ matrix.features }}'
+        with:
+          components: clippy
+      # The group names the cache, and cache keys cannot contain commas.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+          key: ${{ matrix.group }}
+      # As in Rust checks: unoptimised rars spends test runs decoding. The plain
+      # write group stays at opt-level 0, where the 1 MiB-stack test
+      # (a_solid_ppmd_chain_codes_on_a_1_mib_stack) can still catch a large
+      # stack frame that optimisation would hide.
+      - name: Optimise the rars crate in test builds
+        if: matrix.group != 'write'
+        shell: bash
+        run: |
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+          printf '[profile.dev.package.rars]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+      - name: Lint and test the library without workspace feature unification
+        env:
+          SETS: ${{ matrix.features }}
+        run: |
+          set -euo pipefail
+          for features in $SETS; do
+            python3 scripts/check-unit-features.py --features "$features"
+          done
       - name: Check encoder memory bounds without workspace feature unification
-        if: matrix.features == 'write' || matrix.features == 'write,parallel'
-        run: cargo test -p rars --locked --no-default-features --features '${{ matrix.features }}' --test encoder_memory_regression
+        if: matrix.memory != ''
+        env:
+          SETS: ${{ matrix.memory }}
+        run: |
+          set -euo pipefail
+          for features in $SETS; do
+            cargo test -p rars --locked --no-default-features --features "$features" --test encoder_memory_regression
+          done

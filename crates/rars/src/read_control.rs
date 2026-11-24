@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 /// A shared one-way cancellation signal for archive readers.
@@ -53,8 +53,45 @@ impl ReadCancellation {
     }
 }
 
+/// Per-operation cancellation, plus the read policy decoders need to see
+/// without each one taking the whole of [`crate::ArchiveReadOptions`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ReadControl(Option<Arc<Observation>>);
+pub(crate) struct ReadControl(
+    Option<Arc<Observation>>,
+    Rar3VmPrograms,
+    DecodeWorkers,
+    /// Fails a member whose stream ends short of its declared size even when
+    /// its checksum matches; see `ArchiveReadOptions::strict_member_sizes`.
+    bool,
+    /// Set under `ArchiveReadOptions::salvage`, to collect the header damage
+    /// a parse reads past.
+    Option<Arc<crate::header_damage::DamageLog>>,
+    /// `ArchiveReadOptions::max_member_output_bytes`, which under salvage
+    /// also bounds how far a stream that runs past its declared size is
+    /// decoded on into the window.
+    Option<u64>,
+    /// What custom RAR 3 filter programs may still run in this operation,
+    /// across all its members; set when they may run at all.
+    Option<Arc<Mutex<crate::codec::rarvm::VmWork>>>,
+);
+
+/// Whether RAR 3 decoding may run filter programs other than the six
+/// standard ones, which always run as native code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Rar3VmPrograms {
+    #[default]
+    Refuse,
+    Run,
+}
+
+/// Serial by default, so direct codec calls read no input past a member's end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DecodeWorkers {
+    #[default]
+    Serial,
+    Auto,
+    AtMost(usize),
+}
 
 #[derive(Debug)]
 struct Observation {
@@ -72,15 +109,120 @@ impl ReadControl {
     pub(crate) fn is_enabled(&self) -> bool {
         self.0.is_some()
     }
+    pub(crate) fn for_options(options: &crate::ArchiveReadOptions<'_>) -> Self {
+        let mut control = Self::new(options.cancellation);
+        if options.allow_rar3_vm_programs {
+            control.1 = Rar3VmPrograms::Run;
+            control.6 = Some(Arc::new(Mutex::new(
+                crate::codec::rarvm::VmWork::with_floor(crate::codec::rarvm::VM_WORK_ARCHIVE_FLOOR),
+            )));
+        }
+        control.2 = options
+            .rar50_decode_workers
+            .map_or(DecodeWorkers::Auto, DecodeWorkers::AtMost);
+        control.3 = options.strict_member_sizes;
+        if options.salvage {
+            // A failed member's bytes must not depend on how far ahead
+            // workers had decoded.
+            control.2 = DecodeWorkers::Serial;
+            control.4 = Some(crate::header_damage::DamageLog::new());
+            control.5 = options.max_member_output_bytes;
+        }
+        control
+    }
+    /// Whether to salvage: deliver what decodes and read past header damage.
+    pub(crate) fn salvage(&self) -> bool {
+        self.4.is_some()
+    }
+    /// How many bytes a member's stream may decode to in all, under salvage,
+    /// when it runs past its declared size and is decoded on into the window
+    /// for a solid successor: the member output ceiling, if there is one.
+    pub(crate) fn run_on_limit(&self) -> usize {
+        self.5.map_or(usize::MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        })
+    }
+    /// Records header damage a salvaging parse read past.
+    pub(crate) fn report_damage(&self, offset: usize, kind: crate::HeaderDamageKind) {
+        if let Some(log) = &self.4 {
+            log.push(crate::HeaderDamage {
+                offset: offset as u64,
+                kind,
+            });
+        }
+    }
+    /// Drops the damage recorded for offsets in `range`.
+    pub(crate) fn retract_damage(&self, range: std::ops::Range<usize>) {
+        if let Some(log) = &self.4 {
+            log.retract(range.start as u64..range.end as u64);
+        }
+    }
+    /// The header damage recorded so far, in file order.
+    pub(crate) fn take_damage(&self) -> Vec<crate::HeaderDamage> {
+        self.4.as_ref().map(|log| log.take()).unwrap_or_default()
+    }
+    /// Checks a member that passed its checksum, but whose stream ended after
+    /// `decoded` of its `declared` bytes. It passes unless sizes are strict.
+    pub(crate) fn ended_early(&self, declared: u64, decoded: u64) -> Result<()> {
+        if self.3 {
+            Err(Error::MemberEndedEarly { declared, decoded })
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg_attr(
+        any(
+            not(feature = "parallel"),
+            all(target_arch = "wasm32", target_os = "unknown")
+        ),
+        allow(dead_code)
+    )]
+    pub(crate) fn decode_workers(&self) -> DecodeWorkers {
+        self.2
+    }
+    pub(crate) fn set_decode_workers(&mut self, workers: DecodeWorkers) {
+        self.2 = workers;
+    }
+    pub(crate) fn rar3_vm_programs(&self) -> Rar3VmPrograms {
+        self.1
+    }
+    pub(crate) fn set_rar3_vm_programs(&mut self, programs: Rar3VmPrograms) {
+        self.1 = programs;
+    }
+    /// Makes this control draw custom VM program work from the same
+    /// operation-wide budget as `other`, for members decoded under controls
+    /// of their own.
+    pub(crate) fn share_vm_work(&mut self, other: &Self) {
+        self.6.clone_from(&other.6);
+    }
+    /// Runs `f` on the operation-wide custom VM program budget, if there is
+    /// one.
+    pub(crate) fn with_vm_work<T>(
+        &self,
+        f: impl FnOnce(&mut crate::codec::rarvm::VmWork) -> T,
+    ) -> Option<T> {
+        self.6.as_ref().map(|work| {
+            let mut work = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            f(&mut work)
+        })
+    }
     pub(crate) fn new(token: Option<&ReadCancellation>) -> Self {
-        Self(token.map(|token| {
-            Arc::new(Observation {
-                token: token.clone(),
-                observed: AtomicBool::new(false),
-                #[cfg(test)]
-                checks_remaining: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            })
-        }))
+        Self(
+            token.map(|token| {
+                Arc::new(Observation {
+                    token: token.clone(),
+                    observed: AtomicBool::new(false),
+                    #[cfg(test)]
+                    checks_remaining: std::sync::atomic::AtomicUsize::new(usize::MAX),
+                })
+            }),
+            Rar3VmPrograms::Refuse,
+            DecodeWorkers::Serial,
+            false,
+            None,
+            None,
+            None,
+        )
     }
     pub(crate) fn check(&self) -> Result<()> {
         if let Some(state) = &self.0 {

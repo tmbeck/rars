@@ -1,133 +1,16 @@
-use crate::time::extracted_system_time;
 use crate::CliResult;
-use rars::atomic64::AtomicU64;
-use rars::{Archive as DetectedArchive, ArchiveFamily, AttrSource, Error, ExtractedEntryMeta};
-use std::cell::OnceCell;
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use rars::{Archive as DetectedArchive, AttrSource, Error, ExtractedEntryMeta};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::time::SystemTime;
 
-/// Private, same-filesystem storage for a verified extraction's pending outputs.
-pub(crate) struct ExtractionStaging {
-    pub(crate) root: PathBuf,
-    /// Resolve once, on the first alias check. Publication-only staging
-    /// never needs the resolved root.
-    identity: OnceCell<PathBuf>,
-}
-
-impl ExtractionStaging {
-    pub(crate) fn new(out_dir: &Path) -> std::io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(out_dir)?;
-        for _ in 0..128 {
-            let root = out_dir.join(format!(
-                ".rars-extract-{}-{:016x}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&root) {
-                Ok(()) => {
-                    return Ok(Self {
-                        root,
-                        identity: OnceCell::new(),
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not create private extraction storage",
-        ))
-    }
-
-    /// Refuses a destination that resolves into the storage. Returns the
-    /// destination's resolved path when it exists, so callers need not
-    /// resolve it again.
-    pub(crate) fn reject_alias(&self, destination: &Path) -> rars::Result<Option<PathBuf>> {
-        let storage = match self.identity.get() {
-            Some(storage) => storage,
-            None => {
-                let storage = fs::canonicalize(&self.root)?;
-                self.identity.get_or_init(|| storage)
-            }
-        };
-        let mut ancestor = Some(destination);
-        while let Some(path) = ancestor {
-            if missing(path) {
-                ancestor = path.parent();
-                continue;
-            }
-            match fs::canonicalize(path) {
-                Ok(identity) => {
-                    if identity.starts_with(storage) {
-                        return Err(Error::InvalidHeader(
-                            "archive path conflicts with extraction storage",
-                        ));
-                    }
-                    return Ok((path == destination).then_some(identity));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    ancestor = path.parent();
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// Whether `path` certainly does not exist, so resolving it can only fail:
-/// one lstat instead of resolving every component to learn the same. Other
-/// errors are left for `canonicalize` to report. On Windows a failed resolve
-/// is already a single failed open, so the question would only add one.
-#[cfg(unix)]
-fn missing(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|error| {
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn missing(_path: &Path) -> bool {
-    false
-}
-
-impl Drop for ExtractionStaging {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OverwritePolicy {
-    Never,
-    Always,
-}
+pub(crate) use rars::output_staging::{ExtractionStaging, OverwritePolicy};
 
 pub(crate) struct ExtractedOutput {
     pub(crate) name: Vec<u8>,
+    /// The member's stored path, which flattening or renaming may move it from.
+    pub(crate) stored: PathBuf,
     pub(crate) path: PathBuf,
     pub(crate) meta: ExtractedEntryMeta,
-    pub(crate) family: ArchiveFamily,
     pub(crate) restore_metadata: bool,
 }
 
@@ -137,15 +20,14 @@ const FSREDIR_UNIX_SYMLINK: u64 = 0x01;
 const FSREDIR_HARDLINK: u64 = 0x04;
 #[cfg(test)]
 const FSREDIR_FILE_COPY: u64 = 0x05;
-#[cfg(windows)]
-const FHEXTRA_REDIR_DIR: u64 = 0x01;
 
 pub(crate) fn open_output_writer(
     out_dir: &Path,
     relative: &Path,
     directory: bool,
     overwrite: OverwritePolicy,
-) -> rars::Result<(PathBuf, Box<dyn std::io::Write>)> {
+    renames: &mut rars::output_staging::RenameCounters,
+) -> rars::Result<(PathBuf, Box<dyn std::io::Write + Send>)> {
     let mut out_path = checked_output_path(out_dir, relative)?;
     if directory {
         fs::create_dir_all(&out_path)?;
@@ -157,10 +39,8 @@ pub(crate) fn open_output_writer(
             .expect("validated output path has a parent"),
     )?;
     out_path = checked_output_path(out_dir, relative)?;
-    Ok((
-        out_path.clone(),
-        Box::new(create_output_file(&out_path, overwrite)?),
-    ))
+    let (out_path, file) = rars::output_staging::open_in_place(&out_path, overwrite, renames)?;
+    Ok((out_path, Box::new(file)))
 }
 
 /// RAR 5.0 uses `/` as the separator for every host, so a backslash that
@@ -178,12 +58,7 @@ pub(crate) fn open_output_writer(
 /// separator, which is why [`output_relative_path`] still splits on it.
 pub(crate) fn rar50_entry_name(name: &[u8], host_os: u64) -> Vec<u8> {
     const HOST5_UNIX: u64 = 1;
-    if cfg!(unix) && host_os == HOST5_UNIX {
-        return rars::filename::decode_rar50(name).into_owned();
-    }
-    name.iter()
-        .map(|&byte| if byte == b'\\' { b'_' } else { byte })
-        .collect()
+    rars::output_links::rar50_native_name(name, host_os == HOST5_UNIX)
 }
 
 /// [`output_relative_path`] for a RAR 5.0 entry, which does not treat a
@@ -192,117 +67,23 @@ pub(crate) fn rar50_output_relative_path(name: &[u8], host_os: u64) -> CliResult
     relative_path(&rar50_entry_name(name, host_os), false)
 }
 
-pub(crate) fn create_link_output(
-    out_dir: &Path,
-    relative: &Path,
-    target: &Path,
-    link: rars::ExtractedLink<'_>,
-    overwrite: OverwritePolicy,
-    created_paths: &HashMap<PathBuf, PathBuf>,
-) -> rars::Result<(PathBuf, bool)> {
-    // Resolve hard-link/copy sources before touching an existing destination.
-    let source = match link {
-        rars::ExtractedLink::HardLink { .. } | rars::ExtractedLink::FileCopy { .. } => {
-            Some(link_source_path(target, created_paths)?)
-        }
-        rars::ExtractedLink::Symlink { .. } | rars::ExtractedLink::Junction { .. } => None,
-        _ => return Err(Error::InvalidHeader("unsupported archive link type")),
-    };
-    let mut out_path = checked_output_path(out_dir, relative)?;
-    fs::create_dir_all(
-        out_path
-            .parent()
-            .expect("validated output path has a parent"),
-    )?;
-    out_path = checked_output_path(out_dir, relative)?;
-    prepare_redirection_destination(&out_path, overwrite)?;
-    match link {
-        rars::ExtractedLink::Symlink { directory, .. } => {
-            create_symlink_redirection(target, &out_path, u64::from(directory))?;
-            Ok((out_path, false))
-        }
-        rars::ExtractedLink::Junction { .. } => {
-            create_symlink_redirection(target, &out_path, 1)?;
-            Ok((out_path, false))
-        }
-        rars::ExtractedLink::HardLink { .. } => {
-            fs::hard_link(source.expect("source checked above"), &out_path)?;
-            Ok((out_path, true))
-        }
-        rars::ExtractedLink::FileCopy { .. } => {
-            fs::copy(source.expect("source checked above"), &out_path)?;
-            Ok((out_path, true))
-        }
-        _ => Err(Error::InvalidHeader("unsupported archive link type")),
-    }
-}
-
-pub(crate) fn link_source_path<'a>(
-    target: &Path,
-    created_paths: &'a HashMap<PathBuf, PathBuf>,
-) -> rars::Result<&'a Path> {
-    created_paths
-        .get(target)
-        .map(PathBuf::as_path)
-        .ok_or(Error::InvalidHeader(
-            "RAR 5 redirection target was not extracted earlier",
-        ))
-}
-
-fn prepare_redirection_destination(path: &Path, overwrite: OverwritePolicy) -> std::io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => match overwrite {
-            OverwritePolicy::Never => Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "file exists",
-            )),
-            OverwritePolicy::Always => {
-                if metadata.is_dir() {
-                    fs::remove_dir(path)
-                } else {
-                    fs::remove_file(path)
-                }
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(unix)]
-fn create_symlink_redirection(target: &Path, link: &Path, _flags: u64) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_symlink_redirection(target: &Path, link: &Path, flags: u64) -> std::io::Result<()> {
-    if flags & FHEXTRA_REDIR_DIR != 0 {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn create_symlink_redirection(_target: &Path, _link: &Path, _flags: u64) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "symbolic links are not supported on this platform",
-    ))
-}
+pub(crate) use rars::output_links::{create_link_output, link_source_path};
 
 pub(crate) fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::Result<()> {
-    for output in outputs
+    let restored: Vec<_> = outputs
         .iter()
-        .filter(|output| output.restore_metadata && !output.meta.is_directory)
-    {
-        if let Some(time) = extracted_system_time(
-            output.family,
-            output.meta.file_time,
-            output.meta.mtime_refinement,
-        ) {
-            set_modified_time(&output.path, time)?;
-        }
+        .filter(|output| output.restore_metadata)
+        .collect();
+    let mut times = rars::output_times::OutputTimes::new();
+    for output in &restored {
+        times.opened(output.path.clone(), &output.meta);
+    }
+    times.finish();
+    times.restore()?;
+    let (mut directories, files): (Vec<_>, Vec<_>) = restored
+        .into_iter()
+        .partition(|output| output.meta.is_directory);
+    for output in files {
         set_extracted_permissions(
             &output.path,
             output.meta.file_attr,
@@ -310,20 +91,9 @@ pub(crate) fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::R
             false,
         )?;
     }
-    let mut directories: Vec<_> = outputs
-        .iter()
-        .filter(|output| output.restore_metadata && output.meta.is_directory)
-        .collect();
     // Finish descendants before a parent's mode can deny access to them.
     directories.sort_by_cached_key(|output| std::cmp::Reverse(output.path.components().count()));
     for output in directories {
-        if let Some(time) = extracted_system_time(
-            output.family,
-            output.meta.file_time,
-            output.meta.mtime_refinement,
-        ) {
-            set_modified_time(&output.path, time)?;
-        }
         set_extracted_permissions(
             &output.path,
             output.meta.file_attr,
@@ -334,23 +104,215 @@ pub(crate) fn restore_output_metadata(outputs: &[ExtractedOutput]) -> std::io::R
     Ok(())
 }
 
-#[cfg(windows)]
-pub(crate) fn set_modified_time(path: &Path, time: SystemTime) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
-    OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?
-        .set_modified(time)
+/// The modified time and mode a regular file can take before it is
+/// published, or `None` when they wait for the end: a mode that denies its
+/// owner reading would stop a later member copying from it.
+pub(crate) fn early_file_metadata(output: &ExtractedOutput) -> Option<EarlyMetadata> {
+    output
+        .restore_metadata
+        .then(|| early_metadata(&output.meta))
+        .flatten()
 }
 
-#[cfg(not(windows))]
-pub(crate) fn set_modified_time(path: &Path, time: SystemTime) -> std::io::Result<()> {
-    File::open(path)?.set_modified(time)
+/// A file's modified time and mode, set before it is published.
+pub(crate) type EarlyMetadata = (Option<std::time::SystemTime>, Option<u32>);
+
+fn early_metadata(meta: &ExtractedEntryMeta) -> Option<EarlyMetadata> {
+    let mode = extracted_mode(meta.file_attr, meta.attr_source, false);
+    if mode.is_some_and(|mode| mode & 0o400 == 0) {
+        return None;
+    }
+    let modified = meta
+        .modified
+        .and_then(|time| std::time::SystemTime::try_from(time).ok());
+    Some((modified, mode))
+}
+
+/// The permission bits a member's file is created with: its own, when they
+/// can be set before it is published, else 0666.
+pub(crate) fn create_mode(meta: &ExtractedEntryMeta) -> u32 {
+    create_mode_for(early_metadata(meta))
+}
+
+fn create_mode_for(early: Option<EarlyMetadata>) -> u32 {
+    early.and_then(|(_, mode)| mode).unwrap_or(0o666)
+}
+
+/// Whether `file` has exactly the permission bits `mode`.
+#[cfg(unix)]
+pub(crate) fn has_mode(file: &fs::File, mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    file.metadata()
+        .is_ok_and(|metadata| metadata.permissions().mode() & 0o7777 == mode)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn has_mode(_file: &fs::File, _mode: u32) -> bool {
+    false
+}
+
+/// Whether creating a file in one directory with given permission bits
+/// gives it exactly those bits, for each set of bits a file there was created
+/// with: the umask or a default ACL may clear some. Learnt from the first file
+/// created with each, so the others need no change when they are kept. The
+/// CLI never changes its umask.
+#[derive(Clone)]
+pub(crate) struct CreatedModes(std::sync::Arc<[std::sync::atomic::AtomicU8]>);
+
+impl Default for CreatedModes {
+    fn default() -> Self {
+        Self((0..=0o7777).map(|_| Default::default()).collect())
+    }
+}
+
+impl CreatedModes {
+    // Not known yet is 0, as each starts.
+    const KEPT: u8 = 1;
+    const CHANGED: u8 = 2;
+
+    /// Whether `file`, created here with the permission bits `mode` and not
+    /// changed since, has them.
+    #[cfg(unix)]
+    fn kept(&self, file: &fs::File, mode: u32) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        let Some(known) = self.0.get(mode as usize) else {
+            return false;
+        };
+        match known.load(Ordering::Relaxed) {
+            Self::KEPT => true,
+            Self::CHANGED => false,
+            _ => {
+                let Ok(metadata) = file.metadata() else {
+                    return false;
+                };
+                let kept = metadata.permissions().mode() & 0o7777 == mode;
+                known.store(
+                    if kept { Self::KEPT } else { Self::CHANGED },
+                    Ordering::Relaxed,
+                );
+                kept
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn kept(&self, _file: &fs::File, _mode: u32) -> bool {
+        false
+    }
+}
+
+/// A staged file, created and finished on whichever thread writes it. It is
+/// created on its first write or flush, or as it is dropped, so the thread
+/// that opens it pays for no system call. As it is closed it takes its early
+/// metadata through its own descriptor; `set` records whether it did, and
+/// publication sets anything it did not.
+pub(crate) struct StagedFile {
+    file: Result<fs::File, Option<(rars::output_tree::FileDir, std::ffi::OsString)>>,
+    early: Option<EarlyMetadata>,
+    set: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The permission bits it is created with: its member's, when known.
+    create_mode: u32,
+    created_modes: CreatedModes,
+}
+
+impl StagedFile {
+    /// A file created now as `name` in `dir`.
+    pub(crate) fn new(
+        dir: rars::output_tree::FileDir,
+        name: std::ffi::OsString,
+        meta: &ExtractedEntryMeta,
+        created_modes: CreatedModes,
+    ) -> std::io::Result<(Self, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
+        let (mut staged, set) = Self::deferred(dir, name, meta, created_modes);
+        staged.file()?;
+        Ok((staged, set))
+    }
+
+    /// A file to create as `name` in `dir` once it is first used.
+    pub(crate) fn deferred(
+        dir: rars::output_tree::FileDir,
+        name: std::ffi::OsString,
+        meta: &ExtractedEntryMeta,
+        created_modes: CreatedModes,
+    ) -> (Self, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let set = std::sync::Arc::default();
+        let early = early_metadata(meta);
+        let staged = Self {
+            file: Err(Some((dir, name))),
+            early,
+            set: std::sync::Arc::clone(&set),
+            create_mode: create_mode_for(early),
+            created_modes,
+        };
+        (staged, set)
+    }
+
+    fn file(&mut self) -> std::io::Result<&mut fs::File> {
+        if let Err(pending) = &mut self.file {
+            let (dir, name) = pending
+                .take()
+                .ok_or_else(|| std::io::Error::other("the staged file could not be created"))?;
+            self.file = Ok(dir.create_file(&name, self.create_mode)?);
+        }
+        match &mut self.file {
+            Ok(file) => Ok(file),
+            Err(_) => unreachable!("created above"),
+        }
+    }
+}
+
+impl std::io::Write for StagedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file()?.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.file()?.write_all(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file()?.flush()
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let early = self.early;
+        let create_mode = self.create_mode;
+        let created_modes = self.created_modes.clone();
+        // An empty member nothing flushed is still a file.
+        let Ok(file) = self.file() else {
+            return;
+        };
+        let Some((modified, mode)) = early else {
+            return;
+        };
+        let set = (|| {
+            if let Some(modified) = modified {
+                file.set_modified(modified)?;
+            }
+            // Created with its mode, it keeps it unless the umask cleared some.
+            let kept = |mode| mode == create_mode && created_modes.kept(file, mode);
+            if let Some(mode) = mode.filter(|&mode| !kept(mode)) {
+                set_file_mode(file, mode)?;
+            }
+            std::io::Result::Ok(())
+        })();
+        self.set
+            .store(set.is_ok(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn set_file_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_file_mode(_file: &fs::File, _mode: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(unix)]
@@ -362,9 +324,17 @@ fn set_extracted_permissions(
 ) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    if let Some(mode) = extracted_mode(file_attr, attr_source, is_directory) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn extracted_mode(file_attr: u64, attr_source: AttrSource, is_directory: bool) -> Option<u32> {
     const FILE_ATTRIBUTE_READONLY: u64 = 0x01;
 
-    let mode = match attr_source {
+    match attr_source {
         // A DOS attribute word says nothing about permissions except whether
         // the entry is read-only. Everything else is already right: the file
         // was created 0666 & ~umask and the directory 0777 & ~umask, which is
@@ -379,12 +349,7 @@ fn set_extracted_permissions(
         AttrSource::Unix if file_attr & 0o170000 != 0 => Some((file_attr & 0o777) as u32),
         // Missing type bits and unknown (including future) hosts leave modes unchanged.
         _ => None,
-    };
-
-    if let Some(mode) = mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
-    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -397,18 +362,41 @@ fn set_extracted_permissions(
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn extracted_mode(_file_attr: u64, _attr_source: AttrSource, _is_directory: bool) -> Option<u32> {
+    None
+}
+
 pub(crate) fn checked_output_path(out_dir: &Path, rel: &Path) -> rars::Result<PathBuf> {
-    rars::filename::checked_output_path(out_dir, rel).map_err(|error| match error {
+    rars::filename::checked_output_path(out_dir, rel).map_err(path_error)
+}
+
+/// Reports an unsafe output path as a bad header, as every extraction refusal is.
+fn path_error(error: Error) -> Error {
+    match error {
         Error::UnsafePath(message) => Error::InvalidHeader(message),
         other => other,
-    })
+    }
+}
+
+/// Reports an unsafe output path as [`checked_output_path`] does, naming the
+/// member. Other errors pass through unchanged.
+pub(crate) fn refused_path(error: Error, name: &[u8]) -> Error {
+    match error {
+        Error::UnsafePath(_) => rars::output_staging::refused_output(path_error(error), name),
+        other => other,
+    }
 }
 
 pub(crate) fn print_ok_entry(entry: &ExtractedEntryMeta) {
+    print_ok_name(&entry.name, entry.is_directory);
+}
+
+pub(crate) fn print_ok_name(name: &[u8], is_directory: bool) {
     println!(
         "OK {}{}",
-        display_archive_bytes(&entry.name),
-        if entry.is_directory { "/" } else { "" }
+        display_archive_bytes(name),
+        if is_directory { "/" } else { "" }
     );
 }
 
@@ -425,6 +413,72 @@ pub(crate) fn redirection_warning(name: impl AsRef<str>) -> String {
     format!(
         "warning: RAR 5 redirection entry '{}' is not recreated; extraction treats only regular file payloads as writable output",
         display_archive_text(name.as_ref())
+    )
+}
+
+pub(crate) fn incomplete_member_warning(volume: &Path, member: &rars::IncompleteMember) -> String {
+    let missing = match member.missing {
+        rars::MissingPart::Start => "its start is in a missing earlier volume",
+        rars::MissingPart::End => "its end is in a missing later volume",
+        _ => "its start and end are in missing volumes",
+    };
+    format!(
+        "warning: {}: skipped split member '{}': {missing}",
+        volume.display(),
+        display_archive_bytes(&member.name)
+    )
+}
+
+/// A member `test` or `x` failed on and went past. `hint` follows the error.
+pub(crate) fn damaged_member_warning(
+    path: &Path,
+    name: &[u8],
+    error: &rars::Error,
+    hint: &str,
+) -> String {
+    match error.entry_context() {
+        Some(_) => format!("warning: {}: {error}{hint}", path.display()),
+        None => format!(
+            "warning: {}: '{}': {error}{hint}",
+            path.display(),
+            display_archive_bytes(name)
+        ),
+    }
+}
+
+/// A damaged member `x --keep-broken` kept, with what was read of it.
+pub(crate) fn kept_broken_warning(path: &Path, name: &[u8], error: &rars::Error) -> String {
+    format!(
+        "warning: {}: '{}': kept broken: {}",
+        path.display(),
+        display_archive_bytes(name),
+        error.root_cause()
+    )
+}
+
+pub(crate) fn truncation_warning(path: &Path, truncation: &rars::Truncation) -> String {
+    format!("warning: {}: archive is {truncation}", path.display())
+}
+
+/// Warns that an archive ends early, about each malformed block its reader
+/// passed over, and about each damaged header a salvaging read went past.
+pub(crate) fn warn_archive_structure(path: &Path, archive: &DetectedArchive) {
+    for damage in archive.header_damage() {
+        eprintln!("warning: {}: {damage}", path.display());
+    }
+    for skipped in archive.skipped_blocks() {
+        eprintln!("warning: {}: {skipped}", path.display());
+    }
+    if let Some(truncation) = archive.truncation() {
+        eprintln!("{}", truncation_warning(path, truncation));
+    }
+}
+
+pub(crate) fn skipped_link_warning(name: &[u8], target: &[u8]) -> String {
+    format!(
+        "warning: skipping link '{}' -> '{}': it would point outside the output directory",
+        display_archive_bytes(name),
+        display_archive_bytes(target)
     )
 }
 
@@ -477,133 +531,7 @@ fn relative_path(name: &[u8], backslash_is_separator: bool) -> CliResult<PathBuf
     }
 }
 
-fn create_output_file(path: &Path, overwrite: OverwritePolicy) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    match overwrite {
-        OverwritePolicy::Never => {
-            options.create_new(true);
-        }
-        OverwritePolicy::Always => {
-            options.create(true).truncate(true);
-        }
-    }
-    set_no_follow(&mut options);
-    options.open(path)
-}
-
-fn copy_verified_output(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let file_type = fs::symlink_metadata(source)?.file_type();
-    if file_type.is_symlink() {
-        #[cfg(windows)]
-        let flags = {
-            use std::os::windows::fs::FileTypeExt;
-            if file_type.is_symlink_dir() {
-                FHEXTRA_REDIR_DIR
-            } else {
-                0
-            }
-        };
-        #[cfg(not(windows))]
-        let flags = 0;
-        return create_symlink_redirection(&fs::read_link(source)?, destination, flags);
-    }
-    let mut output = create_output_file(destination, OverwritePolicy::Never)?;
-    std::io::copy(&mut File::open(source)?, &mut output)?;
-    Ok(())
-}
-
-fn publish_no_replace(
-    source: &Path,
-    destination: &Path,
-    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    // Directory symlinks cannot be published using Windows hard-link APIs.
-    if fs::symlink_metadata(source)?.file_type().is_symlink() {
-        return copy_verified_output(source, destination);
-    }
-    match link(source, destination) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        // Includes filesystems without hard links and nested destination mounts.
-        // create_new retains the no-overwrite guarantee in this fallback.
-        Err(_) => copy_verified_output(source, destination),
-    }
-}
-
-pub(crate) fn publish_verified_output(
-    source: &Path,
-    destination: &Path,
-    overwrite: OverwritePolicy,
-    hardlink_target: Option<&Path>,
-) -> rars::Result<()> {
-    publish_verified_output_with_rename(
-        source,
-        destination,
-        overwrite,
-        hardlink_target,
-        |from, to| fs::rename(from, to),
-    )
-}
-
-fn publish_verified_output_with_rename(
-    source: &Path,
-    destination: &Path,
-    overwrite: OverwritePolicy,
-    hardlink_target: Option<&Path>,
-    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> rars::Result<()> {
-    match overwrite {
-        OverwritePolicy::Never => publish_no_replace(source, destination, |from, to| {
-            fs::hard_link(hardlink_target.unwrap_or(from), to)
-        })?,
-        OverwritePolicy::Always => match rename(source, destination) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                // Stage on this destination's filesystem before atomic replacement.
-                let staging = ExtractionStaging::new(
-                    destination.parent().expect("validated path has parent"),
-                )?;
-                let local = staging.root.join("payload");
-                // Preserve archive hardlinks when the earlier target was also
-                // published onto this destination's mounted filesystem.
-                let linked =
-                    hardlink_target.is_some_and(|target| fs::hard_link(target, &local).is_ok());
-                if !linked {
-                    copy_verified_output(source, &local)?;
-                }
-                rename(&local, destination)?;
-            }
-            Err(error) => return Err(error.into()),
-        },
-    }
-    remove_staged_output(source)?;
-    Ok(())
-}
-
-fn remove_staged_output(source: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        if fs::symlink_metadata(source)?.file_type().is_symlink_dir() {
-            return fs::remove_dir(source);
-        }
-    }
-    fs::remove_file(source)
-}
-
-#[cfg(unix)]
-fn set_no_follow(options: &mut OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.custom_flags(libc::O_NOFOLLOW);
-}
-
-#[cfg(not(unix))]
-fn set_no_follow(_options: &mut OpenOptions) {
-    // checked_output_path validates archive path components before open. The
-    // standard library does not expose a cross-platform final-component
-    // no-follow flag for this target family.
-}
+pub(crate) use rars::output_staging::publish_verified_output;
 
 #[cfg(test)]
 mod tests {
@@ -612,159 +540,47 @@ mod tests {
         restore_output_metadata, ExtractedOutput,
     };
     use rars::{ArchiveFamily, ExtractedEntryMeta};
+    use std::collections::HashMap;
     use std::fs;
 
     fn scratch(name: &str) -> crate::scratch::Scratch {
         crate::scratch::case(&format!("rars-output-{name}"))
     }
 
+    /// Staged files are created with their member's permission bits. Each
+    /// ends with exactly those bits, whether the umask kept them, so that
+    /// nothing changes them after, or cleared some, so that they are set.
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
     #[test]
-    fn verified_copy_fallback_keeps_no_overwrite_without_hardlinks() {
-        use super::*;
-        let root = scratch("no-hardlink-publication");
-        let source = root.join("source");
-        let destination = root.join("destination");
-        fs::write(&source, b"verified bytes").unwrap();
-        let unsupported =
-            |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-        publish_no_replace(&source, &destination, unsupported).unwrap();
-        assert_eq!(fs::read(&destination).unwrap(), b"verified bytes");
-        fs::write(&source, b"replacement").unwrap();
-        assert_eq!(
-            publish_no_replace(&source, &destination, unsupported)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(fs::read(destination).unwrap(), b"verified bytes");
-    }
-
-    #[test]
-    fn cross_device_publication_stages_beside_the_destination() {
-        use super::*;
-        let root = scratch("cross-device-publication");
-        let source = root.join("source");
-        let parent = root.join("other-mount");
-        fs::create_dir(&parent).unwrap();
-        let destination = parent.join("destination");
-        fs::write(&source, b"verified bytes").unwrap();
-        fs::write(&destination, b"old contents").unwrap();
-        let mut calls = 0;
-        publish_verified_output_with_rename(
-            &source,
-            &destination,
-            OverwritePolicy::Always,
-            None,
-            |from, to| {
-                calls += 1;
-                if calls == 1 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices));
-                }
-                assert!(from.starts_with(&parent));
-                assert_eq!(fs::read(to).unwrap(), b"old contents");
-                fs::rename(from, to)
-            },
-        )
-        .unwrap();
-        assert_eq!(calls, 2);
-        assert_eq!(fs::read(&destination).unwrap(), b"verified bytes");
-        assert!(!source.exists());
-        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cross_device_publication_preserves_archive_hardlinks() {
-        use super::*;
-        use std::os::unix::fs::MetadataExt;
-        for overwrite in [OverwritePolicy::Never, OverwritePolicy::Always] {
-            let root = scratch("cross-device-hardlinks");
-            let staging = ExtractionStaging::new(&root).unwrap();
-            let source = staging.root.join("source");
-            let source_link = staging.root.join("link");
-            fs::write(&source, b"verified bytes").unwrap();
-            fs::hard_link(&source, &source_link).unwrap();
-            let parent = root.join("other-mount");
-            fs::create_dir(&parent).unwrap();
-            let target = parent.join("target");
-            let destination = parent.join("link");
-            // Force the ordinary target through the cross-device copy path.
-            publish_verified_output_with_rename(
-                &source,
-                &target,
-                OverwritePolicy::Always,
-                None,
-                |from, to| {
-                    if from.starts_with(&staging.root) {
-                        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
-                    } else {
-                        fs::rename(from, to)
-                    }
-                },
-            )
-            .unwrap();
-            publish_verified_output_with_rename(
-                &source_link,
-                &destination,
-                overwrite,
-                Some(&target),
-                |from, to| {
-                    if from.starts_with(&staging.root) {
-                        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
-                    } else {
-                        fs::rename(from, to)
-                    }
-                },
-            )
-            .unwrap();
-            let original = fs::metadata(&target).unwrap();
-            let linked = fs::metadata(&destination).unwrap();
+    fn staged_files_end_with_their_members_mode_whatever_the_umask_clears() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("created-modes");
+        let mut tree = rars::output_tree::OutputTree::open(&root).unwrap().unwrap();
+        let dir = tree.file_dir(std::path::Path::new("files")).unwrap();
+        let created_modes = super::CreatedModes::default();
+        let modes = [
+            0o600, 0o644, 0o777, 0o755, 0o664, 0o600, 0o777, 0o644, 0o400,
+        ];
+        for (index, mode) in modes.into_iter().enumerate() {
+            let name = std::ffi::OsString::from(index.to_string());
+            let meta =
+                ExtractedEntryMeta::new(b"member".to_vec(), None, 0o100000 | mode as u64, false)
+                    .with_attr_source(rars::AttrSource::Unix);
+            let (mut file, set) = if index % 2 == 0 {
+                super::StagedFile::deferred(dir.clone(), name, &meta, created_modes.clone())
+            } else {
+                super::StagedFile::new(dir.clone(), name, &meta, created_modes.clone()).unwrap()
+            };
+            file.write_all(b"data").unwrap();
+            drop(file);
+            assert!(set.load(std::sync::atomic::Ordering::Acquire), "{mode:o}");
+            let path = root.join("files").join(index.to_string());
             assert_eq!(
-                (original.dev(), original.ino()),
-                (linked.dev(), linked.ino())
+                fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                mode,
+                "{index}: {mode:o}"
             );
-            assert_eq!(fs::read(destination).unwrap(), b"verified bytes");
-        }
-    }
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn publication_cleans_staged_directory_symlinks() {
-        use super::*;
-        for overwrite in [OverwritePolicy::Never, OverwritePolicy::Always] {
-            let root = scratch("directory-symlink-publication");
-            let directory = root.join("directory");
-            fs::create_dir(&directory).unwrap();
-            let source = root.join("source-link");
-            let destination = root.join("published-link");
-            let result = create_symlink_redirection(&directory, &source, 1);
-            #[cfg(windows)]
-            if result
-                .as_ref()
-                .is_err_and(|error| error.raw_os_error() == Some(1314))
-            {
-                // Windows hosts without symlink privileges cannot exercise this API.
-                return;
-            }
-            result.unwrap();
-            let mut calls = 0;
-            publish_verified_output_with_rename(
-                &source,
-                &destination,
-                overwrite,
-                None,
-                |from, to| {
-                    calls += 1;
-                    if calls == 1 {
-                        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
-                    } else {
-                        fs::rename(from, to)
-                    }
-                },
-            )
-            .unwrap();
-            assert!(fs::symlink_metadata(source).is_err());
-            assert_eq!(fs::read_link(destination).unwrap(), directory);
         }
     }
 
@@ -775,6 +591,8 @@ mod tests {
         let mut state = crate::ExtractOutputState::new(
             &root,
             OverwritePolicy::Always,
+            false,
+            false,
             ArchiveFamily::Rar50Plus,
         );
         state
@@ -802,131 +620,18 @@ mod tests {
                     "archive path conflicts with extraction storage"
                 ))
             ));
-            // The earlier member was published before the alias was refused.
-            assert_eq!(fs::read_dir(&storage).unwrap().count(), 0);
+            // The earlier member was published before the alias was refused,
+            // leaving nothing staged, only perhaps the empty directory files
+            // stage in.
+            let staged: Vec<_> = fs::read_dir(&storage)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| !path.is_dir() || fs::read_dir(path).unwrap().next().is_some())
+                .collect();
+            assert!(staged.is_empty(), "{staged:?}");
             assert!(root.join("ordinary").exists());
         } else {
             assert!(result.is_ok());
-        }
-    }
-
-    #[test]
-    fn alias_checks_return_only_existing_destination_identities() {
-        use super::*;
-        let root = scratch("alias-identities");
-        let staging = ExtractionStaging::new(&root).unwrap();
-        let directory = root.join("ordinary");
-        fs::create_dir(&directory).unwrap();
-        let file = directory.join("file");
-        fs::write(&file, b"ordinary contents").unwrap();
-        for path in [&directory, &file] {
-            assert_eq!(
-                staging.reject_alias(path).unwrap(),
-                Some(fs::canonicalize(path).unwrap())
-            );
-        }
-        assert_eq!(
-            staging
-                .reject_alias(&directory.join("missing/child"))
-                .unwrap(),
-            None
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            assert_eq!(staging.reject_alias(&file.join("child")).unwrap(), None);
-            let dangling = root.join("dangling");
-            symlink(root.join("absent"), &dangling).unwrap();
-            assert_eq!(staging.reject_alias(&dangling).unwrap(), None);
-            let alias = root.join("ordinary-alias");
-            symlink(&file, &alias).unwrap();
-            assert_eq!(
-                staging.reject_alias(&alias).unwrap(),
-                Some(fs::canonicalize(&file).unwrap())
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn alias_checks_reject_missing_descendants_of_a_staging_symlink() {
-        use super::*;
-        use std::os::unix::fs::symlink;
-        let root = scratch("missing-staging-alias");
-        let staging = ExtractionStaging::new(&root).unwrap();
-        let alias = root.join("alias");
-        symlink(&staging.root, &alias).unwrap();
-        // The first check both resolves the staging root and walks past two
-        // missing components to find the alias. Repeat with the cached root.
-        for path in [alias.join("missing/child"), alias, staging.root.clone()] {
-            assert!(matches!(
-                staging.reject_alias(&path),
-                Err(Error::InvalidHeader(
-                    "archive path conflicts with extraction storage"
-                ))
-            ));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn alias_checks_propagate_loops_and_permission_errors() {
-        use super::*;
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let root = scratch("alias-errors");
-        let staging = ExtractionStaging::new(&root).unwrap();
-        let cycle = root.join("cycle");
-        symlink("cycle", &cycle).unwrap();
-        assert!(matches!(staging.reject_alias(&cycle), Err(Error::Io(_))));
-
-        let locked = root.join("locked");
-        fs::create_dir(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
-        let destination = locked.join("missing");
-        let probe = fs::symlink_metadata(&destination);
-        let result = staging.reject_alias(&destination);
-        // Restore search permission before assertions, including on runners
-        // that can bypass the mode bits.
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        match probe {
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                assert!(matches!(
-                    result,
-                    Err(Error::Io(error)) if error.kind == std::io::ErrorKind::PermissionDenied
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("permission-denial case unavailable on privileged runner");
-                assert_eq!(result.unwrap(), None);
-            }
-            other => panic!("unexpected permission probe: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn alias_checks_retry_a_failed_initial_root_resolution() {
-        use super::*;
-        let root = scratch("alias-resolution-retry");
-        let staging = ExtractionStaging::new(&root).unwrap();
-        let ordinary = root.join("ordinary");
-        fs::write(&ordinary, b"ordinary contents").unwrap();
-        fs::remove_dir(&staging.root).unwrap();
-        assert!(matches!(staging.reject_alias(&ordinary), Err(Error::Io(_))));
-        fs::create_dir(&staging.root).unwrap();
-        assert_eq!(
-            staging.reject_alias(&ordinary).unwrap(),
-            Some(fs::canonicalize(&ordinary).unwrap())
-        );
-        #[cfg(unix)]
-        {
-            let alias = root.join("alias");
-            std::os::unix::fs::symlink(&staging.root, &alias).unwrap();
-            assert!(matches!(
-                staging.reject_alias(&alias.join("missing/child")),
-                Err(Error::InvalidHeader(
-                    "archive path conflicts with extraction storage"
-                ))
-            ));
         }
     }
 
@@ -1097,8 +802,13 @@ mod tests {
                     if nonempty {
                         fs::write(destination.join("keep"), b"keep").unwrap();
                     }
-                    let mut state =
-                        crate::ExtractOutputState::new(&root, overwrite, ArchiveFamily::Rar50Plus);
+                    let mut state = crate::ExtractOutputState::new(
+                        &root,
+                        overwrite,
+                        false,
+                        false,
+                        ArchiveFamily::Rar50Plus,
+                    );
                     let (mut meta, mut redirection) = redirection_fixture();
                     meta.name = b"source".to_vec();
                     state
@@ -1198,9 +908,13 @@ mod tests {
         use super::*;
         let dir = scratch("metadata-errors");
         for directory in [false, true] {
-            for timestamp in [None, Some(1_704_067_200)] {
+            for timestamp in [
+                None,
+                Some(rars::Timestamp::from_unix_seconds(1_704_067_200)),
+            ] {
                 let output = ExtractedOutput {
                     name: b"missing".to_vec(),
+                    stored: PathBuf::new(),
                     path: dir.join("missing"),
                     meta: ExtractedEntryMeta::new(
                         b"missing".to_vec(),
@@ -1209,7 +923,6 @@ mod tests {
                         directory,
                     )
                     .with_attr_source(AttrSource::Unix),
-                    family: ArchiveFamily::Rar50Plus,
                     restore_metadata: false,
                 };
                 restore_output_metadata(std::slice::from_ref(&output)).unwrap();
@@ -1296,6 +1009,7 @@ mod tests {
             test_link(link)?,
             overwrite,
             created,
+            &mut Default::default(),
         )
     }
     fn output_path_for_rar50_entry(
@@ -1312,7 +1026,14 @@ mod tests {
         overwrite: super::OverwritePolicy,
     ) -> rars::Result<(std::path::PathBuf, Box<dyn std::io::Write>)> {
         let relative = rars::filename::relative_path(&meta.name, true)?;
-        super::open_output_writer(out, &relative, meta.is_directory, overwrite)
+        super::open_output_writer(
+            out,
+            &relative,
+            meta.is_directory,
+            overwrite,
+            &mut Default::default(),
+        )
+        .map(|(path, writer)| (path, writer as Box<dyn std::io::Write>))
     }
 
     fn redirection_fixture() -> (
@@ -1342,6 +1063,8 @@ mod tests {
             let mut state = crate::ExtractOutputState::new(
                 &dir,
                 OverwritePolicy::Always,
+                false,
+                false,
                 ArchiveFamily::Rar50Plus,
             );
             let (mut meta, mut redirection) = redirection_fixture();
@@ -1412,6 +1135,8 @@ mod tests {
                 let mut state = crate::ExtractOutputState::new(
                     &dir,
                     OverwritePolicy::Always,
+                    false,
+                    false,
                     ArchiveFamily::Rar50Plus,
                 );
                 let (mut meta, mut redirection) = redirection_fixture();
@@ -1477,6 +1202,8 @@ mod tests {
             let mut state = crate::ExtractOutputState::new(
                 &dir,
                 OverwritePolicy::Always,
+                false,
+                false,
                 ArchiveFamily::Rar50Plus,
             );
             let (mut meta, mut redirection) = redirection_fixture();
@@ -1655,16 +1382,26 @@ mod tests {
         let outputs = [
             ExtractedOutput {
                 name: b"payload.exe".to_vec(),
+                stored: std::path::PathBuf::new(),
                 path: file,
-                meta: ExtractedEntryMeta::new(b"payload.exe".to_vec(), 1_704_067_200, 0x20, false),
-                family: ArchiveFamily::Rar50Plus,
+                meta: ExtractedEntryMeta::new(
+                    b"payload.exe".to_vec(),
+                    Some(rars::Timestamp::from_unix_seconds(1_704_067_200)),
+                    0x20,
+                    false,
+                ),
                 restore_metadata: true,
             },
             ExtractedOutput {
                 name: b"nested".to_vec(),
+                stored: std::path::PathBuf::new(),
                 path: dir,
-                meta: ExtractedEntryMeta::new(b"nested".to_vec(), 1_704_067_200, 0x10, true),
-                family: ArchiveFamily::Rar50Plus,
+                meta: ExtractedEntryMeta::new(
+                    b"nested".to_vec(),
+                    Some(rars::Timestamp::from_unix_seconds(1_704_067_200)),
+                    0x10,
+                    true,
+                ),
                 restore_metadata: true,
             },
         ];
@@ -1699,15 +1436,17 @@ mod tests {
                     .to_vec();
                 ExtractedOutput {
                     name: name.clone(),
+                    stored: std::path::PathBuf::new(),
                     path: paths[index].clone(),
                     meta: ExtractedEntryMeta::new(
                         name,
-                        1_704_067_200 + index as u32,
+                        Some(rars::Timestamp::from_unix_seconds(
+                            1_704_067_200 + index as i64,
+                        )),
                         0o040000,
                         true,
                     )
                     .with_attr_source(rars::AttrSource::Unix),
-                    family: ArchiveFamily::Rar50Plus,
                     restore_metadata: true,
                 }
             })

@@ -1,13 +1,6 @@
 //! What each format's writer can be asked for, and one place that says no.
 //!
-//! Every writer used to answer this for itself, in about thirty functions that
-//! nearly all ended the same way: build the set of features this shape of
-//! archive is allowed, compare it with what the caller asked for, and on a
-//! mismatch return a fixed string that never said which option was the problem.
-//! A caller who asked for two things and could only have one was told "writer
-//! feature is not supported" and left to work out which.
-//!
-//! So capability is data here, keyed by format and by the shape of the archive
+//! Capability is data here, keyed by format and by the shape of the archive
 //! being built, and a refusal names the option, the format, and why.
 
 use crate::error::{Error, Result};
@@ -18,8 +11,7 @@ use crate::version::{ArchiveFamily, ArchiveVersion};
 /// How the members of an archive are coded.
 ///
 /// The three arms are the three questions a writer has to answer before it
-/// touches a member, and they used to be three entry points per format that
-/// differed in a handful of lines each.
+/// touches a member.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MemberCoding {
@@ -121,6 +113,7 @@ pub fn supported_features(target: ArchiveVersion, shape: PlanShape) -> FeatureSe
             shape,
         ),
         quick_open: supports(target, WriterOption::Feature(Feature::QuickOpen), shape),
+        blake2sp: supports(target, WriterOption::Feature(Feature::Blake2sp), shape),
     }
 }
 
@@ -143,7 +136,8 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         WriterOption::Feature(Feature::Solid) => shape.compressed,
         WriterOption::Feature(Feature::HeaderEncryption) => matches!(
             target,
-            ArchiveVersion::Rar30
+            ArchiveVersion::Rar29
+                | ArchiveVersion::Rar30
                 | ArchiveVersion::Rar40
                 | ArchiveVersion::Rar50
                 | ArchiveVersion::Rar70
@@ -153,10 +147,12 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         WriterOption::Feature(Feature::QuickOpen) => {
             family == ArchiveFamily::Rar50Plus && !shape.volumes
         }
+        // The hash record arrived with RAR 5.
+        WriterOption::Feature(Feature::Blake2sp) => family == ArchiveFamily::Rar50Plus,
         WriterOption::CompressionLevel => true,
-        // PPMd arrived with RAR 2.9 and left again with RAR 5. The legacy
-        // volume writer takes a packed payload rather than a method, so a
-        // split set is always LZ.
+        // PPMd arrived with RAR 2.9 and left again with RAR 5. A split set
+        // takes the automatic choice only: the volume writer is handed the
+        // method, but asking for one across volumes has never been tested.
         WriterOption::CompressionMethod => {
             matches!(
                 target,
@@ -165,8 +161,8 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
         }
         WriterOption::DictionarySize => !family_is(family, ArchiveFamily::Rar13),
         // RAR 1.3 and 1.5 have no filters at all; RAR 2.0 predates the VM. The
-        // legacy volume writer takes a payload rather than a policy, so a
-        // filter cannot be asked for across a split set.
+        // legacy volume writer is handed a policy, but a named filter across
+        // a split set has never been tested, so a set searches on its own.
         WriterOption::Filter => {
             !matches!(
                 target,
@@ -180,21 +176,44 @@ pub fn supports(target: ArchiveVersion, option: WriterOption, shape: PlanShape) 
             cfg!(feature = "recovery") && family == ArchiveFamily::Rar50Plus
         }
         WriterOption::VolumeSize => true,
-        // No volume writer carries a comment: the legacy one emits the split
-        // member and nothing else, and the RAR 5 one refuses comments outright
-        // because a volume set has no single place to put one.
-        WriterOption::ArchiveComment => !shape.volumes,
+        // A CMT block goes in the first volume. An old-style comment has no
+        // volume layout here, and the RAR 5 volume writer refuses comments.
+        WriterOption::ArchiveComment => {
+            !shape.volumes
+                || matches!(
+                    target,
+                    ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
+                )
+        }
         // Embedded legacy file comments and RAR5 service comments are supported
         // for single archives; volume writers cannot retain their association.
         WriterOption::FileComment => !shape.volumes,
         WriterOption::ArchiveMetadata => family == ArchiveFamily::Rar50Plus && !shape.volumes,
-        WriterOption::Password => true,
+        // RAR 1.3's volume writer has nowhere to carry the encryption state
+        // from one volume to the next.
+        WriterOption::Password => !(family_is(family, ArchiveFamily::Rar13) && shape.volumes),
         // Every writer compresses to a budget now: RAR 5 sizes its blocks by
         // it, and the older ones use it to decide how many members to have in
-        // flight. A legacy volume set is the exception, still built in memory.
+        // flight. A legacy volume set is the exception: it writes one member
+        // at a time, streaming a large one into the volumes.
         WriterOption::MemoryLimit => family == ArchiveFamily::Rar50Plus || !shape.volumes,
-        // Only the RAR 5 engine spills to disk.
-        WriterOption::TempDir => family == ArchiveFamily::Rar50Plus,
+        // RAR 5 spools its members; RAR 1.5 to 4.x spool a large one when the
+        // output cannot seek back to patch its header, RAR 1.3 whatever the
+        // output, a volume set included. A RAR 1.5 to 4.x set can always seek.
+        WriterOption::TempDir => {
+            family == ArchiveFamily::Rar50Plus
+                || family_is(family, ArchiveFamily::Rar13)
+                || (matches!(
+                    target,
+                    ArchiveVersion::Rar13
+                        | ArchiveVersion::Rar14
+                        | ArchiveVersion::Rar15
+                        | ArchiveVersion::Rar20
+                        | ArchiveVersion::Rar29
+                        | ArchiveVersion::Rar30
+                        | ArchiveVersion::Rar40
+                ) && !shape.volumes)
+        }
     }
 }
 
@@ -292,7 +311,7 @@ pub(crate) struct StoreFallback {
     /// Members below this size stay compressed. Where a stored member costs
     /// enough header of its own, swapping a small one can lose more than the
     /// compression was wasting.
-    pub(crate) min_size: usize,
+    pub(crate) min_size: u64,
     /// Whether a solid member may be swapped. RAR 5 runs one dictionary across
     /// every member and cannot go back on what it has already fed in; the
     /// RAR 1.5 family rebuilds its encoder at that point instead.
@@ -311,7 +330,7 @@ impl StoreFallback {
         }
     }
 
-    pub(crate) const fn min_size(mut self, size: usize) -> Self {
+    pub(crate) const fn min_size(mut self, size: u64) -> Self {
         self.min_size = size;
         self
     }
@@ -326,7 +345,7 @@ impl StoreFallback {
         self
     }
 
-    pub(crate) fn applies(&self, solid: bool, unpacked: usize, packed: usize) -> bool {
+    pub(crate) fn applies(&self, solid: bool, unpacked: u64, packed: u64) -> bool {
         if packed < unpacked || self.filter_requested {
             return false;
         }
@@ -361,6 +380,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The format-support cells of `docs/writer-limits.md`, pinned so a
+    /// writer that gains or loses one has to update the table too.
+    #[test]
+    #[cfg(all(feature = "encryption", feature = "recovery"))]
+    fn writer_limits_table_matches_what_each_format_supports() {
+        const WRITER_LIMITS_TABLE: &str = "\
+            rar13 single  solid password --- -------- memory temp\n\
+            rar13 volumes solid -------- --- -------- ------ temp\n\
+            rar14 single  solid password --- -------- memory temp\n\
+            rar14 volumes solid -------- --- -------- ------ temp\n\
+            rar15 single  solid password --- -------- memory temp\n\
+            rar15 volumes solid password --- -------- ------ ----\n\
+            rar20 single  solid password --- -------- memory temp\n\
+            rar20 volumes solid password --- -------- ------ ----\n\
+            rar29 single  solid password -hp -------- memory temp\n\
+            rar29 volumes solid password -hp -------- ------ ----\n\
+            rar30 single  solid password -hp -------- memory temp\n\
+            rar30 volumes solid password -hp -------- ------ ----\n\
+            rar40 single  solid password -hp -------- memory temp\n\
+            rar40 volumes solid password -hp -------- ------ ----\n\
+            rar50 single  solid password -hp recovery memory temp\n\
+            rar50 volumes solid password -hp recovery memory temp\n\
+            rar70 single  solid password -hp recovery memory temp\n\
+            rar70 volumes solid password -hp recovery memory temp\n\
+        ";
+        let columns = [
+            ("solid", WriterOption::Feature(Feature::Solid)),
+            ("password", WriterOption::Password),
+            ("-hp", WriterOption::Feature(Feature::HeaderEncryption)),
+            ("recovery", WriterOption::RecoveryRecord),
+            ("memory", WriterOption::MemoryLimit),
+            ("temp", WriterOption::TempDir),
+        ];
+        let mut table = String::new();
+        for target in ArchiveVersion::ALL {
+            for volumes in [false, true] {
+                let shape = PlanShape::new().compressed(true).volumes(volumes);
+                let shape_name = if volumes { "volumes" } else { "single" };
+                table.push_str(&format!("{target:<6} {shape_name:<7}"));
+                for (name, option) in columns {
+                    if supports(target, option, shape) {
+                        table.push_str(&format!(" {name}"));
+                    } else {
+                        table.push_str(&format!(" {}", "-".repeat(name.len())));
+                    }
+                }
+                table.push('\n');
+            }
+        }
+        assert_eq!(table, WRITER_LIMITS_TABLE, "\n{table}");
     }
 
     /// A refusal is only useful if it can point somewhere, so every option has
@@ -407,6 +478,7 @@ mod tests {
             Feature::Solid => set.solid,
             Feature::HeaderEncryption => set.header_encryption,
             Feature::QuickOpen => set.quick_open,
+            Feature::Blake2sp => set.blake2sp,
         }
     }
 

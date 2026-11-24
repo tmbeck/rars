@@ -5,6 +5,7 @@ use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
 use rars::Error;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -40,21 +41,23 @@ pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
             if !path_starts_with(&paths[0], RAR50_SIGNATURE)? {
                 return Err(parse_error);
             }
-            let bytes = fs::read(&paths[0])?;
             let options = match crate::password::password_bytes(&password) {
                 Some(password) => rars::ArchiveReadOptions::with_password(password),
                 None => rars::ArchiveReadOptions::new(),
             };
-            let repaired = rars::rar50::repair_inline_recovery_bytes_with_options(&bytes, options)
-                .map_err(|repair_error| {
-                    format!(
-                        "failed to parse archive '{}': {}; raw inline recovery repair also failed: {}",
-                        paths[0].display(), parse_error, repair_error
-                    )
-                })?;
-            let report = crate::write_archive_file(&paths[1], |output| {
-                output.write_all(&repaired.data)?;
-                Ok(repaired.report)
+            // Read as needed and published only once the repair parses.
+            let report = rars::rar50::repair_inline_recovery_to_path_with_options(
+                fs::File::open(&paths[0])?,
+                &paths[1],
+                options,
+            )
+            .map_err(|repair_error| {
+                format!(
+                    "failed to parse archive '{}': {}; raw inline recovery repair also failed: {}",
+                    paths[0].display(),
+                    parse_error,
+                    repair_error
+                )
             })?;
             print_repair_report(&paths[1], report);
         }
@@ -239,11 +242,9 @@ fn repaired_volume_path(
         }
     }
     if lower.ends_with(".rar")
-        || lower.rsplit_once('.').is_some_and(|(_, ext)| {
-            ext.len() == 3
-                && ext.starts_with('r')
-                && ext[1..].bytes().all(|byte| byte.is_ascii_digit())
-        })
+        || lower
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| crate::volumes::old_style_index(ext.as_bytes()).is_some())
     {
         let first_out = out_dir.join(file_name);
         let first_out = if lower.ends_with(".rar") {
@@ -330,7 +331,8 @@ mod tests {
             ("set.partx.rar", 1, 2, "set.partx.r00"),
             ("set.part.rar", 0, 2, "set.part.rar"),
             ("set.part1.bin", 0, 2, "repaired.part1.rar"),
-            ("set.rar", 101, 200, "repaired.part102.rar"),
+            ("set.rar", 101, 200, "set.s00"),
+            ("set.rar", 901, 1000, "repaired.part902.rar"),
             ("set.r01", 2, 3, "set.r01"),
             ("set.rXX", 0, 2, "repaired.part1.rar"),
             ("set.rev", 0, 2, "repaired.part1.rar"),

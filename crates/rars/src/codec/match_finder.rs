@@ -71,6 +71,7 @@ pub(crate) struct MatchFinder<const MIN_MATCH: usize, B: Budget = Allowance> {
     head: Buffer<u32, B>,
     prev: Buffer<u32, B>,
     mask: usize,
+    hash_bits: u32,
     /// The highest position inserted so far, and so at least as high as any
     /// position a link can name. Truncated links are read back against it.
     newest: usize,
@@ -78,16 +79,45 @@ pub(crate) struct MatchFinder<const MIN_MATCH: usize, B: Budget = Allowance> {
 
 #[cfg(any(test, feature = "write"))]
 impl<const MIN_MATCH: usize> MatchFinder<MIN_MATCH> {
+    #[cfg(test)]
     pub(crate) fn new(window: usize) -> Self {
         Self::with_allowance(window, &Allowance::default()).expect("unlimited finder allocation")
+    }
+
+    /// More heads keep a long reach from crowding each chain with collisions.
+    #[cfg(feature = "write")]
+    pub(crate) fn for_reach(window: usize, reach: usize) -> Self {
+        Self::build(window, Self::reach_hash_bits(reach), &Allowance::default())
+            .expect("unlimited finder allocation")
+    }
+
+    /// What [`MatchFinder::for_reach`] allocates for this window and reach.
+    #[cfg(feature = "write")]
+    pub(crate) fn bytes_for_reach(window: usize, reach: usize) -> u64 {
+        let links = window
+            .max(1)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX) as u64;
+        let heads = 1u64 << Self::reach_hash_bits(reach);
+        links.saturating_add(heads).saturating_mul(4)
+    }
+
+    /// Heads follow the reach, not the window, so filling ahead offers the same candidates.
+    #[cfg(feature = "write")]
+    fn reach_hash_bits(reach: usize) -> u32 {
+        reach
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros()
+            .clamp(Self::HASH_BITS, 20)
     }
 }
 
 impl<const MIN_MATCH: usize, B: Budget> MatchFinder<MIN_MATCH, B> {
     const HASH_BITS: u32 = match MIN_MATCH {
         3 => 16,
-        4 => 17,
-        _ => panic!("match finder supports MIN_MATCH of 3 or 4"),
+        4 | 6 | 32 => 17,
+        _ => panic!("match finder supports MIN_MATCH of 3, 4, 6 or 32"),
     };
 
     /// Builds a finder that remembers the last `window` positions.
@@ -98,12 +128,16 @@ impl<const MIN_MATCH: usize, B: Budget> MatchFinder<MIN_MATCH, B> {
     /// names the position it named, so that check rejects it the same way it
     /// rejects a match that is merely too far away.
     pub(crate) fn with_allowance(window: usize, allowance: &B) -> Result<Self> {
+        Self::build(window, Self::HASH_BITS, allowance)
+    }
+
+    fn build(window: usize, hash_bits: u32, allowance: &B) -> Result<Self> {
         let window = window
             .max(1)
             .checked_next_power_of_two()
             .ok_or(super::Error::InvalidData("finder window overflows"))?;
         Ok(Self {
-            head: Buffer::filled(1 << Self::HASH_BITS, NO_LINK, allowance)?,
+            head: Buffer::filled(1 << hash_bits, NO_LINK, allowance)?,
             // Zero rather than the sentinel, and nothing reads it either way: a
             // link is only ever followed from a position that has been
             // inserted, and inserting a position writes its slot first. Zero
@@ -111,6 +145,7 @@ impl<const MIN_MATCH: usize, B: Budget> MatchFinder<MIN_MATCH, B> {
             // window wider than the data has reached costs nothing yet.
             prev: Buffer::filled(window, 0, allowance)?,
             mask: window - 1,
+            hash_bits,
             newest: 0,
         })
     }
@@ -120,22 +155,57 @@ impl<const MIN_MATCH: usize, B: Budget> MatchFinder<MIN_MATCH, B> {
         self.head.allowance()
     }
 
-    fn hash(input: &[u8], pos: usize) -> usize {
+    /// How many positions back a link is kept.
+    #[cfg(all(test, feature = "write"))]
+    pub(crate) fn window(&self) -> usize {
+        self.mask + 1
+    }
+
+    fn hash(&self, input: &[u8], pos: usize) -> usize {
         let value = if MIN_MATCH == 3 {
             u32::from(input[pos])
                 | (u32::from(input[pos + 1]) << 8)
                 | (u32::from(input[pos + 2]) << 16)
+        } else if MIN_MATCH == 32 {
+            let (words, _) = input[pos..pos + 32].as_chunks::<8>();
+            let wide = words
+                .iter()
+                .map(|&word| u64::from_le_bytes(word))
+                .fold(0u64, |hash, word| {
+                    (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                });
+            (wide ^ (wide >> 32)) as u32
+        } else if MIN_MATCH == 6 {
+            // Six bytes do not fit the 32-bit mix, so they get a 64-bit one,
+            // whose top bits depend on every byte. One eight-byte load where
+            // the input allows it, the same six bytes either way.
+            let value = match input.get(pos..pos + 8) {
+                Some(word) => {
+                    u64::from_le_bytes(word.try_into().expect("eight bytes")) & 0xFFFF_FFFF_FFFF
+                }
+                None => {
+                    let low = u32::from_le_bytes([
+                        input[pos],
+                        input[pos + 1],
+                        input[pos + 2],
+                        input[pos + 3],
+                    ]);
+                    u64::from(low)
+                        | (u64::from(u16::from_le_bytes([input[pos + 4], input[pos + 5]])) << 32)
+                }
+            };
+            return (value.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - self.hash_bits)) as usize;
         } else {
             u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]])
         };
-        mix(value, Self::HASH_BITS)
+        mix(value, self.hash_bits)
     }
 
     /// Records `pos` as a future match candidate. Positions too close to the
     /// end of the input to fit `MIN_MATCH` bytes are ignored.
     pub(crate) fn insert(&mut self, input: &[u8], pos: usize) {
         if pos + MIN_MATCH <= input.len() {
-            let hash = Self::hash(input, pos);
+            let hash = self.hash(input, pos);
             self.prev[pos & self.mask] = self.head[hash];
             self.head[hash] = pos as u32;
             self.newest = self.newest.max(pos);
@@ -146,7 +216,17 @@ impl<const MIN_MATCH: usize, B: Budget> MatchFinder<MIN_MATCH, B> {
     /// [`NO_POSITION`]. The caller must ensure at least `MIN_MATCH` bytes are
     /// readable at `pos`.
     pub(crate) fn first(&self, input: &[u8], pos: usize) -> usize {
-        resolve(self.newest, self.head[Self::hash(input, pos)])
+        resolve(self.newest, self.head[self.hash(input, pos)])
+    }
+
+    /// For a finder filled ahead: skips candidates an in-order parse at `limit` has not inserted.
+    #[cfg(feature = "write")]
+    pub(crate) fn first_before(&self, pos: usize, limit: usize) -> usize {
+        let mut candidate = self.previous(pos);
+        while candidate != NO_POSITION && candidate >= limit {
+            candidate = self.previous(candidate);
+        }
+        candidate
     }
 
     /// Returns the next-older candidate in `candidate`'s chain, or
@@ -172,7 +252,7 @@ impl<B: Budget> MatchFinder<4, B> {
     #[inline]
     pub(crate) fn insert_and_first(&mut self, input: &[u8], pos: usize) -> usize {
         debug_assert!(pos + 4 <= input.len());
-        self.record_and_first(Self::hash(input, pos), pos)
+        self.record_and_first(self.hash(input, pos), pos)
     }
 
     #[inline]
@@ -310,6 +390,48 @@ impl<B: Budget> MatchFinder<4, B> {
     }
 }
 
+/// The most runs [`TreeMatchFinder::matches`] reports for one position.
+pub(crate) const TREE_MAX_RUNS: usize = 8;
+
+/// A match an optimal parse's collector committed to, whose interior it does
+/// not search.
+///
+/// The parse commits too, but it can reach a long match sooner, through a
+/// remembered distance the collector never sees, step over the position where
+/// the collector committed, and land inside the collector's match with nothing
+/// searched there. Every byte to the end of that match would then be priced
+/// as a literal. So the parse looks up what is left of the committed match
+/// where it lands, which a search there would have found at least.
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommittedMatch {
+    start: usize,
+    /// The first position past the committed reach.
+    pub(crate) end: usize,
+    length: u32,
+    distance: u32,
+}
+
+#[cfg(feature = "write")]
+impl CommittedMatch {
+    /// `run`, found at `pos`, committed to as far as `reach`.
+    pub(crate) fn at(pos: usize, reach: usize, run: (u32, u32)) -> Self {
+        Self {
+            start: pos,
+            end: pos + reach,
+            length: run.0,
+            distance: run.1,
+        }
+    }
+
+    /// What is left of the committed match at `pos`, inside its reach, if
+    /// that is still a match.
+    pub(crate) fn tail(&self, pos: usize) -> Option<(u32, u32)> {
+        let length = (self.length as usize).checked_sub(pos.checked_sub(self.start)?)?;
+        (pos < self.end && length >= 4).then_some((length as u32, self.distance))
+    }
+}
+
 /// A binary-tree match finder, after LZMA's BT4.
 ///
 /// Positions sharing a hash of their first four bytes form a binary search
@@ -337,6 +459,16 @@ impl TreeMatchFinder {
 impl<B: Budget> TreeMatchFinder<B> {
     const HASH_BITS: u32 = 17;
     const MIN_MATCH: usize = 4;
+    /// The most runs one position reports: the longest found.
+    ///
+    /// A descent through noise lengthens its match a byte or two at a time,
+    /// reporting each step, where a chain walk in recency order finds few
+    /// improvements. Uncapped, two-symbol noise averaged over twelve runs a
+    /// position, and a block job seeding a tree from a 4 MiB dictionary of it
+    /// counted 229 MiB against the 151 MiB it is charged; at eight it counts
+    /// 133 MiB. On 32 MiB each of text, source and binaries at level 3 the
+    /// cap moves the output by at most five bytes.
+    const MAX_RUNS: usize = TREE_MAX_RUNS;
 
     /// Builds a finder that remembers the last `window` positions, at eight
     /// bytes of links per byte of window.
@@ -428,6 +560,7 @@ impl<B: Budget> TreeMatchFinder<B> {
         let mut longest = Self::MIN_MATCH - 1;
         let mut budget = cut;
         let mut floor = pos;
+        let first = out.len();
         loop {
             // A candidate that does not step back is a reused slot or the
             // sentinel; one further back than the window has fallen out of it.
@@ -455,7 +588,16 @@ impl<B: Budget> TreeMatchFinder<B> {
                 }
                 if len > longest {
                     if pos - current <= max_distance {
-                        out.push((len as u32, (pos - current) as u32))?;
+                        let run = (len as u32, (pos - current) as u32);
+                        if out.len() - first == Self::MAX_RUNS {
+                            // Full: the shortest run gives way, and the
+                            // lengths it covered fall to the next one's
+                            // distance.
+                            out[first..].rotate_left(1);
+                            *out.last_mut().expect("a full list holds runs") = run;
+                        } else {
+                            out.push(run)?;
+                        }
                     }
                     longest = len;
                     if len == len_limit {
@@ -479,6 +621,128 @@ impl<B: Budget> TreeMatchFinder<B> {
                 ptr0 = pair;
                 len0 = len;
                 current = resolve(pos, self.son[ptr0]);
+            }
+        }
+    }
+}
+
+/// Where the same long stretch of bytes last began, for a match finder that
+/// stops at a nice length.
+///
+/// A finder that stops at the first match long enough to commit to finds the
+/// nearest copy of a prefix, and the copy that runs on can be further back.
+/// The tree cannot hold that one: a node that matches the new position as far
+/// as the descent compares gives its place to it, so it keeps one position
+/// for every distinct prefix of the nice length, the newest. This keeps one
+/// for every distinct `span` bytes instead, by a rolling hash of the `span`
+/// bytes at each position, so the newest earlier position with the same hash
+/// is the nearest copy of the whole stretch, which a parse can take as the
+/// longest match there is.
+///
+/// Positions go in one at a time, in order. What it holds at a position is a
+/// property of the bytes before it and nothing else, so two parses of the same
+/// window that searched different positions see the same candidates.
+#[cfg(feature = "write")]
+#[derive(Debug)]
+pub(crate) struct WindowIndex<B: Budget = Allowance> {
+    table: Buffer<u32, B>,
+    shift: u32,
+    span: usize,
+    /// The weight of a window's first byte, for rolling it out.
+    first_weight: u64,
+    hash: u64,
+    /// The position `hash` covers, or [`NO_POSITION`] before the first.
+    at: usize,
+}
+
+#[cfg(feature = "write")]
+impl<B: Budget> WindowIndex<B> {
+    const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    /// An index of `span`-byte stretches for a window this long, a slot for
+    /// every sixteen positions in it, between 4,096 and 262,144 slots: at most
+    /// a mebibyte. Slots are shared by hash and the newest position takes one,
+    /// so a stretch further back than a few times the slot count has usually
+    /// been overwritten. A stretch that repeats is found at its nearest copy,
+    /// which is the one worth finding.
+    pub(crate) fn with_allowance(window: usize, span: usize, allowance: &B) -> Result<Self> {
+        let slots = (window / 16).clamp(1 << 12, 1 << 18).next_power_of_two();
+        let first_weight = (1..span).fold(1u64, |weight, _| weight.wrapping_mul(Self::MULTIPLIER));
+        Ok(Self {
+            table: Buffer::filled(slots, NO_LINK, allowance)?,
+            shift: 64 - slots.trailing_zeros(),
+            span,
+            first_weight,
+            hash: 0,
+            at: NO_POSITION,
+        })
+    }
+
+    /// Takes `pos` in and returns the newest earlier position whose `span`
+    /// bytes hashed the same, or [`NO_POSITION`]. A position with fewer than
+    /// `span` bytes left has no stretch to index. The caller confirms a
+    /// candidate by comparing bytes, since a hash can collide.
+    pub(crate) fn insert(&mut self, input: &[u8], pos: usize) -> usize {
+        let Some(last) = pos.checked_add(self.span).filter(|&end| end <= input.len()) else {
+            self.at = NO_POSITION;
+            return NO_POSITION;
+        };
+        if self.at != NO_POSITION && self.at + 1 == pos {
+            let outgoing = u64::from(input[pos - 1]).wrapping_mul(self.first_weight);
+            self.hash = self
+                .hash
+                .wrapping_sub(outgoing)
+                .wrapping_mul(Self::MULTIPLIER)
+                .wrapping_add(u64::from(input[last - 1]));
+        } else {
+            self.hash = input[pos..last].iter().fold(0u64, |hash, &byte| {
+                hash.wrapping_mul(Self::MULTIPLIER)
+                    .wrapping_add(u64::from(byte))
+            });
+        }
+        self.at = pos;
+        let slot = self.slot(self.hash);
+        let previous = resolve(pos, self.table[slot]);
+        self.table[slot] = pos as u32;
+        previous
+    }
+
+    fn slot(&self, hash: u64) -> usize {
+        (hash.wrapping_mul(Self::MULTIPLIER) >> self.shift) as usize
+    }
+
+    /// The distances back to the newest earlier copies of the stretches that
+    /// start just after `pos`, the position last inserted, one for each of
+    /// the next `ahead.len()` positions that has a stretch, nearest stretch
+    /// first and [`NO_POSITION`] where there is none.
+    ///
+    /// A slot is shared, so one stretch's copy is lost whenever a stretch
+    /// inserted after it hashes to the same slot. Over a repeat the same
+    /// stretches meet the same neighbours every time round, so a stretch that
+    /// lost its copy once loses it every time. Asking after its neighbours as
+    /// well finds the copy through any one that kept theirs; nothing older
+    /// than `pos` has been inserted for them, so their copies are where the
+    /// table left them. A match at one of these distances starts at `pos` only
+    /// if the bytes before the stretch match too, which the caller measures.
+    pub(crate) fn distances_ahead(&self, input: &[u8], pos: usize, ahead: &mut [usize]) {
+        ahead.fill(NO_POSITION);
+        if self.at != pos {
+            return;
+        }
+        let mut hash = self.hash;
+        for (step, distance) in (1..).zip(ahead.iter_mut()) {
+            let start = pos + step;
+            let Some(&incoming) = input.get(start + self.span - 1) else {
+                return;
+            };
+            let outgoing = u64::from(input[start - 1]).wrapping_mul(self.first_weight);
+            hash = hash
+                .wrapping_sub(outgoing)
+                .wrapping_mul(Self::MULTIPLIER)
+                .wrapping_add(u64::from(incoming));
+            let copy = resolve(pos, self.table[self.slot(hash)]);
+            if copy < pos {
+                *distance = start - copy;
             }
         }
     }
@@ -734,11 +998,12 @@ mod tests {
 
     fn raw_collision_fixture() -> Vec<u8> {
         let prefix = b"abcd";
-        let hash = MatchFinder::<4>::hash(prefix, 0);
+        let finder = MatchFinder::<4>::new(64);
+        let hash = finder.hash(prefix, 0);
         let collision = (0u32..1 << 24)
             .find_map(|upper| {
                 let word = (u32::from(b'a') | (upper << 8)).to_le_bytes();
-                (word[1] != b'b' && MatchFinder::<4>::hash(&word, 0) == hash).then_some(word)
+                (word[1] != b'b' && finder.hash(&word, 0) == hash).then_some(word)
             })
             .unwrap();
         let mut input = vec![0; 48];
@@ -833,6 +1098,90 @@ mod tests {
     }
 
     #[test]
+    fn a_position_reports_at_most_eight_runs_and_keeps_the_longest() {
+        // Two-symbol noise, where a descent lengthens its match a byte at a
+        // time and would report a run for each step.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let input: Vec<u8> = (0..4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b'a' + (state & 1) as u8
+            })
+            .collect();
+        let all = tree_matches_at_every_position(&input, usize::MAX);
+        let mut capped = 0;
+        for (pos, runs) in all.iter().enumerate() {
+            assert!(runs.len() <= TreeMatchFinder::<super::Allowance>::MAX_RUNS);
+            assert!(runs.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            capped += usize::from(runs.len() == TreeMatchFinder::<super::Allowance>::MAX_RUNS);
+            let longest = (1..=pos)
+                .map(|distance| {
+                    (0..input.len() - pos)
+                        .take_while(|&at| input[pos + at] == input[pos + at - distance])
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            let reported = runs.last().map_or(0, |&(length, _)| length as usize);
+            assert_eq!(reported, if longest >= 4 { longest } else { 0 }, "{pos}");
+        }
+        assert!(capped > 0, "the noise never filled a position's runs");
+    }
+
+    #[test]
+    #[cfg(feature = "write")]
+    fn a_stretch_is_found_at_its_nearest_earlier_copy() {
+        // Noise repeating every 300 bytes, with a stray byte in the third
+        // copy. Each 64-byte stretch's nearest earlier copy is a whole number
+        // of periods back, the fewest that miss the stray byte.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let period: Vec<u8> = (0..300)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut input = period.repeat(5);
+        input[700] ^= 1;
+        // The most slots there are, so no two of these stretches share one.
+        let mut index =
+            super::WindowIndex::with_allowance(1 << 22, 64, &super::Allowance::default()).unwrap();
+        // The stray byte breaks every stretch over it, and its copies.
+        let stray = |start: usize| (start..start + 64).contains(&700);
+        let nearest_copy = |start: usize| {
+            (1..=start / 300)
+                .map(|periods| start - periods * 300)
+                .find(|&copy| !stray(start) && !stray(copy))
+        };
+        let mut ahead = [0; 4];
+        for pos in 0..input.len() {
+            let found = index.insert(&input, pos);
+            if pos + 64 > input.len() {
+                assert_eq!(found, NO_POSITION, "{pos}");
+                continue;
+            }
+            assert_eq!(found, nearest_copy(pos).unwrap_or(NO_POSITION), "{pos}");
+
+            // The stretches after this one, asked after from here, report
+            // their own nearest copies.
+            index.distances_ahead(&input, pos, &mut ahead);
+            for (step, &distance) in (1..).zip(&ahead) {
+                let start = pos + step;
+                let expected = if start + 64 > input.len() {
+                    NO_POSITION
+                } else {
+                    nearest_copy(start).map_or(NO_POSITION, |copy| start - copy)
+                };
+                assert_eq!(distance, expected, "{pos} + {step}");
+            }
+        }
+    }
+
+    #[test]
     fn a_spent_budget_ends_the_descent_but_keeps_what_it_found() {
         let input = b"abcdeXXXXX_abcdfYYYY__abcdeZZ";
         let all = tree_matches_at_every_position(input, 1);
@@ -859,6 +1208,30 @@ mod tests {
         finder.matches(&input, 0, 16, 0, 8, &mut matches).unwrap();
         finder.matches(&input, 16, 16, 8, 8, &mut matches).unwrap();
         assert!(matches.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "write")]
+    fn heads_follow_the_reach_between_the_default_and_a_mebibyte() {
+        let heads = |reach| MatchFinder::<3>::for_reach(reach, reach).head.len();
+        assert_eq!(heads(1000), 1 << 16);
+        assert_eq!(heads(300_000), 1 << 19);
+        assert_eq!(heads(1 << 20), 1 << 20);
+        assert_eq!(heads(4 << 20), 1 << 20);
+        assert_eq!(MatchFinder::<4>::for_reach(1000, 1000).head.len(), 1 << 17);
+    }
+
+    #[test]
+    #[cfg(feature = "write")]
+    fn a_finder_for_a_reach_is_priced_at_what_it_allocates() {
+        for (window, reach) in [(1, 1), (1000, 1000), (5000, 4 << 20), (6 << 20, 4 << 20)] {
+            let finder = MatchFinder::<4>::for_reach(window, reach);
+            assert_eq!(
+                MatchFinder::<4>::bytes_for_reach(window, reach),
+                4 * (finder.head.len() + finder.prev.len()) as u64,
+                "window {window}, reach {reach}"
+            );
+        }
     }
 
     #[test]

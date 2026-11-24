@@ -1,5 +1,3 @@
-#![cfg(feature = "write")]
-
 use rars::rar13::{extract_volumes_to, file_checksum, Archive, Entry};
 use rars::{detect_archive_family, find_archive_start, ArchiveFamily, Error};
 use std::cell::RefCell;
@@ -18,6 +16,7 @@ const README_COMPRESSED: &[u8] = include_bytes!("fixtures/rar13/README.RAR");
 const README_STORE: &[u8] = include_bytes!("fixtures/rar13/README_store.rar");
 const README_EXPECTED: &[u8] = include_bytes!("fixtures/rar13/README");
 const CMULTI_EXPECTED: &[u8] = include_bytes!("fixtures/rar13/CMULTI.TXT");
+#[cfg(feature = "encryption")]
 const STOREPWD: &[u8] = include_bytes!("fixtures/rar13/STOREPWD.RAR");
 const SFXSRC: &[u8] = include_bytes!("fixtures/rar13/SFXSRC.EXE");
 const SOLID: &[u8] = include_bytes!("fixtures/rar13/SOLID.RAR");
@@ -36,6 +35,7 @@ const CMULTIV_R05: &[u8] = include_bytes!("fixtures/rar13/CMULTIV.R05");
 const CMULTIV_R06: &[u8] = include_bytes!("fixtures/rar13/CMULTIV.R06");
 const RAR140_NOAV: &[u8] = include_bytes!("fixtures/rar13/rar140_av/rar140_noav_baseline.rar");
 const RAR140_AV: &[u8] = include_bytes!("fixtures/rar13/rar140_av/rar140_av_patched.rar");
+#[cfg(feature = "encryption")]
 const ENCRYPTED_SPLIT: [&[u8]; 3] = [
     include_bytes!("fixtures/rar13/encrypted_split/ESPLIT.RAR"),
     include_bytes!("fixtures/rar13/encrypted_split/ESPLIT.R00"),
@@ -85,6 +85,7 @@ fn ignores_a_cleared_solid_flag() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn decrypts_a_rar1402_compressed_member_across_volume_boundaries() {
     let volumes: Vec<_> = ENCRYPTED_SPLIT
         .iter()
@@ -259,7 +260,7 @@ fn decodes_real_rar1402_stored_file() {
     assert_eq!(entry.name, b"README");
     assert_eq!(entry.header.pack_size, README_EXPECTED.len() as u32);
     assert_eq!(entry.header.unp_size, README_EXPECTED.len() as u32);
-    assert_eq!(entry.header.file_crc, 0xe079);
+    assert_eq!(entry.header.file_crc, 0x0fd8);
     assert_eq!(entry.header.head_size, 27);
     assert_eq!(entry.header.file_attr, 0x20);
     assert_eq!(entry.header.flags, 0);
@@ -281,8 +282,8 @@ fn real_rar1402_stored_checksum_matches_rolling_sum_rotate() {
     let entry = &archive.entries[0];
     let decoded = collect_entry(&archive, entry, None).expect("stored data");
 
-    assert_eq!(entry.header.file_crc, 0xe079);
-    assert_eq!(file_checksum(&decoded), 0xe079);
+    assert_eq!(entry.header.file_crc, 0x0fd8);
+    assert_eq!(file_checksum(&decoded), 0x0fd8);
     entry
         .verify_checksum(&decoded)
         .expect("RAR 1.3 rolling checksum");
@@ -294,9 +295,9 @@ fn decodes_real_rar1402_compressed_file() {
     assert_eq!(archive.entries.len(), 1);
     let entry = &archive.entries[0];
     assert_eq!(entry.name, b"README");
-    assert_eq!(entry.header.pack_size, 1078);
+    assert_eq!(entry.header.pack_size, 749);
     assert_eq!(entry.header.unp_size, README_EXPECTED.len() as u32);
-    assert_eq!(entry.header.file_crc, 0xe079);
+    assert_eq!(entry.header.file_crc, 0x0fd8);
     assert_eq!(entry.header.method, 3);
     assert!(!entry.is_stored());
 
@@ -304,7 +305,7 @@ fn decodes_real_rar1402_compressed_file() {
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README");
     assert_eq!(extracted[0].data, README_EXPECTED);
-    assert_eq!(file_checksum(&extracted[0].data), 0xe079);
+    assert_eq!(file_checksum(&extracted[0].data), 0x0fd8);
 }
 
 #[test]
@@ -446,9 +447,9 @@ fn parses_encrypted_compressed_file_metadata() {
     let entry = &archive.entries[0];
 
     assert_eq!(entry.name, b"README");
-    assert_eq!(entry.header.pack_size, 1078);
+    assert_eq!(entry.header.pack_size, 749);
     assert_eq!(entry.header.unp_size, README_EXPECTED.len() as u32);
-    assert_eq!(entry.header.file_crc, 0xe079);
+    assert_eq!(entry.header.file_crc, 0x0fd8);
     assert_eq!(entry.header.flags, 0x04);
     assert_eq!(entry.header.method, 3);
     assert!(entry.is_encrypted());
@@ -456,6 +457,7 @@ fn parses_encrypted_compressed_file_metadata() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn decodes_real_rar1402_encrypted_compressed_file() {
     let archive =
         Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
@@ -466,10 +468,11 @@ fn decodes_real_rar1402_encrypted_compressed_file() {
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"README");
     assert_eq!(extracted[0].data, README_EXPECTED);
-    assert_eq!(file_checksum(&extracted[0].data), 0xe079);
+    assert_eq!(file_checksum(&extracted[0].data), 0x0fd8);
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extract_to_decodes_real_rar1402_encrypted_compressed_file() {
     #[derive(Clone)]
     struct SharedWriter(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
@@ -497,7 +500,7 @@ fn extract_to_decodes_real_rar1402_encrypted_compressed_file() {
 
     let extracted = extracted.borrow();
     assert_eq!(&*extracted, README_EXPECTED);
-    assert_eq!(file_checksum(&extracted), 0xe079);
+    assert_eq!(file_checksum(&extracted), 0x0fd8);
 }
 
 #[test]
@@ -529,6 +532,7 @@ fn rejects_truncated_compressed_payload() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn decodes_real_rar1402_encrypted_stored_file() {
     let archive = Archive::parse(STOREPWD).expect("parse encrypted stored RAR 1.402 archive");
     assert_eq!(archive.entries.len(), 1);
@@ -736,6 +740,7 @@ fn expected_repeatb() -> Vec<u8> {
 /// different way of getting at the bytes, so the archives they produce have to
 /// be the same archives.
 #[test]
+#[cfg(feature = "write")]
 fn streaming_and_buffered_writers_agree_byte_for_byte() {
     use rars::rar13::{
         write_compressed_archive_with_comment, write_stored_archive_with_comment,
@@ -841,6 +846,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
 /// RAR 1.3 has no filters, so a filter policy has to be turned away rather
 /// than routed into a compression engine it does not have.
 #[test]
+#[cfg(feature = "write")]
 fn a_filter_policy_is_refused_by_name() {
     use rars::rar13::{write_streaming_archive_to, StreamingEntry, WriterOptions};
     use rars::{

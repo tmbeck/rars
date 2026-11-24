@@ -36,7 +36,7 @@ fn entry(data: &[u8], encrypted: bool) -> ArchiveEntry {
     }
 }
 fn options(version: ArchiveVersion) -> WriterOptions {
-    WriterOptions::new(version, FeatureSet::store_only())
+    WriterOptions::new(version, FeatureSet::store_only()).with_compression_level(1)
 }
 fn archive(kind: FilterKind, encrypted: bool, version: ArchiveVersion) -> Archive {
     ArchiveReader::read_owned(
@@ -61,6 +61,9 @@ fn disk_scratch_handles_all_filters_encryption_and_parallel_entry_points() {
             FilterKind::Delta { channels: 3 },
         ] {
             for encrypted in [false, true] {
+                if encrypted && !cfg!(feature = "encryption") {
+                    continue;
+                }
                 let archive = archive(kind, encrypted, version);
                 let mut options = ArchiveReadOptions::new()
                     .with_rar50_buffered_decode_limit(1024)
@@ -159,23 +162,28 @@ fn integrity_and_sink_failures_release_scratch() {
 fn split_filtered_members_use_scratch_and_keep_limit_errors() {
     let dir = scratch::case("reader-scratch-split");
     for encrypted in [false, true] {
+        if encrypted && !cfg!(feature = "encryption") {
+            continue;
+        }
+        let member = entry(&payload(), encrypted);
+        // Past any volume's headers, yet still splits the member.
         let mut sink = rars::rar50::CollectedVolumes::new();
         rars::rar50::write_streaming_volumes_to(
-            &[entry(&payload(), encrypted)],
+            std::slice::from_ref(&member),
             options(ArchiveVersion::Rar50),
             rars::rar50::ArchiveExtras::default()
                 .with_filter_policy(FilterPolicy::explicit(FilterKind::E8)),
-            64,
+            4096,
             &mut sink,
             &rars::WriterResources::default().with_temp_dir(&*dir),
         )
         .unwrap();
-        let volumes: Vec<_> = sink
-            .take()
+        let volumes = sink.take();
+        let volumes: Vec<_> = volumes
             .into_iter()
             .map(|bytes| ArchiveReader::read_owned(bytes).unwrap())
             .collect();
-        assert!(volumes.len() > 1);
+        assert!(volumes.len() > 2, "{} volumes", volumes.len());
         for disk in [1_000_000, 100] {
             let policy = Rar50Scratch::new(&*dir, disk);
             let mut options = ArchiveReadOptions::new()

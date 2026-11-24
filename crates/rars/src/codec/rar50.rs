@@ -1,20 +1,35 @@
+#[cfg(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod block_ops;
+#[cfg(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod blocks_ahead;
 #[cfg(feature = "write")]
 mod encoder;
+mod filter_thread;
 #[cfg(feature = "write")]
 pub use encoder::{
     encode_compressed_block, encode_literal_only, encode_lz_member, encode_lz_member_with_history,
     encode_lz_member_with_history_and_options, encode_lz_member_with_options, encode_table_lengths,
     encode_table_lengths_with_bit_count, EncodeOptions, Unpack50Encoder,
 };
+#[cfg(feature = "write")]
+pub(crate) use encoder::{
+    encode_filtered_run, encode_owned_member, filter_run_in_place,
+    filter_streaming_blocks_in_place, filtered_owned_member, filtered_run_bytes, packed_index_fits,
+    packed_most, searches_tree, streaming_blocks_in_window, streaming_blocks_with_finder,
+    BlockSplitter, EncodeFilter, FilteredRunBlocks, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS,
+    MAX_LZ_BLOCK_SIZE,
+};
 #[cfg(all(test, feature = "write"))]
 pub(crate) use encoder::{
     encode_lz_member_with_options_and_progress, encode_lz_reader_to, filtered_lz_member,
 };
-#[cfg(feature = "write")]
-pub(crate) use encoder::{
-    encode_owned_member, filtered_owned_member, streaming_blocks_with_allowance, BlockSplitter,
-    LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE,
-};
+pub(crate) use filter_thread::FILTER_THREAD_BYTES;
 
 use super::filters::{self, DeltaErrorMessages};
 use super::workspace::{Allowance, Budget, Buffer};
@@ -31,6 +46,8 @@ pub const LENGTH_TABLE_SIZE: usize = 44;
 const DEFAULT_DICTIONARY_SIZE: usize = 4 * 1024 * 1024;
 const MAX_INITIAL_OUTPUT_CAPACITY: usize = 1024 * 1024;
 const STREAM_FLUSH_THRESHOLD: usize = 64 * 1024;
+// Literals decoded per burst before the loop polls again.
+const LITERAL_BURST: usize = 256;
 /// The longest filter the streaming decoder holds back to apply in place:
 /// unrar's `MAX_FILTER_BLOCK_SIZE`. A longer one ends streaming with
 /// `StreamDecodeError::FilteredMember`, leaving the member to a caller that
@@ -226,7 +243,7 @@ pub fn read_level_lengths(input: &[u8]) -> Result<([u8; LEVEL_TABLE_SIZE], usize
             pos += 1;
         }
     }
-    Ok((lengths, bits.bit_pos))
+    Ok((lengths, bits.position()))
 }
 
 #[derive(Debug)]
@@ -295,8 +312,7 @@ fn read_table_lengths_with_allowance<B: Budget>(
     let table_size = table_length_count(algorithm_version)?;
     let (level_lengths, level_bits) = read_level_lengths(input)?;
     let level_decoder = HuffmanState::from_lengths(&level_lengths, allowance)?;
-    let mut bits = BitReader::new(input);
-    bits.bit_pos = level_bits;
+    let mut bits = BitReader::at(input, level_bits);
 
     let mut lengths = Buffer::with_capacity(table_size, allowance)?;
     while lengths.len() < table_size {
@@ -356,7 +372,7 @@ fn read_table_lengths_with_allowance<B: Budget>(
             align: Buffer::copied(&lengths[align_start..length_start], allowance)?,
             length: Buffer::copied(&lengths[length_start..], allowance)?,
         },
-        bits.bit_pos,
+        bits.position(),
     ))
 }
 
@@ -431,6 +447,13 @@ impl Unpack50Decoder {
             state: ReaderState::new(&Allowance::default()),
         }
     }
+    /// Lets streamed decodes use up to `workers` block decoders; 0 is serial, as by default.
+    #[doc(hidden)]
+    pub fn with_decode_workers(mut self, workers: usize) -> Self {
+        self.read_control
+            .set_decode_workers(crate::read_control::DecodeWorkers::AtMost(workers));
+        self
+    }
     #[cfg(all(test, feature = "write"))]
     fn copy_match(
         &self,
@@ -445,7 +468,7 @@ impl Unpack50Decoder {
             self.state
                 .copy_match(&mut owned, distance, length, output_limit, dictionary_size);
         *output = owned.into_vec();
-        result
+        result.map(drop)
     }
     pub fn decode_member(
         &mut self,
@@ -456,9 +479,19 @@ impl Unpack50Decoder {
         mode: DecodeMode,
     ) -> Result<Vec<u8>> {
         self.state.read_control = self.read_control.clone();
-        self.state
-            .decode_member(input, algorithm_version, output_size, solid, mode)
-            .map(Buffer::into_vec)
+        let decoded = self
+            .state
+            .decode_member(input, algorithm_version, output_size, solid, mode);
+        self.whole(decoded).map(Buffer::into_vec)
+    }
+
+    /// A stream that ends before `output_size` is truncated here; members
+    /// weigh it against their checksum instead.
+    fn whole<T>(&self, decoded: Result<T>) -> Result<T> {
+        match decoded {
+            Ok(_) if self.state.ended_early.is_some() => Err(Error::NeedMoreInput),
+            decoded => decoded,
+        }
     }
     pub fn decode_member_with_dictionary(
         &mut self,
@@ -470,16 +503,15 @@ impl Unpack50Decoder {
         mode: DecodeMode,
     ) -> Result<Vec<u8>> {
         self.state.read_control = self.read_control.clone();
-        self.state
-            .decode_member_with_dictionary(
-                input,
-                algorithm_version,
-                output_size,
-                dictionary_size,
-                solid,
-                mode,
-            )
-            .map(Buffer::into_vec)
+        let decoded = self.state.decode_member_with_dictionary(
+            input,
+            algorithm_version,
+            output_size,
+            dictionary_size,
+            solid,
+            mode,
+        );
+        self.whole(decoded).map(Buffer::into_vec)
     }
     pub fn decode_member_from_reader(
         &mut self,
@@ -490,9 +522,14 @@ impl Unpack50Decoder {
         mode: DecodeMode,
     ) -> Result<Vec<u8>> {
         self.state.read_control = self.read_control.clone();
-        self.state
-            .decode_member_from_reader(input, algorithm_version, output_size, solid, mode)
-            .map(Buffer::into_vec)
+        let decoded = self.state.decode_member_from_reader(
+            input,
+            algorithm_version,
+            output_size,
+            solid,
+            mode,
+        );
+        self.whole(decoded).map(Buffer::into_vec)
     }
     pub fn decode_member_from_reader_with_dictionary(
         &mut self,
@@ -504,16 +541,15 @@ impl Unpack50Decoder {
         mode: DecodeMode,
     ) -> Result<Vec<u8>> {
         self.state.read_control = self.read_control.clone();
-        self.state
-            .decode_member_from_reader_with_dictionary(
-                input,
-                algorithm_version,
-                output_size,
-                dictionary_size,
-                solid,
-                mode,
-            )
-            .map(Buffer::into_vec)
+        let decoded = self.state.decode_member_from_reader_with_dictionary(
+            input,
+            algorithm_version,
+            output_size,
+            dictionary_size,
+            solid,
+            mode,
+        );
+        self.whole(decoded).map(Buffer::into_vec)
     }
     pub fn decode_member_from_reader_with_dictionary_to_sink<E>(
         &mut self,
@@ -533,7 +569,11 @@ impl Unpack50Decoder {
                 dictionary_size,
                 solid,
                 sink,
-            )
+            )?;
+        match self.state.ended_early {
+            Some(_) => Err(Error::NeedMoreInput.into()),
+            None => Ok(()),
+        }
     }
     #[cfg(all(test, feature = "write"))]
     #[allow(clippy::too_many_arguments)]
@@ -556,7 +596,11 @@ impl Unpack50Decoder {
             solid,
             sink,
             filters,
-        )
+        )?;
+        match self.state.ended_early {
+            Some(_) => Err(Error::NeedMoreInput.into()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -575,8 +619,20 @@ pub(crate) struct ReaderState<B: Budget> {
     reps: [usize; 4],
     last_length: usize,
     history: Buffer<u8, B>,
+    // A streamed member's history, kept as is so the next stream reuses it.
+    streamed_history: Option<StreamedHistory<B>>,
     // Only this tail is reachable. Older bytes may remain as physical slack.
     history_window: usize,
+    // Set when the last member's final block ended before its declared size,
+    // to the length it did produce. Its output and history are kept, and the
+    // member's checksum decides whether it is whole.
+    ended_early: Option<usize>,
+    // Under salvage: set when the last member's stream went on past its
+    // declared size, which was all it delivered.
+    ran_past: bool,
+    // Under salvage: what a buffered member that failed decoded before the
+    // failure, up to the first filter it couldn't apply.
+    salvaged: Option<Buffer<u8, B>>,
 }
 
 impl<B: Budget> ReaderState<B> {
@@ -590,13 +646,74 @@ impl<B: Budget> ReaderState<B> {
             reps: [0; 4],
             last_length: 0,
             history: Buffer::new(allowance),
+            streamed_history: None,
             history_window: 0,
+            ended_early: None,
+            ran_past: false,
+            salvaged: None,
         }
     }
 
+    /// The length the last member decoded to, if its stream ended before its
+    /// declared size.
+    pub(crate) fn ended_early(&self) -> Option<usize> {
+        self.ended_early
+    }
+
+    /// Whether the last member's stream went on past its declared size,
+    /// which salvage lets it stop at.
+    pub(crate) fn ran_past(&self) -> bool {
+        self.ran_past
+    }
+
+    /// What a buffered member that failed under salvage decoded first.
+    pub(crate) fn take_salvaged(&mut self) -> Option<Buffer<u8, B>> {
+        self.salvaged.take()
+    }
+
+    /// A stream that goes on past the declared size fails the member,
+    /// unless salvaging, which stops there and remembers it.
+    fn note_past_declared(&mut self, past: Result<()>) -> Result<()> {
+        match past {
+            Err(error) if error == PAST_DECLARED && self.read_control.salvage() => {
+                self.ran_past = true;
+                Ok(())
+            }
+            past => past,
+        }
+    }
+
+    fn flatten_streamed_history(&mut self, dictionary_size: usize) -> Result<()> {
+        if let Some(history) = self.streamed_history.take() {
+            self.history = history.into_buffer()?;
+            // Bounded readers give back the ring's flush slack.
+            let limit = reader_history_limit::<B>(dictionary_size).max(self.history.len());
+            if B::LIMITED && self.history.capacity() > limit {
+                self.history.shrink_to(limit)?;
+            }
+        }
+        Ok(())
+    }
+
     fn reachable_history(&self) -> &[u8] {
+        debug_assert!(self.streamed_history.is_none());
         debug_assert!(self.history_window <= self.history.len());
         &self.history[self.history.len() - self.history_window..]
+    }
+
+    #[cfg(all(test, feature = "write"))]
+    fn history_bytes(&self) -> Vec<u8> {
+        match &self.streamed_history {
+            Some(history) => [vec![0; history.zeros], history.to_vec()].concat(),
+            None => self.reachable_history().to_vec(),
+        }
+    }
+
+    #[cfg(all(test, feature = "write"))]
+    fn history_capacity(&self) -> usize {
+        self.streamed_history
+            .as_ref()
+            .map_or(self.history.capacity(), |history| history.allocated())
     }
 
     #[cfg(test)]
@@ -608,32 +725,6 @@ impl<B: Budget> ReaderState<B> {
     }
 
     pub(crate) fn try_clone(&self) -> Result<Self> {
-        self.try_clone_with_spare_capacity(false)
-    }
-
-    pub(crate) fn try_prepare_for_stream(&self, solid: bool, output_size: u64) -> Result<Self> {
-        if solid {
-            self.try_clone_with_spare_capacity(!B::LIMITED)
-        } else {
-            // Match reset() without copying history or tables that it discards.
-            // Keep the original state alive until output and integrity succeed.
-            let mut decoder = Self::new(&self.allowance());
-            decoder.read_control = self.read_control.clone();
-            if !B::LIMITED {
-                // Preserve useful capacity without copying bytes. Cap it by the
-                // next member's size so small members shed large old buffers.
-                // StreamingOutput still handles a smaller dictionary as before.
-                let capacity = self
-                    .history
-                    .capacity()
-                    .min(usize::try_from(output_size).unwrap_or(usize::MAX));
-                decoder.history = Buffer::with_capacity(capacity, &self.allowance())?;
-            }
-            Ok(decoder)
-        }
-    }
-
-    fn try_clone_with_spare_capacity(&self, preserve_capacity: bool) -> Result<Self> {
         Ok(Self {
             read_control: self.read_control.clone(),
             tables: self
@@ -644,23 +735,47 @@ impl<B: Budget> ReaderState<B> {
             reps: self.reps,
             last_length: self.last_length,
             history_window: self.history_window,
-            history: if preserve_capacity {
-                // Solid streaming checkpoints otherwise discard geometric spare
-                // capacity and grow again after each member. Keep the capacity
-                // so a run of small members reuses a few allocation sizes.
-                let mut history =
-                    Buffer::with_capacity(self.history.capacity(), &self.history.allowance())?;
-                history
-                    .extend_from_slice(self.reachable_history())
-                    .map_err(Into::into)?;
-                history
-            } else {
-                // Slack is not reachable history and need not be checkpointed.
-                // Bounded histories have no slack, preserving their old charge.
-                Buffer::copied(self.reachable_history(), &self.history.allowance())?
+            history: match &self.streamed_history {
+                Some(streamed) => {
+                    let (front, back) = streamed.as_slices();
+                    let mut history =
+                        Buffer::with_capacity(streamed.window(), &streamed.allowance())?;
+                    history.resize(streamed.zeros, 0)?;
+                    history.extend_from_slice(front).map_err(Into::into)?;
+                    history.extend_from_slice(back).map_err(Into::into)?;
+                    history
+                }
+                // Slack is not reachable history and need not be copied.
+                None => Buffer::copied(self.reachable_history(), &self.history.allowance())?,
             },
+            streamed_history: None,
+            ended_early: self.ended_early,
+            ran_past: self.ran_past,
+            salvaged: None,
         })
     }
+
+    /// Solid state moves rather than copies, so a failed decode loses the chain.
+    pub(crate) fn take_for_stream(&mut self, solid: bool) -> Self {
+        let mut decoder = Self::new(&self.allowance());
+        decoder.read_control = self.read_control.clone();
+        if solid {
+            return std::mem::replace(self, decoder);
+        }
+        if !B::LIMITED {
+            // An independent member needs no old bytes. Reusing the allocation
+            // keeps allocators from retaining a freed window per member.
+            let mut history = match self.streamed_history.take() {
+                Some(ring) => ring.bytes,
+                None => std::mem::replace(&mut self.history, Buffer::new(&decoder.allowance())),
+            };
+            history.clear();
+            self.history_window = 0;
+            decoder.history = history;
+        }
+        decoder
+    }
+
     pub fn decode_member(
         &mut self,
         input: &[u8],
@@ -776,6 +891,9 @@ impl<B: Budget> ReaderState<B> {
         mode: DecodeMode,
         history: HistoryRetention,
     ) -> Result<Buffer<u8, B>> {
+        self.ended_early = None;
+        self.ran_past = false;
+        self.salvaged = None;
         self.read_control.check_codec()?;
         let control = self.read_control.clone();
         let input = &mut control.reader(input);
@@ -785,157 +903,261 @@ impl<B: Budget> ReaderState<B> {
         if !solid {
             self.reset();
         }
+        self.flatten_streamed_history(dictionary_size)?;
 
         let allowance = self.history.allowance();
         let mut output =
             Buffer::with_capacity(output_size.min(MAX_INITIAL_OUTPUT_CAPACITY), &allowance)?;
         let mut filters = Buffer::new(&allowance);
+        let mut literals = [0; LITERAL_BURST];
+        let mut overrun = None;
+        let mut resume = None;
 
-        loop {
-            let block = read_compressed_block_with_allowance(input, &self.history.allowance())?;
-            let payload = &*block.payload;
-            let mut payload_bit_pos = 0;
-            if block.header.has_tables {
-                let (lengths, table_bits) = read_table_lengths_with_allowance(
-                    payload,
-                    algorithm_version,
-                    &block.payload.allowance(),
+        let blocks = (|| -> Result<()> {
+            loop {
+                let block = read_compressed_block_salvaging(
+                    input,
+                    &self.history.allowance(),
+                    self.read_control.salvage(),
                 )?;
-                self.tables = Some(ReaderTables::from_lengths(
-                    &lengths,
-                    &block.payload.allowance(),
-                )?);
-                payload_bit_pos = table_bits;
-            }
-            let tables = self
-                .tables
-                .take()
-                .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"))?;
-            let mut bits = BitReader::new(payload);
-            bits.bit_pos = payload_bit_pos;
+                let payload = &*block.payload;
+                let mut payload_bit_pos = 0;
+                if block.header.has_tables {
+                    let (lengths, table_bits) = read_table_lengths_with_allowance(
+                        payload,
+                        algorithm_version,
+                        &block.payload.allowance(),
+                    )?;
+                    self.tables = Some(ReaderTables::from_lengths(
+                        &lengths,
+                        &block.payload.allowance(),
+                    )?);
+                    payload_bit_pos = table_bits;
+                }
+                let tables = self
+                    .tables
+                    .take()
+                    .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"))?;
+                let mut bits = BitReader::at(payload, payload_bit_pos);
+                let payload_bits = block.header.payload_bits;
 
-            let mut poller = self.read_control.poller();
-            while bits.bit_pos < block.header.payload_bits && output.len() < output_size {
-                poller.check_codec(output.len())?;
-                let symbol = tables.main.decode(&mut bits)?;
-                match symbol {
-                    0..=255 => output.try_push(symbol as u8)?,
-                    256 if mode.uses_lz() => {
-                        filters.try_push(read_filter(&mut bits, output.len())?)?;
-                    }
-                    257 if mode.uses_lz() => {
-                        if self.last_length != 0 {
-                            self.copy_match(
+                let mut poller = self.read_control.poller();
+                while bits.position() < payload_bits && output.len() < output_size {
+                    poller.check_codec(output.len())?;
+                    let symbol = tables.main.decode(&mut bits)?;
+                    match symbol {
+                        0..=255 => {
+                            output.try_push(symbol as u8)?;
+                            let room = (output_size - output.len()).min(LITERAL_BURST);
+                            let count = bits.literal_burst(
+                                &tables.main,
+                                payload_bits,
+                                &mut literals[..room],
+                            );
+                            if count != 0 {
+                                output
+                                    .extend_from_slice(&literals[..count])
+                                    .map_err(Into::into)?;
+                            }
+                        }
+                        256 if mode.uses_lz() => {
+                            filters.try_push(read_filter(&mut bits, output.len())?)?;
+                        }
+                        257 if mode.uses_lz() => {
+                            if self.last_length != 0 {
+                                overrun = self.copy_match(
+                                    &mut output,
+                                    self.reps[0],
+                                    self.last_length,
+                                    output_size,
+                                    dictionary_size,
+                                )?;
+                            }
+                        }
+                        258..=261 if mode.uses_lz() => {
+                            let rep_index = symbol - 258;
+                            let distance = self.reps[rep_index];
+                            if distance == 0 {
+                                return Err(Error::InvalidData(
+                                    "RAR 5 repeat distance is not initialized",
+                                ));
+                            }
+                            let length_slot = tables.length.decode(&mut bits)?;
+                            let length_extra =
+                                bits.read_bits(length_slot_extra_bits(length_slot))?;
+                            // The length table has 44 symbols and read_bits limits
+                            // the extra value to this slot's declared width.
+                            let length = length_from_slot_parts(length_slot, length_extra);
+                            self.reps[..=rep_index].rotate_right(1);
+                            self.reps[0] = distance;
+                            self.last_length = length;
+                            overrun = self.copy_match(
                                 &mut output,
-                                self.reps[0],
-                                self.last_length,
+                                distance,
+                                length,
                                 output_size,
                                 dictionary_size,
                             )?;
                         }
-                    }
-                    258..=261 if mode.uses_lz() => {
-                        let rep_index = symbol - 258;
-                        let distance = self.reps[rep_index];
-                        if distance == 0 {
+                        262.. if mode.uses_lz() => {
+                            let length_slot = symbol - 262;
+                            let length_extra =
+                                bits.read_bits(length_slot_extra_bits(length_slot))?;
+                            // Main symbols end at slot 43 and read_bits limits the
+                            // extra value to this slot's declared width.
+                            let mut length = length_from_slot_parts(length_slot, length_extra);
+                            let distance_slot = tables.distance.decode(&mut bits)?;
+                            let distance_bit_count = distance_slot_bit_count(distance_slot)?;
+                            let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
+                                let high = bits.read_wide_bits(distance_bit_count - 4)?;
+                                let low = tables.align.decode(&mut bits)? as u64;
+                                (high << 4) | low
+                            } else {
+                                bits.read_wide_bits(distance_bit_count)?
+                            };
+                            // distance_slot_bit_count rejected slots above 79 and
+                            // the extra value was read at exactly that width.
+                            let distance = distance_from_slot_parts(
+                                distance_slot,
+                                distance_bit_count,
+                                distance_extra,
+                            );
+                            length += length_bonus(distance);
+                            self.reps.rotate_right(1);
+                            self.reps[0] = distance;
+                            self.last_length = length;
+                            overrun = self.copy_match(
+                                &mut output,
+                                distance,
+                                length,
+                                output_size,
+                                dictionary_size,
+                            )?;
+                        }
+                        _ => {
                             return Err(Error::InvalidData(
-                                "RAR 5 repeat distance is not initialized",
+                                "RAR 5 literal-only decoder encountered non-literal symbol",
                             ));
                         }
-                        let length_slot = tables.length.decode(&mut bits)?;
-                        let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
-                        // The length table has 44 symbols and read_bits limits
-                        // the extra value to this slot's declared width.
-                        let length = length_from_slot_parts(length_slot, length_extra);
-                        self.reps[..=rep_index].rotate_right(1);
-                        self.reps[0] = distance;
-                        self.last_length = length;
-                        self.copy_match(
-                            &mut output,
-                            distance,
-                            length,
-                            output_size,
-                            dictionary_size,
-                        )?;
-                    }
-                    262.. if mode.uses_lz() => {
-                        let length_slot = symbol - 262;
-                        let length_extra = bits.read_bits(length_slot_extra_bits(length_slot))?;
-                        // Main symbols end at slot 43 and read_bits limits the
-                        // extra value to this slot's declared width.
-                        let mut length = length_from_slot_parts(length_slot, length_extra);
-                        let distance_slot = tables.distance.decode(&mut bits)?;
-                        let distance_bit_count = distance_slot_bit_count(distance_slot)?;
-                        let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
-                            let high = bits.read_bits((distance_bit_count - 4) as u8)?;
-                            let low = tables.align.decode(&mut bits)? as u32;
-                            (high << 4) | low
-                        } else {
-                            bits.read_bits(distance_bit_count as u8)?
-                        };
-                        // distance_slot_bit_count rejected slots above 65 and
-                        // the extra value was read at exactly that width.
-                        let distance = distance_from_slot_parts(
-                            distance_slot,
-                            distance_bit_count,
-                            distance_extra,
-                        );
-                        length += length_bonus(distance);
-                        self.reps.rotate_right(1);
-                        self.reps[0] = distance;
-                        self.last_length = length;
-                        self.copy_match(
-                            &mut output,
-                            distance,
-                            length,
-                            output_size,
-                            dictionary_size,
-                        )?;
-                    }
-                    _ => {
-                        return Err(Error::InvalidData(
-                            "RAR 5 literal-only decoder encountered non-literal symbol",
-                        ));
                     }
                 }
-            }
 
-            self.tables = Some(tables);
-            if block.header.is_last || output.len() >= output_size {
-                break;
+                if output.len() >= output_size {
+                    let bit_pos = bits.position();
+                    let past = refuse_stream_past_declared(&tables, bits, payload_bits);
+                    self.note_past_declared(past)?;
+                    self.tables = Some(tables);
+                    if self.ran_past && mode == DecodeMode::Lz {
+                        resume = Some(Resume { block, bit_pos });
+                    }
+                    break;
+                }
+                self.tables = Some(tables);
+                if block.header.is_last {
+                    break;
+                }
             }
-        }
-
-        if output.len() == output_size {
-            let retain_history = B::LIMITED || solid || history == HistoryRetention::Retain;
-            let history_output = if retain_history && mode.applies_filters() && !filters.is_empty()
-            {
-                Some(Buffer::copied(
-                    &output[output.len().saturating_sub(dictionary_size)..],
-                    &allowance,
-                )?)
-            } else {
-                None
-            };
-            if mode.applies_filters() {
-                self.read_control.check_codec()?;
-                apply_filters_with_allowance(
-                    &mut output,
+            Ok(())
+        })();
+        if let Err(error) = blocks {
+            if self.read_control.salvage() {
+                self.salvaged = Some(salvaged_prefix(
+                    output,
                     &filters,
                     &self.read_control,
                     &allowance,
-                )?;
+                ));
             }
-            if retain_history {
-                self.remember_history(
-                    history_output.as_deref().unwrap_or(&output),
-                    dictionary_size,
-                )?;
-            }
-            Ok(output)
-        } else {
-            Err(Error::NeedMoreInput)
+            return Err(error);
         }
+
+        // The loop ends at the declared size or at the stream's last block.
+        if output.len() < output_size {
+            // A filter reaching past the stream's end leaves it truncated.
+            if filters.iter().any(|filter| {
+                filter
+                    .start
+                    .checked_add(filter.length)
+                    .is_none_or(|end| end > output.len())
+            }) {
+                if self.read_control.salvage() {
+                    // As streaming does: the bytes before that filter.
+                    self.salvaged = Some(salvaged_prefix(
+                        output,
+                        &filters,
+                        &self.read_control,
+                        &allowance,
+                    ));
+                }
+                return Err(Error::NeedMoreInput);
+            }
+            self.ended_early = Some(output.len());
+        }
+        let retain_history = B::LIMITED || solid || history == HistoryRetention::Retain;
+        let history_output = if retain_history && mode.applies_filters() && !filters.is_empty() {
+            Some(Buffer::copied(
+                &output[output.len().saturating_sub(dictionary_size)..],
+                &allowance,
+            )?)
+        } else {
+            None
+        };
+        if mode.applies_filters() {
+            self.read_control.check_codec()?;
+            apply_filters_with_allowance(&mut output, &filters, &self.read_control, &allowance)?;
+        }
+        if retain_history {
+            self.remember_history(
+                history_output.as_deref().unwrap_or(&output),
+                dictionary_size,
+            )?;
+            if let Some(overrun) = overrun {
+                self.remember_overrun(overrun, dictionary_size)?;
+            }
+            if let Some(resume) = resume {
+                self.run_on_from_history(
+                    input,
+                    algorithm_version,
+                    output_size,
+                    dictionary_size,
+                    resume,
+                );
+            }
+        }
+        Ok(output)
+    }
+
+    /// [`Self::run_on`] for a buffered member, whose history is flat: it runs
+    /// on in a streaming window, which the next member takes over.
+    /// A window that can't be set up leaves the successor no history.
+    fn run_on_from_history(
+        &mut self,
+        input: &mut impl Read,
+        algorithm_version: u8,
+        declared: usize,
+        dictionary_size: usize,
+        resume: Resume<B>,
+    ) {
+        let retained = self.history_window.min(dictionary_size);
+        self.history.discard_prefix(self.history.len() - retained);
+        let allowance = self.history.allowance();
+        let history = StreamedHistory::from(std::mem::replace(
+            &mut self.history,
+            Buffer::new(&allowance),
+        ));
+        self.history_window = 0;
+        let Ok(mut output) =
+            StreamingOutput::new(history, declared, dictionary_size, dictionary_size)
+        else {
+            return;
+        };
+        output.stage.control = self.read_control.clone();
+        // As if the declared bytes had just been decoded here.
+        output.written = declared;
+        self.run_on(input, algorithm_version, &mut output, resume);
+        let history = output.into_history();
+        self.history_window = history.window();
+        self.streamed_history = Some(history);
     }
 
     pub fn decode_member_from_reader_with_dictionary_to_sink<E>(
@@ -967,9 +1189,37 @@ impl<B: Budget> ReaderState<B> {
         output_size: usize,
         dictionary_size: usize,
         solid: bool,
+        sink: impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+        filters: Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        self.decode_to_sink_handing_filters(
+            input,
+            algorithm_version,
+            output_size,
+            dictionary_size,
+            solid,
+            sink,
+            filters,
+            false,
+        )
+    }
+
+    /// With `checked`, the filters handed on are first refused, and the
+    /// member's end judged, exactly where the decoder's own stage would.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_to_sink_handing_filters<E>(
+        &mut self,
+        input: &mut impl Read,
+        algorithm_version: u8,
+        output_size: usize,
+        dictionary_size: usize,
+        solid: bool,
         mut sink: impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
         mut filters: Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
+        checked: bool,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
+        self.ended_early = None;
+        self.ran_past = false;
         self.read_control.check_codec()?;
         let control = self.read_control.clone();
         let input = &mut control.reader(input);
@@ -980,32 +1230,130 @@ impl<B: Budget> ReaderState<B> {
             self.reset();
         }
 
-        // VecDeque grows as decoded bytes arrive, so using the declared
+        // The ring grows as decoded bytes arrive, so using the declared
         // dictionary here does not allocate a potentially huge RAR 7 window
         // up front. It does, however, retain every byte that a legal match may
         // reference instead of silently truncating the window at 64 MiB.
         let history_limit = dictionary_size;
         let retained = self.history_window.min(history_limit);
-        self.history.discard_prefix(self.history.len() - retained);
-        // The buffer is moved out below. Keep the empty state consistent even
+        let history = match self.streamed_history.take() {
+            Some(mut history) => {
+                history.keep_newest(retained);
+                history
+            }
+            None => {
+                self.history.discard_prefix(self.history.len() - retained);
+                let allowance = self.history.allowance();
+                StreamedHistory::from(std::mem::replace(
+                    &mut self.history,
+                    Buffer::new(&allowance),
+                ))
+            }
+        };
+        // The history is moved out. Keep the empty state consistent even
         // if streaming setup or decoding fails; callers checkpoint as needed.
         self.history_window = 0;
-        let mut output = StreamingOutput::new(
-            {
-                let allowance = self.history.allowance();
-                std::mem::replace(&mut self.history, Buffer::new(&allowance))
-            },
-            output_size,
-            dictionary_size,
-            history_limit,
-        )?;
+        let mut output =
+            StreamingOutput::new(history, output_size, dictionary_size, history_limit)?;
         output.stage.control = self.read_control.clone();
+        output.stage.pass_through = checked && filters.is_some();
+        #[cfg(all(
+            feature = "parallel",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ))]
+        // A bounded reader's peak charge must not depend on thread timing.
+        if !B::LIMITED && output_size != 0 {
+            let workers = crate::parallel::block_decode_workers(self.read_control.decode_workers());
+            if workers != 0 {
+                self.decode_blocks_ahead(
+                    workers,
+                    input,
+                    algorithm_version,
+                    &mut output,
+                    &mut sink,
+                    &mut filters,
+                )?;
+                return self.finish_stream(output, &mut sink);
+            }
+        }
+        let decoded = self.decode_blocks(
+            input,
+            algorithm_version,
+            &mut output,
+            &mut sink,
+            &mut filters,
+            None,
+        );
+        match decoded {
+            Err(error) => {
+                if self.read_control.salvage() && matches!(error, StreamDecodeError::Decode(_)) {
+                    // What decoded before the failure, short of a filter's
+                    // block that never completed.
+                    let _ = output.flush(&mut sink);
+                }
+                return Err(error);
+            }
+            Ok(Some(resume)) => {
+                // The declared bytes go out first; the rest only feeds the window.
+                output.flush(&mut sink)?;
+                self.run_on(input, algorithm_version, &mut output, resume);
+            }
+            Ok(None) => {}
+        }
+        self.finish_stream(output, &mut sink)
+    }
+
+    fn finish_stream<E>(
+        &mut self,
+        mut output: StreamingOutput<B>,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        // Decoding stops at the declared size or at the stream's last block.
+        if output.written() < output.output_limit {
+            // A filter reaching past the stream's end leaves it truncated.
+            output.flush(sink)?;
+            if !output.stage.is_complete() {
+                return Err(Error::NeedMoreInput.into());
+            }
+            self.ended_early = Some(output.written());
+        }
+        output.finish(sink)?;
+        let history = output.into_history();
+        self.history_window = history.window();
+        self.streamed_history = Some(history);
+        Ok(())
+    }
+
+    /// Decodes blocks until the output limit or the stream's last block,
+    /// starting partway into a block with `resume`. Returns where a stream
+    /// that goes on past the limit stopped, when salvage lets it.
+    fn decode_blocks<E>(
+        &mut self,
+        input: &mut impl Read,
+        algorithm_version: u8,
+        output: &mut StreamingOutput<B>,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+        filters: &mut Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
+        mut resume: Option<Resume<B>>,
+    ) -> std::result::Result<Option<Resume<B>>, StreamDecodeError<E>> {
+        let output_size = output.output_limit;
+        let mut literals = [0; LITERAL_BURST];
 
         loop {
-            let block = read_compressed_block_with_allowance(input, &output.history.allowance())?;
+            let (block, resumed_at) = match resume.take() {
+                Some(resume) => (resume.block, Some(resume.bit_pos)),
+                None => (
+                    read_compressed_block_salvaging(
+                        input,
+                        &output.ring.allowance(),
+                        self.read_control.salvage(),
+                    )?,
+                    None,
+                ),
+            };
             let payload = &*block.payload;
-            let mut payload_bit_pos = 0;
-            if block.header.has_tables {
+            let mut payload_bit_pos = resumed_at.unwrap_or(0);
+            if block.header.has_tables && resumed_at.is_none() {
                 let (lengths, table_bits) = read_table_lengths_with_allowance(
                     payload,
                     algorithm_version,
@@ -1021,34 +1369,30 @@ impl<B: Budget> ReaderState<B> {
                 .tables
                 .take()
                 .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"))?;
-            let mut bits = BitReader::new(payload);
-            bits.bit_pos = payload_bit_pos;
+            let mut bits = BitReader::at(payload, payload_bit_pos);
+            let payload_bits = block.header.payload_bits;
 
             let mut poller = self.read_control.poller();
-            while bits.bit_pos < block.header.payload_bits && output.written() < output_size {
+            while bits.position() < payload_bits && output.written() < output_size {
                 poller.check_codec(output.written())?;
                 let symbol = tables.main.decode(&mut bits)?;
                 match symbol {
-                    0..=255 => output.push(symbol as u8, &mut sink)?,
+                    0..=255 => {
+                        output.push(symbol as u8, sink)?;
+                        let room = output.literal_room();
+                        let count =
+                            bits.literal_burst(&tables.main, payload_bits, &mut literals[..room]);
+                        if count != 0 {
+                            output.push_literals(&literals[..count], sink)?;
+                        }
+                    }
                     256 => {
                         let filter = read_filter(&mut bits, output.written())?;
-                        if filter
-                            .start
-                            .checked_add(filter.length)
-                            .is_none_or(|end| end > output_size)
-                        {
-                            return Err(
-                                Error::InvalidData("RAR 5 filter range exceeds output").into()
-                            );
-                        }
-                        match filters.as_mut() {
-                            Some(filters) => filters(filter).map_err(StreamDecodeError::Sink)?,
-                            None => output.stage.hold(filter)?,
-                        }
+                        output.accept_filter(filter, filters)?;
                     }
                     257 => {
                         if self.last_length != 0 {
-                            output.copy_match(self.reps[0], self.last_length, &mut sink)?;
+                            output.copy_match(self.reps[0], self.last_length, sink)?;
                         }
                     }
                     258..=261 => {
@@ -1068,7 +1412,7 @@ impl<B: Budget> ReaderState<B> {
                         self.reps[..=rep_index].rotate_right(1);
                         self.reps[0] = distance;
                         self.last_length = length;
-                        output.copy_match(distance, length, &mut sink)?;
+                        output.copy_match(distance, length, sink)?;
                     }
                     262.. => {
                         let length_slot = symbol - 262;
@@ -1079,13 +1423,13 @@ impl<B: Budget> ReaderState<B> {
                         let distance_slot = tables.distance.decode(&mut bits)?;
                         let distance_bit_count = distance_slot_bit_count(distance_slot)?;
                         let distance_extra = if distance_bit_count >= 4 && tables.align_mode {
-                            let high = bits.read_bits((distance_bit_count - 4) as u8)?;
-                            let low = tables.align.decode(&mut bits)? as u32;
+                            let high = bits.read_wide_bits(distance_bit_count - 4)?;
+                            let low = tables.align.decode(&mut bits)? as u64;
                             (high << 4) | low
                         } else {
-                            bits.read_bits(distance_bit_count as u8)?
+                            bits.read_wide_bits(distance_bit_count)?
                         };
-                        // distance_slot_bit_count rejected slots above 65 and
+                        // distance_slot_bit_count rejected slots above 79 and
                         // the extra value was read at exactly that width.
                         let distance = distance_from_slot_parts(
                             distance_slot,
@@ -1096,28 +1440,64 @@ impl<B: Budget> ReaderState<B> {
                         self.reps.rotate_right(1);
                         self.reps[0] = distance;
                         self.last_length = length;
-                        output.copy_match(distance, length, &mut sink)?;
+                        output.copy_match(distance, length, sink)?;
                     }
                 }
             }
 
-            self.tables = Some(tables);
-            if block.header.is_last || output.written() >= output_size {
-                break;
+            if output.written() >= output_size {
+                let bit_pos = bits.position();
+                let past = refuse_stream_past_declared(&tables, bits, payload_bits);
+                self.note_past_declared(past)?;
+                self.tables = Some(tables);
+                return Ok(self.ran_past.then_some(Resume { block, bit_pos }));
             }
-        }
-
-        if output.written() == output_size {
-            output.finish(&mut sink)?;
-            self.history = output.into_history();
-            self.history_window = self.history.len();
-            Ok(())
-        } else {
-            Err(Error::NeedMoreInput.into())
+            self.tables = Some(tables);
+            if block.header.is_last {
+                return Ok(None);
+            }
         }
     }
 
+    /// Under salvage, decodes the rest of a stream that went on past its
+    /// declared size into the window only, from `resume` to the stream's
+    /// last block, so that a solid successor starts where the stream ends
+    /// rather than at the declared size. The bytes go nowhere else, and
+    /// filter records are read and dropped: the window holds unfiltered
+    /// bytes. It stops at the member output ceiling, if there is one, and at
+    /// the first error, keeping what decoded; the member has already failed.
+    fn run_on(
+        &mut self,
+        input: &mut impl Read,
+        algorithm_version: u8,
+        output: &mut StreamingOutput<B>,
+        resume: Resume<B>,
+    ) {
+        let declared = output.output_limit;
+        debug_assert_eq!(output.written, declared);
+        debug_assert_eq!(output.pending, 0);
+        output.output_limit = self.read_control.run_on_limit().max(declared);
+        let pass_through = std::mem::replace(&mut output.stage.pass_through, false);
+        let mut sink = |_: DecodedChunk<'_>| Ok::<(), std::convert::Infallible>(());
+        let mut drop_filter = |_: PendingFilter| Ok::<(), std::convert::Infallible>(());
+        let mut filters: Option<&mut dyn FnMut(PendingFilter) -> _> = Some(&mut drop_filter);
+        let _ = self.decode_blocks(
+            input,
+            algorithm_version,
+            output,
+            &mut sink,
+            &mut filters,
+            Some(resume),
+        );
+        let _ = output.flush(&mut sink);
+        // The member is still its declared bytes, all of them delivered.
+        output.output_limit = declared;
+        output.written = declared;
+        output.stage.pass_through = pass_through;
+    }
+
     fn remember_history(&mut self, output: &[u8], dictionary_size: usize) -> Result<()> {
+        self.flatten_streamed_history(dictionary_size)?;
         let incoming = &output[output.len().saturating_sub(dictionary_size)..];
         let keep = self.history_window.min(dictionary_size - incoming.len());
         let required = keep + incoming.len();
@@ -1161,11 +1541,34 @@ impl<B: Budget> ReaderState<B> {
         Ok(())
     }
 
+    fn remember_overrun(&mut self, overrun: Overrun, dictionary_size: usize) -> Result<()> {
+        let mut bytes = Buffer::with_capacity(overrun.len, &self.history.allowance())?;
+        match overrun.distance {
+            None => bytes.resize(overrun.len, 0)?,
+            Some(distance) => {
+                // The window already holds `distance` bytes: copy_match checked.
+                let history = self.reachable_history();
+                for index in 0..overrun.len {
+                    let byte = if index < distance {
+                        history[history.len() - distance + index]
+                    } else {
+                        bytes[index - distance]
+                    };
+                    bytes.try_push(byte)?;
+                }
+            }
+        }
+        self.remember_history(&bytes, dictionary_size)
+    }
+
     fn reset(&mut self) {
         self.tables = None;
         self.reps = [0; 4];
         self.last_length = 0;
         self.history.clear();
+        if let Some(history) = &mut self.streamed_history {
+            history.keep_newest(0);
+        }
         self.history_window = 0;
     }
 
@@ -1176,21 +1579,30 @@ impl<B: Budget> ReaderState<B> {
         length: usize,
         output_limit: usize,
         dictionary_size: usize,
-    ) -> Result<()> {
-        if output.len() >= output_limit {
-            return Ok(());
-        }
-        let length = length.min(output_limit - output.len());
+    ) -> Result<Option<Overrun>> {
         // A match reaching past the start of the window writes zeroes rather
         // than failing. WinRAR never clears its window and guards the copy
         // with a first-wrap flag instead, so those bytes read as zero there,
         // and an archive that leans on it stays readable here. Nothing is
         // swallowed: a stream that is damaged rather than merely odd still
         // fails its file hash.
-        if distance == 0
+        let zero_fill = distance == 0
             || distance > dictionary_size
-            || distance > self.history_window + output.len()
-        {
+            || distance > self.history_window + output.len();
+        let visible = length.min(output_limit.saturating_sub(output.len()));
+        let overrun = Overrun::of(distance, zero_fill, length - visible);
+        self.copy_visible(output, distance, visible, zero_fill)?;
+        Ok(overrun)
+    }
+
+    fn copy_visible(
+        &self,
+        output: &mut Buffer<u8, B>,
+        distance: usize,
+        length: usize,
+        zero_fill: bool,
+    ) -> Result<()> {
+        if zero_fill {
             output.resize(output.len() + length, 0)?;
             return Ok(());
         }
@@ -1206,6 +1618,20 @@ impl<B: Budget> ReaderState<B> {
                     remaining = 0;
                 } else {
                     let start = output.len() - distance;
+                    let len = output.len();
+                    if remaining <= SHORT_MATCH
+                        && distance >= SHORT_MATCH
+                        && output.capacity() - len >= SHORT_MATCH
+                    {
+                        // A fixed-width copy into spare capacity, cut back to
+                        // the match: cheaper than a variable-length memcpy.
+                        let bytes: [u8; SHORT_MATCH] = output[start..start + SHORT_MATCH]
+                            .try_into()
+                            .expect("fixed-width slice");
+                        output.extend_from_slice(&bytes).map_err(Into::into)?;
+                        output.truncate(len + remaining);
+                        return Ok(());
+                    }
                     if remaining <= distance {
                         return output.extend_from_within(start..start + remaining);
                     }
@@ -1267,9 +1693,163 @@ fn reader_history_capacity<B: Budget>(
     }
 }
 
+/// A streamed member's window: the newest `len` bytes of a ring end before `end`,
+/// after `zeros` older zero bytes that a run of zeros left out of the ring.
+#[derive(Debug)]
+pub(crate) struct StreamedHistory<B: Budget = Allowance> {
+    bytes: Buffer<u8, B>,
+    end: usize,
+    len: usize,
+    // Only an all-zero window gains these, so they all precede the stored bytes.
+    zeros: usize,
+}
+
+impl<B: Budget> StreamedHistory<B> {
+    // Initialized ring space; fixed-width copies may land anywhere in it.
+    fn capacity(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn allocated(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Ring index of the byte `distance` back from the newest.
+    fn back(&self, distance: usize) -> usize {
+        debug_assert!(distance <= self.capacity());
+        if distance <= self.end {
+            self.end - distance
+        } else {
+            self.end + self.capacity() - distance
+        }
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.end += count;
+        self.len += count;
+    }
+
+    /// Bytes a match can reach: the stored ones and the zeros before them.
+    fn window(&self) -> usize {
+        self.len + self.zeros
+    }
+
+    fn allowance(&self) -> B {
+        self.bytes.allowance()
+    }
+
+    /// Oldest bytes first.
+    fn as_slices(&self) -> (&[u8], &[u8]) {
+        if self.len <= self.end {
+            (&self.bytes[self.end - self.len..self.end], &[])
+        } else {
+            let start = self.capacity() - (self.len - self.end);
+            (&self.bytes[start..], &self.bytes[..self.end])
+        }
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<u8> {
+        let (older, newer) = self.as_slices();
+        [older, newer].concat()
+    }
+
+    fn keep_newest(&mut self, count: usize) {
+        self.len = self.len.min(count);
+        self.zeros = self.zeros.min(count - self.len);
+    }
+
+    /// Flattens in place, oldest byte first. Only unstored zeros allocate.
+    fn into_buffer(mut self) -> Result<Buffer<u8, B>> {
+        let start = self.back(self.len);
+        self.bytes.rotate_left(start);
+        self.bytes.truncate(self.len);
+        if self.zeros != 0 {
+            self.bytes.resize(self.window(), 0)?;
+            self.bytes.rotate_right(self.zeros);
+        }
+        Ok(self.bytes)
+    }
+
+    /// Grows the allocation itself so no second copy is resident; true if it moved.
+    /// Grows the ring in place to exactly `capacity` bytes. Unwrapping it
+    /// first means the allocator can extend it, rather than a fresh ring
+    /// holding a copy of the old one while it is filled. Kept out of line so
+    /// the hot path that checks for room stays small enough to inline.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, capacity: usize) -> Result<bool> {
+        let moved = self.len > self.end;
+        if moved {
+            let start = self.back(self.len);
+            self.bytes.rotate_left(start);
+            self.end = self.len;
+        }
+        self.bytes.grow_exact(capacity)?;
+        self.bytes.resize(capacity, 0)?;
+        Ok(moved)
+    }
+
+    /// Moves the window into a fresh ring of `capacity` bytes, ending at `len`.
+    fn relocate(&mut self, capacity: usize) -> Result<()> {
+        debug_assert!(capacity > self.len);
+        let mut bytes = Buffer::with_capacity(capacity, &self.allowance())?;
+        let (older, newer) = self.as_slices();
+        bytes.extend_from_slice(older).map_err(Into::into)?;
+        bytes.extend_from_slice(newer).map_err(Into::into)?;
+        bytes.resize(capacity, 0)?;
+        self.bytes = bytes;
+        self.end = self.len;
+        Ok(())
+    }
+}
+
+impl<B: Budget> From<Buffer<u8, B>> for StreamedHistory<B> {
+    // Spare capacity becomes ring space only as the ring grows into it.
+    fn from(history: Buffer<u8, B>) -> Self {
+        Self {
+            end: history.len(),
+            len: history.len(),
+            bytes: history,
+            zeros: 0,
+        }
+    }
+}
+
+/// Where a stream that went on past its declared size stopped: in `block`,
+/// `bit_pos` bits into its payload.
+struct Resume<B: Budget> {
+    block: OwnedCompressedBlock<B>,
+    bit_pos: usize,
+}
+
+/// A final match's bytes past the declared size, kept for the next solid member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Overrun {
+    // None when the match zero-fills.
+    distance: Option<usize>,
+    len: usize,
+}
+
+impl Overrun {
+    fn of(distance: usize, zero_fill: bool, len: usize) -> Option<Self> {
+        (len != 0).then_some(Self {
+            distance: (!zero_fill).then_some(distance),
+            len,
+        })
+    }
+}
+
+// Room past the newest byte for a fixed-width short match to over-copy into.
+const SHORT_MATCH: usize = 32;
+// Ring space beyond the reachable history: unflushed output plus over-copy.
+const STREAM_SLACK: usize = STREAM_FLUSH_THRESHOLD + SHORT_MATCH;
+
 struct StreamingOutput<B: Budget = Allowance> {
-    history: super::workspace::Deque<u8, B>,
-    pending: Buffer<u8, B>,
+    // History, then the `pending` bytes not yet flushed, which never wrap.
+    ring: StreamedHistory<B>,
+    pending: usize,
+    max_capacity: usize,
     stage: FilterStage<B>,
     written: usize,
     output_limit: usize,
@@ -1280,25 +1860,27 @@ struct StreamingOutput<B: Budget = Allowance> {
 
 impl<B: Budget> StreamingOutput<B> {
     fn new(
-        mut history: Buffer<u8, B>,
+        history: impl Into<StreamedHistory<B>>,
         output_limit: usize,
         dictionary_size: usize,
         history_limit: usize,
     ) -> Result<Self> {
-        if history.capacity() > reader_history_limit::<B>(history_limit) {
-            let capacity =
-                reader_history_capacity::<B>(history.capacity(), history.len(), history_limit);
-            let mut replacement = Buffer::with_capacity(capacity, &history.allowance())?;
-            replacement
-                .extend_from_slice(&history)
-                .map_err(Into::into)?;
-            history = replacement;
+        let mut ring = history.into();
+        ring.keep_newest(history_limit);
+        let max_capacity = history_limit.saturating_add(STREAM_SLACK);
+        // A reset can leave a large ring under a smaller dictionary.
+        if ring.allocated() > reader_history_limit::<B>(history_limit).saturating_add(STREAM_SLACK)
+        {
+            ring.relocate(ring.len + STREAM_SLACK)?;
         }
-        let allowance = history.allowance();
+        let (older, newer) = ring.as_slices();
+        let all_zero = older.iter().chain(newer).all(|&byte| byte == 0);
+        let allowance = ring.allowance();
         Ok(Self {
-            all_zero: history.iter().all(|&byte| byte == 0),
-            history: super::workspace::Deque::from_buffer(history),
-            pending: Buffer::with_capacity(STREAM_FLUSH_THRESHOLD, &allowance)?,
+            all_zero,
+            ring,
+            pending: 0,
+            max_capacity,
             stage: FilterStage::new(&allowance),
             written: 0,
             output_limit,
@@ -1311,21 +1893,115 @@ impl<B: Budget> StreamingOutput<B> {
         self.written
     }
 
+    fn accept_filter<E>(
+        &mut self,
+        filter: PendingFilter,
+        filters: &mut Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        if filter
+            .start
+            .checked_add(filter.length)
+            .is_none_or(|end| end > self.output_limit)
+        {
+            return Err(Error::InvalidData("RAR 5 filter range exceeds output").into());
+        }
+        match filters.as_mut() {
+            Some(filters) => {
+                if self.stage.pass_through {
+                    self.stage.hold(filter)?;
+                }
+                filters(filter).map_err(StreamDecodeError::Sink)
+            }
+            None => self.stage.hold(filter),
+        }
+    }
+
+    /// Grows the ring so `count` more bytes cannot overwrite history; true if it moved.
+    fn make_room(&mut self, count: usize) -> Result<bool> {
+        let capacity = self.ring.capacity();
+        let required = self.ring.len + count + SHORT_MATCH;
+        if required <= capacity || capacity >= self.max_capacity {
+            return Ok(false);
+        }
+        debug_assert!(required <= self.max_capacity);
+        // Room for a whole flush at once, so small dictionaries grow only once.
+        let capacity = required
+            .max(capacity.saturating_mul(2))
+            .max(self.ring.len + STREAM_SLACK)
+            .min(self.max_capacity);
+        self.ring.grow(capacity)
+    }
+
+    /// Contiguous room at the end of the ring before the next flush.
+    fn room(&self) -> usize {
+        (STREAM_FLUSH_THRESHOLD - self.pending).min(self.ring.capacity() - self.ring.end)
+    }
+
+    fn advance<E>(
+        &mut self,
+        count: usize,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        self.ring.advance(count);
+        self.pending += count;
+        self.written += count;
+        if self.pending == STREAM_FLUSH_THRESHOLD || self.ring.end == self.ring.capacity() {
+            self.flush(sink)?;
+        }
+        Ok(())
+    }
+
+    fn check_limit(&self, count: usize) -> Result<()> {
+        if self
+            .written
+            .checked_add(count)
+            .is_none_or(|end| end > self.output_limit)
+        {
+            return Err(Error::InvalidData("RAR 5 match exceeds output limit"));
+        }
+        Ok(())
+    }
+
     fn push<E>(
         &mut self,
         byte: u8,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
-        if self.written >= self.output_limit {
-            return Ok(());
-        }
+        self.check_limit(1)?;
         if byte != 0 {
             self.all_zero = false;
         }
-        self.pending.try_push(byte)?;
-        self.written += 1;
-        if self.pending.len() >= STREAM_FLUSH_THRESHOLD {
-            self.flush(sink)?;
+        self.make_room(1)?;
+        self.ring.bytes[self.ring.end] = byte;
+        self.advance(1, sink)
+    }
+
+    // None straight after a flush, so the decoder polls before more output.
+    fn literal_room(&self) -> usize {
+        if self.pending == 0 {
+            return 0;
+        }
+        (STREAM_FLUSH_THRESHOLD - self.pending)
+            .min(self.output_limit - self.written)
+            .min(LITERAL_BURST)
+    }
+
+    fn push_literals<E>(
+        &mut self,
+        mut literals: &[u8],
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        self.check_limit(literals.len())?;
+        if self.all_zero && literals.iter().any(|&byte| byte != 0) {
+            self.all_zero = false;
+        }
+        while !literals.is_empty() {
+            self.make_room(literals.len().min(STREAM_FLUSH_THRESHOLD - self.pending))?;
+            let take = literals.len().min(self.room());
+            let end = self.ring.end;
+            self.ring.bytes[end..end + take].copy_from_slice(&literals[..take]);
+            literals = &literals[take..];
+            self.advance(take, sink)?;
         }
         Ok(())
     }
@@ -1336,23 +2012,17 @@ impl<B: Budget> StreamingOutput<B> {
         mut count: usize,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
-        if self.written >= self.output_limit {
-            return Ok(());
-        }
-        count = count.min(self.output_limit - self.written);
+        self.check_limit(count)?;
         if byte != 0 {
             self.all_zero = false;
         }
         while count > 0 {
-            let available = STREAM_FLUSH_THRESHOLD - self.pending.len();
-            let take = count.min(available.max(1));
-            let old_len = self.pending.len();
-            self.pending.resize(old_len + take, byte)?;
-            self.written += take;
+            self.make_room(count.min(STREAM_FLUSH_THRESHOLD - self.pending))?;
+            let take = count.min(self.room());
+            let end = self.ring.end;
+            self.ring.bytes[end..end + take].fill(byte);
             count -= take;
-            if self.pending.len() >= STREAM_FLUSH_THRESHOLD {
-                self.flush(sink)?;
-            }
+            self.advance(take, sink)?;
         }
         Ok(())
     }
@@ -1362,15 +2032,11 @@ impl<B: Budget> StreamingOutput<B> {
         count: usize,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
-        if self.written >= self.output_limit {
-            return Ok(());
-        }
-        let count = count.min(self.output_limit - self.written);
+        self.check_limit(count)?;
         self.flush(sink)?;
         // copy_match only reaches this path with an initialized positive
-        // distance. Either retained history exists, or flushing the pending
-        // zero literals retains at least one byte (the dictionary is nonzero).
-        debug_assert!(!self.history.is_empty());
+        // distance, so the window holds at least one (zero) byte.
+        debug_assert!(self.ring.len != 0);
         self.stage.emit(
             DecodedChunk::Repeated {
                 byte: 0,
@@ -1379,114 +2045,196 @@ impl<B: Budget> StreamingOutput<B> {
             sink,
         )?;
         self.written += count;
+        self.imply_zeroes(count);
         Ok(())
     }
 
+    /// Widens the window by zeros that are not stored. Every byte in it is
+    /// zero, so they can sit before the stored ones.
+    fn imply_zeroes(&mut self, count: usize) {
+        debug_assert!(self.all_zero);
+        let room = self.history_limit.saturating_sub(self.ring.window());
+        self.ring.zeros += count.min(room);
+    }
+
+    /// The usual match needs no flush, growth or sink call; false leaves it to the general copy.
+    #[inline(always)]
+    fn copy_short(&mut self, distance: usize, length: usize) -> bool {
+        let end = self.ring.end;
+        let capacity = self.ring.capacity();
+        if self.all_zero
+            || length > SHORT_MATCH
+            || distance < length
+            || distance > end
+            || distance > self.ring.len
+            || distance > self.dictionary_size
+            || length > self.output_limit - self.written
+            || self.pending + length >= STREAM_FLUSH_THRESHOLD
+            || end + SHORT_MATCH >= capacity
+            || (self.ring.len + length + SHORT_MATCH > capacity && capacity < self.max_capacity)
+        {
+            return false;
+        }
+        let source = end - distance;
+        let bytes: [u8; SHORT_MATCH] = self.ring.bytes[source..source + SHORT_MATCH]
+            .try_into()
+            .expect("fixed-width slice");
+        self.ring.bytes[end..end + SHORT_MATCH].copy_from_slice(&bytes);
+        self.ring.advance(length);
+        self.pending += length;
+        self.written += length;
+        true
+    }
+
+    #[inline]
     fn copy_match<E>(
         &mut self,
         distance: usize,
         length: usize,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
-        if self.written >= self.output_limit {
+        if self.copy_short(distance, length) {
             return Ok(());
         }
-        let length = length.min(self.output_limit - self.written);
-        if self.all_zero && distance <= self.written + self.history.len() {
-            return self.push_zeroes(length, sink);
+        let visible = length.min(self.output_limit - self.written);
+        if self.all_zero && distance <= self.written + self.ring.len - self.pending {
+            // Zeroes that never reach the ring are implied by its zero fill.
+            self.push_zeroes(visible, sink)?;
+            // An overrun stays in the window for the next solid member.
+            self.imply_zeroes(length - visible);
+            return Ok(());
         }
         // Zero-fill out-of-window matches, as the buffered decoder does.
-        if distance == 0
-            || distance > self.dictionary_size
-            || distance > self.history.len() + self.pending.len()
-        {
-            return self.push_repeated(0, length, sink);
-        }
-        if distance == 1 {
-            let byte = self.byte_at_distance(1);
-            return self.push_repeated(byte, length, sink);
-        }
-        let mut remaining = length;
-        while remaining != 0 {
-            let available = STREAM_FLUSH_THRESHOLD - self.pending.len();
-            if distance <= self.pending.len() {
-                // Seed the repeated run from the preceding distance bytes.
-                // Each append makes a larger initialized run available, so
-                // overlapping short-distance matches double instead of
-                // copying one period (or one byte) at a time.
-                let start = self.pending.len() - distance;
-                let mut run = remaining.min(available);
-                while run != 0 {
-                    let take = run.min(self.pending.len() - start);
-                    self.pending.extend_from_within(start..start + take)?;
-                    self.written += take;
-                    remaining -= take;
-                    run -= take;
-                }
-            } else {
-                // VecDeque history can wrap into two slices. Copy only the
-                // current contiguous part; once the source reaches pending,
-                // the initialized-run path above handles the overlap.
-                let history_distance = distance - self.pending.len();
-                let start = self.history.len() - history_distance;
-                let (first, second) = self.history.as_slices();
-                let source = if start < first.len() {
-                    &first[start..]
-                } else {
-                    &second[start - first.len()..]
-                };
-                let take = remaining.min(available).min(source.len());
-                self.pending
-                    .extend_from_slice(&source[..take])
-                    .map_err(|error| StreamDecodeError::Decode(error.into()))?;
-                self.written += take;
-                remaining -= take;
-            }
-            if self.pending.len() == STREAM_FLUSH_THRESHOLD {
-                self.flush(sink)?;
-            }
+        let zero_fill =
+            distance == 0 || distance > self.dictionary_size || distance > self.ring.window();
+        let overrun = Overrun::of(distance, zero_fill, length - visible);
+        self.copy_visible(distance, visible, zero_fill, sink)?;
+        if let Some(overrun) = overrun {
+            self.retain_overrun(overrun, sink)?;
         }
         Ok(())
     }
 
-    fn byte_at_distance(&self, distance: usize) -> u8 {
-        // copy_match admits only distances inside the current window. Every
-        // copied byte extends that window; flush retains at least distance
-        // bytes because distance is bounded by dictionary_size.
-        if distance <= self.pending.len() {
-            self.pending[self.pending.len() - distance]
-        } else {
-            let history_distance = distance - self.pending.len();
-            self.history[self.history.len() - history_distance]
+    // Flushes first so the overrun is never part of a pending chunk.
+    fn retain_overrun<E>(
+        &mut self,
+        overrun: Overrun,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        self.flush(sink)?;
+        for _ in 0..overrun.len {
+            self.make_room(1)?;
+            // A source before the stored bytes is in the unstored zeros.
+            let byte = overrun
+                .distance
+                .filter(|&distance| distance <= self.ring.len)
+                .map_or(0, |distance| self.ring.bytes[self.ring.back(distance)]);
+            if byte != 0 {
+                self.all_zero = false;
+            }
+            let end = self.ring.end;
+            self.ring.bytes[end] = byte;
+            self.ring.advance(1);
+            if self.ring.end == self.ring.capacity() {
+                self.ring.end = 0;
+            }
+            self.ring.keep_newest(self.history_limit);
         }
+        Ok(())
+    }
+
+    fn copy_visible<E>(
+        &mut self,
+        distance: usize,
+        mut length: usize,
+        zero_fill: bool,
+        sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), StreamDecodeError<E>> {
+        if zero_fill {
+            return self.push_repeated(0, length, sink);
+        }
+        self.check_limit(length)?;
+        if distance > self.ring.len {
+            // The match starts in the unstored zeros and may run on into the
+            // stored bytes. Writing the zeros first brings its source to the
+            // oldest stored byte, at the same distance.
+            let zeros = (distance - self.ring.len).min(length);
+            self.push_repeated(0, zeros, sink)?;
+            length -= zeros;
+            if length == 0 {
+                return Ok(());
+            }
+            debug_assert!(distance <= self.ring.len);
+        }
+        if distance == 1 {
+            let byte = self.ring.bytes[self.ring.back(1)];
+            return self.push_repeated(byte, length, sink);
+        }
+        // Start of the run being repeated, while the ring has not wrapped or
+        // moved under it. Each copy extends that run, so overlapping
+        // short-distance matches double instead of copying one period at a time.
+        let mut run = None;
+        let mut remaining = length;
+        while remaining != 0 {
+            if self.make_room(remaining.min(STREAM_FLUSH_THRESHOLD - self.pending))? {
+                run = None;
+            }
+            let capacity = self.ring.capacity();
+            let end = self.ring.end;
+            let room = self.room();
+            if remaining <= SHORT_MATCH
+                && distance >= remaining
+                && distance <= end
+                && remaining <= room
+                && end + SHORT_MATCH <= capacity
+            {
+                // make_room keeps SHORT_MATCH unreachable bytes past the end.
+                let source = end - distance;
+                let bytes: [u8; SHORT_MATCH] = self.ring.bytes[source..source + SHORT_MATCH]
+                    .try_into()
+                    .expect("fixed-width slice");
+                self.ring.bytes[end..end + SHORT_MATCH].copy_from_slice(&bytes);
+                return self.advance(remaining, sink);
+            }
+            let source = match run {
+                Some(start) if start < end => start,
+                _ => self.ring.back(distance),
+            };
+            let available = if source < end {
+                run = Some(source);
+                end - source
+            } else {
+                run = None;
+                capacity - source
+            };
+            let take = remaining.min(room).min(available);
+            self.ring.bytes.copy_within(source..source + take, end);
+            if take != available {
+                // The run stays a whole number of periods only if copied whole.
+                run = None;
+            }
+            remaining -= take;
+            self.advance(take, sink)?;
+        }
+        Ok(())
     }
 
     fn flush<E>(
         &mut self,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
-        if self.pending.is_empty() {
-            return Ok(());
+        if self.pending != 0 {
+            let end = self.ring.end;
+            self.stage.emit(
+                DecodedChunk::Bytes(&self.ring.bytes[end - self.pending..end]),
+                sink,
+            )?;
+            self.pending = 0;
+            self.ring.keep_newest(self.history_limit);
         }
-        self.stage.emit(DecodedChunk::Bytes(&self.pending), sink)?;
-        let incoming = &self.pending[self.pending.len().saturating_sub(self.history_limit)..];
-        let keep = self.history.len().min(self.history_limit - incoming.len());
-        let required = keep + incoming.len();
-        if self.history.capacity() > reader_history_limit::<B>(self.history_limit)
-            || self.history.capacity() < required
-        {
-            let capacity =
-                reader_history_capacity::<B>(self.history.capacity(), required, self.history_limit);
-            let mut history =
-                super::workspace::Deque::with_capacity(capacity, &self.history.allowance())?;
-            history.extend_admitted(self.history.iter().skip(self.history.len() - keep).copied());
-            history.extend_admitted(incoming.iter().copied());
-            self.history = history;
-        } else {
-            self.history.discard_prefix(self.history.len() - keep);
-            self.history.extend_admitted(incoming.iter().copied());
+        if self.ring.end == self.ring.capacity() {
+            self.ring.end = 0;
         }
-        self.pending.clear();
         Ok(())
     }
 
@@ -1498,8 +2246,8 @@ impl<B: Budget> StreamingOutput<B> {
         self.stage.finish()
     }
 
-    fn into_history(self) -> Buffer<u8, B> {
-        self.history.into_buffer()
+    fn into_history(self) -> StreamedHistory<B> {
+        self.ring
     }
 }
 
@@ -1524,6 +2272,10 @@ struct FilterStage<B: Budget = Allowance> {
     /// End of the last filter accepted.
     filtered_to: usize,
     control: crate::read_control::ReadControl,
+    /// Only keeps the books: bytes pass through as they arrive, and filters
+    /// are refused and counted complete as they would be, for a caller that
+    /// applies them elsewhere.
+    pass_through: bool,
 }
 
 impl<B: Budget> FilterStage<B> {
@@ -1535,6 +2287,7 @@ impl<B: Budget> FilterStage<B> {
             position: 0,
             filtered_to: 0,
             control: crate::read_control::ReadControl::default(),
+            pass_through: false,
         }
     }
 
@@ -1556,6 +2309,23 @@ impl<B: Budget> FilterStage<B> {
         chunk: DecodedChunk<'_>,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
+        if self.pass_through {
+            sink(chunk).map_err(StreamDecodeError::Sink)?;
+            self.position += chunk_len(chunk);
+            // As release, without the bytes: each filter that has all of its
+            // bytes counts as applied.
+            while let Some(&filter) = self.next() {
+                if filter.start + filter.length > self.position {
+                    break;
+                }
+                self.applied += 1;
+                if self.applied * 2 >= self.filters.len() {
+                    self.filters.discard_prefix(self.applied);
+                    self.applied = 0;
+                }
+            }
+            return Ok(());
+        }
         let mut chunk = chunk;
         loop {
             let Some(&next) = self.next() else {
@@ -1636,9 +2406,14 @@ impl<B: Budget> FilterStage<B> {
         Ok(())
     }
 
+    /// Whether every filter has been applied and released.
+    fn is_complete(&self) -> bool {
+        self.next().is_none() && self.held.is_empty()
+    }
+
     /// Every byte has arrived: each filter has been applied and released.
     fn finish<E>(&self) -> std::result::Result<(), StreamDecodeError<E>> {
-        if self.next().is_none() && self.held.is_empty() {
+        if self.is_complete() {
             Ok(())
         } else {
             Err(Error::InvalidData("RAR 5 filter range exceeds output").into())
@@ -1674,9 +2449,27 @@ fn read_compressed_block(input: &mut impl Read) -> Result<OwnedCompressedBlock> 
     read_compressed_block_with_allowance(input, &Allowance::default())
 }
 
+#[cfg(all(test, feature = "write"))]
 fn read_compressed_block_with_allowance<B: Budget>(
     input: &mut impl Read,
     allowance: &B,
+) -> Result<OwnedCompressedBlock<B>> {
+    read_compressed_block_salvaging(input, allowance, false)
+}
+
+/// Bits kept back from the end of a block the input ends in, so that every
+/// symbol decoded from it lies wholly in the bytes there are. No symbol with
+/// its extra bits, nor a filter record, is longer.
+const CUT_BLOCK_MARGIN_BITS: usize = 128;
+
+/// With `salvage`, a block whose payload the input ends partway through is
+/// read as the last, holding the bits there are, short of
+/// [`CUT_BLOCK_MARGIN_BITS`]: a symbol that runs on past them can't be
+/// decoded.
+fn read_compressed_block_salvaging<B: Budget>(
+    input: &mut impl Read,
+    allowance: &B,
+    salvage: bool,
 ) -> Result<OwnedCompressedBlock<B>> {
     let mut fixed = [0u8; 2];
     input
@@ -1709,20 +2502,42 @@ fn read_compressed_block_with_allowance<B: Budget>(
             acc | (usize::from(byte) << (index * 8))
         });
     let mut payload = Buffer::filled(payload_size, 0, allowance)?;
-    input
-        .read_exact(&mut payload)
-        .map_err(Error::from_read_error)?;
     let final_byte_bits = ((flags & 0x07) + 1).min(8);
-    let payload_bits = if payload_size == 0 {
+    let mut payload_bits = if payload_size == 0 {
         0
     } else {
         (payload_size - 1) * 8 + usize::from(final_byte_bits)
     };
+    let mut is_last = flags & 0x40 != 0;
+    if salvage {
+        let mut read = 0;
+        while read < payload_size {
+            match input.read(&mut payload[read..]) {
+                Ok(0) => break,
+                Ok(count) => read += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(Error::from_read_error(error)),
+            }
+        }
+        if read < payload_size {
+            if read == 0 {
+                return Err(Error::NeedMoreInput);
+            }
+            payload.truncate(read);
+            payload_bits = (read * 8).saturating_sub(CUT_BLOCK_MARGIN_BITS);
+            is_last = true;
+        }
+    } else {
+        input
+            .read_exact(&mut payload)
+            .map_err(Error::from_read_error)?;
+    }
+    let payload_size = payload.len();
 
     Ok(OwnedCompressedBlock {
         header: CompressedBlockHeader {
             flags,
-            is_last: flags & 0x40 != 0,
+            is_last,
             has_tables: flags & 0x80 != 0,
             final_byte_bits,
             payload_size,
@@ -1754,28 +2569,74 @@ pub(crate) enum FilterType {
     Arm,
 }
 
-fn read_filter(bits: &mut BitReader<'_>, current_pos: usize) -> Result<PendingFilter> {
+const PAST_DECLARED: Error = Error::InvalidData("RAR 5 stream continues past the declared size");
+
+/// Past the declared size a block may hold only whole filter records and the zero bits writers pad with.
+fn refuse_stream_past_declared<B: Budget>(
+    tables: &ReaderTables<B>,
+    mut bits: BitReader<'_>,
+    payload_bits: usize,
+) -> Result<()> {
+    loop {
+        let mut record = bits;
+        let whole = matches!(tables.main.decode(&mut record), Ok(256))
+            && read_filter_record(&mut record).is_ok()
+            && record.position() <= payload_bits;
+        if !whole {
+            break;
+        }
+        bits = record;
+    }
+    while bits.position() < payload_bits {
+        let count = (payload_bits - bits.position()).min(32);
+        if bits.read_bits(count as u8)? != 0 {
+            return Err(PAST_DECLARED);
+        }
+    }
+    Ok(())
+}
+
+/// Parsed apart from its type so a trailing record of any type can be skipped.
+struct FilterRecord {
+    offset: usize,
+    length: usize,
+    kind: u32,
+    channels: usize,
+}
+
+fn read_filter_record(bits: &mut BitReader<'_>) -> Result<FilterRecord> {
     let offset = read_filter_data(bits)? as usize;
     let length = read_filter_data(bits)? as usize;
-    let filter_type = match bits.read_bits(3)? {
+    let kind = bits.read_bits(3)?;
+    let channels = if kind == 0 {
+        bits.read_bits(5)? as usize + 1
+    } else {
+        0
+    };
+    Ok(FilterRecord {
+        offset,
+        length,
+        kind,
+        channels,
+    })
+}
+
+fn read_filter(bits: &mut BitReader<'_>, current_pos: usize) -> Result<PendingFilter> {
+    let record = read_filter_record(bits)?;
+    let filter_type = match record.kind {
         0 => FilterType::Delta,
         1 => FilterType::E8,
         2 => FilterType::E8E9,
         3 => FilterType::Arm,
         _ => return Err(Error::InvalidData("RAR 5 filter type is unsupported")),
     };
-    let channels = if filter_type == FilterType::Delta {
-        bits.read_bits(5)? as usize + 1
-    } else {
-        0
-    };
     Ok(PendingFilter {
         start: current_pos
-            .checked_add(offset)
+            .checked_add(record.offset)
             .ok_or(Error::InvalidData("RAR 5 filter start overflows"))?,
-        length,
+        length: record.length,
         filter_type,
-        channels,
+        channels: record.channels,
     })
 }
 
@@ -1796,6 +2657,41 @@ fn apply_filters_with_control(
 ) -> Result<()> {
     apply_filters_with_allowance(output, filters, control, &Allowance::default())
 }
+/// The part of a failed member's raw output that is final: up to the first
+/// filter the output doesn't cover, with the filters before it applied. A
+/// filter that fails leaves its block as decoded.
+fn salvaged_prefix<B: Budget>(
+    mut output: Buffer<u8, B>,
+    filters: &[PendingFilter],
+    control: &crate::read_control::ReadControl,
+    allowance: &B,
+) -> Buffer<u8, B> {
+    let ends_by = |filter: &PendingFilter, len: usize| {
+        filter
+            .start
+            .checked_add(filter.length)
+            .is_some_and(|end| end <= len)
+    };
+    let len = output.len();
+    let cut = filters
+        .iter()
+        .filter(|filter| !ends_by(filter, len))
+        .map(|filter| filter.start)
+        .min()
+        .unwrap_or(len)
+        .min(len);
+    output.truncate(cut);
+    for filter in filters.iter().filter(|filter| ends_by(filter, cut)) {
+        let _ = apply_filters_with_allowance(
+            &mut output,
+            std::slice::from_ref(filter),
+            control,
+            allowance,
+        );
+    }
+    output
+}
+
 fn apply_filters_with_allowance<B: Budget>(
     output: &mut [u8],
     filters: &[PendingFilter],
@@ -1853,7 +2749,6 @@ fn rar50_delta_messages() -> DeltaErrorMessages {
     DeltaErrorMessages {
         invalid_channels: "RAR 5 DELTA filter channel count is invalid",
         zero_channels: "RAR 5 DELTA filter has zero channels",
-        truncated_source: "RAR 5 DELTA filter source is truncated",
     }
 }
 
@@ -1995,35 +2890,31 @@ fn length_from_slot_parts(slot: usize, extra_bits: u32) -> usize {
 pub fn distance_slot_bit_count(slot: usize) -> Result<usize> {
     if slot < 4 {
         Ok(0)
+    } else if slot >= DISTANCE_TABLE_SIZE_70 {
+        Err(Error::InvalidData("RAR 5 distance slot is too large"))
     } else {
-        let bit_count = (slot - 2) >> 1;
-        if bit_count > 31 {
-            Err(Error::InvalidData("RAR 5 distance slot is too large"))
-        } else {
-            Ok(bit_count)
-        }
+        Ok((slot - 2) >> 1)
     }
 }
 
-pub fn slot_to_distance(slot: usize, extra_bits: u32) -> Result<usize> {
+pub fn slot_to_distance(slot: usize, extra_bits: u64) -> Result<usize> {
     if slot < 4 {
         return Ok(slot + 1);
     }
     let bit_count = distance_slot_bit_count(slot)?;
-    let max_extra = (1u32 << bit_count) - 1;
-    if extra_bits > max_extra {
+    if extra_bits >> bit_count != 0 {
         return Err(Error::InvalidData("RAR 5 distance extra bits exceed slot"));
     }
     Ok(distance_from_slot_parts(slot, bit_count, extra_bits))
 }
 
-fn distance_from_slot_parts(slot: usize, bit_count: usize, extra_bits: u32) -> usize {
+fn distance_from_slot_parts(slot: usize, bit_count: usize, extra_bits: u64) -> usize {
     if slot < 4 {
         return slot + 1;
     }
-    debug_assert!(bit_count <= 31);
-    debug_assert!(extra_bits < 1u32 << bit_count);
-    let distance = (((2u64 | (slot & 1) as u64) << bit_count) | u64::from(extra_bits)) + 1;
+    debug_assert!(bit_count <= 38);
+    debug_assert!(extra_bits >> bit_count == 0);
+    let distance = (((2u64 | (slot & 1) as u64) << bit_count) | extra_bits) + 1;
     // RAR 5 slots can name more than a 32-bit host can address. Preserve the
     // decoder's out-of-window zero-fill behavior instead of wrapping to a
     // plausible distance (or panicking on arithmetic overflow).
@@ -2087,6 +2978,10 @@ impl<B: Budget> HuffmanState<B> {
             state: self.state.try_clone()?,
         })
     }
+    #[inline(always)]
+    fn quick_entry(&self, peek: u32) -> u32 {
+        self.state.quick_entry(peek)
+    }
     /// Decodes from a 15-bit peek: one table lookup for nearly every code
     /// rather than a bounds-checked read per bit. Only the code's own bits
     /// are consumed, and the results are those of reading bit by bit: a code
@@ -2108,101 +3003,163 @@ impl<B: Budget> HuffmanState<B> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct BitReader<'a> {
     input: &'a [u8],
-    bit_pos: usize,
+    byte_pos: usize,
+    // MSB-first; bits below `cache_bits` may preview the next input bytes.
+    cache: u64,
+    cache_bits: u32,
 }
 
 impl<'a> BitReader<'a> {
     fn new(input: &'a [u8]) -> Self {
-        Self { input, bit_pos: 0 }
+        Self::at(input, 0)
+    }
+
+    fn at(input: &'a [u8], bit_pos: usize) -> Self {
+        debug_assert!(bit_pos.div_ceil(8) <= input.len());
+        let mut reader = Self {
+            input,
+            byte_pos: bit_pos / 8,
+            cache: 0,
+            cache_bits: 0,
+        };
+        let offset = (bit_pos % 8) as u32;
+        if offset != 0 {
+            reader.refill();
+            reader.skip(offset.min(reader.cache_bits) as usize);
+        }
+        reader
+    }
+
+    #[inline(always)]
+    fn position(&self) -> usize {
+        self.byte_pos * 8 - self.cache_bits as usize
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if let Some(bytes) = self
+            .input
+            .get(self.byte_pos..)
+            .and_then(|rest| rest.first_chunk::<8>())
+        {
+            self.cache |= u64::from_be_bytes(*bytes) >> self.cache_bits;
+            let whole = (64 - self.cache_bits) & !7;
+            self.byte_pos += (whole / 8) as usize;
+            self.cache_bits += whole;
+        } else {
+            // Inline: any call here spills the burst's reader to the stack.
+            while self.cache_bits <= 56 && self.byte_pos < self.input.len() {
+                self.cache |= u64::from(self.input[self.byte_pos]) << (56 - self.cache_bits);
+                self.byte_pos += 1;
+                self.cache_bits += 8;
+            }
+        }
     }
 
     /// The next 15 bits, most significant first, with zeros past the end of
     /// the input, and how many of them are real (at most 15).
-    #[inline]
-    fn peek15(&self) -> (u32, usize) {
-        let byte_pos = self.bit_pos / 8;
-        let bit_offset = self.bit_pos % 8;
-        // Away from the end of the input, one four-byte load holds all 15
-        // bits (they start at most 7 bits in).
-        if let Some(&[a, b, c, d]) = self.input.get(byte_pos..byte_pos + 4) {
-            let word = u32::from_be_bytes([a, b, c, d]);
-            return ((word << bit_offset) >> 17, 15);
+    #[inline(always)]
+    fn peek15(&mut self) -> (u32, usize) {
+        if self.cache_bits < 15 {
+            self.refill();
         }
-        let rest = self.input.get(byte_pos..).unwrap_or_default();
-        let word = match rest {
-            [a, b, c, ..] => u32::from_be_bytes([0, *a, *b, *c]),
-            [a, b] => u32::from_be_bytes([0, *a, *b, 0]),
-            [a] => u32::from_be_bytes([0, *a, 0, 0]),
-            [] => 0,
-        };
-        let peek = (word >> (24 - bit_offset - 15)) & 0x7fff;
-        let available = rest
-            .len()
-            .saturating_mul(8)
-            .saturating_sub(bit_offset)
-            .min(15);
-        (peek, available)
+        ((self.cache >> 49) as u32, self.cache_bits.min(15) as usize)
     }
 
     /// Consumes `count` bits already seen through [`Self::peek15`].
-    #[inline]
+    #[inline(always)]
     fn skip(&mut self, count: usize) {
-        self.bit_pos += count;
+        debug_assert!(count <= self.cache_bits as usize);
+        self.cache <<= count;
+        self.cache_bits -= count as u32;
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, count: u8) -> Result<u32> {
-        let count = usize::from(count);
-        let byte_pos = self.bit_pos / 8;
-        let bit_offset = self.bit_pos % 8;
-        // Compare the local byte span instead of multiplying the entire input
-        // length by eight, which can overflow for a huge slice.
-        let bytes_needed = (bit_offset + count).div_ceil(8);
-        if bytes_needed > self.input.len().saturating_sub(byte_pos) {
-            return Err(Error::NeedMoreInput);
-        }
-
+        let count = u32::from(count);
         if count == 0 {
             return Ok(0);
         }
+        if count > 32 || self.cache_bits < count {
+            return self.read_bits_slow(count);
+        }
+        let value = (self.cache >> (64 - count)) as u32;
+        self.skip(count as usize);
+        Ok(value)
+    }
+
+    /// RAR 7 distance extras run past 32 bits.
+    #[inline(always)]
+    fn read_wide_bits(&mut self, count: usize) -> Result<u64> {
         if count <= 32 {
-            // Read the at-most-five physical bytes once, then discard the
-            // leading and trailing bits. No speculative padding is read, and
-            // input refusal leaves the cursor at its original position.
-            let bytes = &self.input[byte_pos..byte_pos + bytes_needed];
-            let word = match bytes {
-                [a] => u64::from(*a),
-                [a, b] => u64::from(u16::from_be_bytes([*a, *b])),
-                [a, b, c] => u64::from(u32::from_be_bytes([0, *a, *b, *c])),
-                [a, b, c, d] => u64::from(u32::from_be_bytes([*a, *b, *c, *d])),
-                [a, b, c, d, e] => u64::from_be_bytes([0, 0, 0, *a, *b, *c, *d, *e]),
-                _ => unreachable!("a nonempty 32-bit read spans at most five bytes"),
-            };
-            let shift = bytes_needed * 8 - bit_offset - count;
-            let value = ((word >> shift) & ((1u64 << count) - 1)) as u32;
-            self.bit_pos += count;
+            return self.read_bits(count as u8).map(u64::from);
+        }
+        if self.remaining_bits() < count {
+            return Err(Error::NeedMoreInput);
+        }
+        let high = self.read_bits((count - 32) as u8)?;
+        let low = self.read_bits(32)?;
+        Ok(u64::from(high) << 32 | u64::from(low))
+    }
+
+    fn remaining_bits(&self) -> usize {
+        (self.input.len().saturating_sub(self.byte_pos))
+            .saturating_mul(8)
+            .saturating_add(self.cache_bits as usize)
+    }
+
+    #[inline(never)]
+    fn read_bits_slow(&mut self, count: u32) -> Result<u32> {
+        // Refusal consumes nothing, even for wide reads.
+        if self.remaining_bits() < count as usize {
+            return Err(Error::NeedMoreInput);
+        }
+        if count > 32 {
+            // Wider internal reads keep the low 32 bits.
+            let mut value = 0u32;
+            let mut left = count;
+            while left != 0 {
+                let take = left.min(16);
+                value = (value << take) | self.read_bits(take as u8)?;
+                left -= take;
+            }
             return Ok(value);
         }
-
-        // Preserve the existing low-32-bit result for larger internal reads.
-        let mut value = 0u32;
-        let mut remaining = count;
-        while remaining != 0 {
-            let byte = self.input[self.bit_pos / 8];
-            let bit_offset = self.bit_pos % 8;
-            let available = 8 - bit_offset;
-            let take = available.min(remaining);
-            let shift = available - take;
-            let mask = ((1u16 << take) - 1) as u8;
-            let chunk = (byte >> shift) & mask;
-            value = (value << take) | u32::from(chunk);
-            self.bit_pos += take;
-            remaining -= take;
-        }
-
+        self.refill();
+        let value = (self.cache >> (64 - count)) as u32;
+        self.skip(count as usize);
         Ok(value)
+    }
+
+    /// A call-free loop over a copy, so the reader stays in registers per literal.
+    #[inline(always)]
+    fn literal_burst<B: Budget>(
+        &mut self,
+        table: &HuffmanState<B>,
+        end: usize,
+        out: &mut [u8],
+    ) -> usize {
+        if B::LIMITED {
+            return 0;
+        }
+        let mut bits = *self;
+        let mut count = 0;
+        while count < out.len() && bits.position() < end {
+            let (peek, available) = bits.peek15();
+            let entry = table.quick_entry(peek);
+            let len = (entry & 15) as usize;
+            if entry == 0 || entry >= 256 << 4 || len > available {
+                break;
+            }
+            bits.skip(len);
+            out[count] = (entry >> 4) as u8;
+            count += 1;
+        }
+        *self = bits;
+        count
     }
 }
 
@@ -2229,6 +3186,10 @@ mod checkpoint_tests;
 #[cfg(all(test, feature = "write"))]
 #[path = "rar50/history_retention_tests.rs"]
 mod history_retention_tests;
+
+#[cfg(all(test, feature = "write"))]
+#[path = "rar50/past_declared_tests.rs"]
+mod past_declared_tests;
 
 #[cfg(test)]
 mod bit_lookup_tests;

@@ -3,10 +3,17 @@
 
 # Everyday checks. The external decoder matrix skips whatever it cannot find,
 # so this passes without unrar or 7zz installed; `just gate` is the strict one.
+# Tests build with the fast-test profile (Cargo.toml) and run every binary at
+# once under cargo-nextest when it is installed, one binary after another under
+# cargo test when it is not; `cargo install cargo-nextest --locked` to get it.
 check:
     cargo fmt --all -- --check
     cargo clippy --all-targets -- -D warnings
-    cargo test --workspace --all-targets --locked
+    if cargo nextest --version >/dev/null 2>&1; then \
+        cargo nextest run --workspace --all-targets --locked --cargo-profile fast-test; \
+    else \
+        cargo test --workspace --all-targets --locked --profile fast-test; \
+    fi
 
 # A minute of timings over three kinds of data, before and after anything that
 # touches the encoder. A ratio sweep takes an hour and says nothing about speed;
@@ -33,12 +40,12 @@ npm:
 gate:
     ./scripts/release-gate.sh
 
-# Bump the version (patch/minor/major or X.Y.Z), commit, tag vX.Y.Z and push.
-# The pushed tag triggers the release workflow, which publishes the Rust crates,
-# Python package, binaries, and GitHub release after its checks pass.
-# Cut and push a versioned release; defaults to a patch bump.
+# Open a release PR: bump the version (patch/minor/major or X.Y.Z) on
+# release/vX.Y.Z, push it and open the pull request. Merging it tags vX.Y.Z and
+# runs the release workflow, which publishes the Rust crates, Python package,
+# npm package, binaries and GitHub release after its gate and an approval.
 release level="patch":
-    cargo release {{ level }} --execute --no-confirm
+    ./scripts/release-pr.sh {{ level }}
 
 # Native Rust and Python coverage, raw counters, production summary and HTML.
 # Use --branches --toolchain nightly for instrumented branch outcomes.

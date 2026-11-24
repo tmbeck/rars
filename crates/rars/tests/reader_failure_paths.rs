@@ -1,5 +1,7 @@
 #![cfg(feature = "write")]
 
+#[path = "support/volume_size.rs"]
+mod volume_size;
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
@@ -55,7 +57,11 @@ fn images() -> Vec<(ArchiveVersion, bool, Vec<u8>)> {
     ] {
         for stored in [false, true] {
             for encrypted in [false, true] {
-                if encrypted && matches!(version, ArchiveVersion::Rar13 | ArchiveVersion::Rar14) {
+                // Without the encryption feature only the unencrypted images are built.
+                if encrypted
+                    && (!cfg!(feature = "encryption")
+                        || matches!(version, ArchiveVersion::Rar13 | ArchiveVersion::Rar14))
+                {
                     continue;
                 }
                 let mut builder = Builder::new(version)
@@ -226,7 +232,7 @@ fn split_and_parallel_sink_failures_keep_member_context() {
         for stored in [false, true] {
             let mut builder = Builder::new(version)
                 .compression_level(Some(if stored { 0 } else { 1 }))
-                .volume_size(Some(if stored { 512 } else { 8 }));
+                .volume_size(Some(512));
             // Store mode uses noise; compressed mode uses repeated bytes and
             // very small fragments so the writer cannot choose a stored fallback.
             let mut state = 0x12345678u32;
@@ -246,8 +252,14 @@ fn split_and_parallel_sink_failures_keep_member_context() {
             builder
                 .add_bytes(b"payload".to_vec(), payload, None, None)
                 .unwrap();
-            let mut volumes: Vec<_> = builder
-                .build_volumes(None)
+            let built = if stored {
+                builder.build_volumes(None)
+            } else {
+                volume_size::sized_for_payload(8, |size| {
+                    builder.clone().volume_size(Some(size)).build_volumes(None)
+                })
+            };
+            let mut volumes: Vec<_> = built
                 .unwrap()
                 .into_iter()
                 .map(|b| ArchiveReader::read_owned(b).unwrap())
@@ -308,6 +320,7 @@ fn split_and_parallel_sink_failures_keep_member_context() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn encrypted_header_source_failures_remain_io_errors() {
     for version in [ArchiveVersion::Rar30, ArchiveVersion::Rar50] {
         let mut builder = Builder::new(version)

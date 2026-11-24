@@ -49,13 +49,21 @@ fn measured<T>(run: impl FnOnce() -> T) -> (T, Work) {
     (value, WORK.with(Cell::get))
 }
 
+/// These tests exercise the hash record, which rars writes only on request.
+fn hashed() -> FeatureSet {
+    FeatureSet {
+        blake2sp: true,
+        ..FeatureSet::store_only()
+    }
+}
+
 fn fixture(data: &[u8], stored: bool, encrypted: bool) -> (Archive, FileHeader) {
     let mut input = ArchiveEntry::new(b"payload".to_vec(), EntrySource::from_bytes(data.to_vec()));
     if encrypted {
         input = input.with_password(b"password".to_vec());
     }
     let bytes = Rar50Writer::new(
-        WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+        WriterOptions::new(ArchiveVersion::Rar50, hashed())
             .with_compression_level(if stored { 0 } else { 1 })
             .with_dictionary_size(128 * 1024),
     )
@@ -274,6 +282,7 @@ fn ordinary_encrypted_streaming_preserves_crc_mac_hash_mac_padding_and_truncatio
             let (mut packed, keys) = truncated.packed_reader_with_allowance(
                 &archive,
                 Some(b"password"),
+                &crate::key_cache::KeyCache::default(),
                 &Allowance::default(),
             )?;
             truncated.stream_packed_with_decoder(
@@ -365,31 +374,53 @@ fn ordinary_streaming_admission_and_source_open_precede_malformed_hash() {
     }
 }
 
+fn split_in_two(archive: &Archive, member: &FileHeader, last: &FileHeader) -> [Archive; 2] {
+    let middle = member.block.data_range.start + member.packed_size() as usize / 2;
+    let mut head = member.clone();
+    head.block.flags |= HFL_SPLIT_AFTER;
+    head.block.data_range.end = middle;
+    head.block.data_size = Some(head.block.data_range.len() as u64);
+    head.data_crc32 = None;
+    let mut tail = last.clone();
+    tail.block.flags |= HFL_SPLIT_BEFORE;
+    tail.block.data_range = middle..member.block.data_range.end;
+    tail.block.data_size = Some(tail.block.data_range.len() as u64);
+    let mut first = archive.clone();
+    first.blocks = vec![Block::File(head)];
+    let mut second = archive.clone();
+    second.blocks = vec![Block::File(tail)];
+    [first, second]
+}
+
+fn write_split<B: Budget>(
+    session: &mut DecoderSession<'_, B>,
+    volumes: &[Archive],
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let allowance = session.allowance.clone();
+    super::volumes::with_walk(
+        volumes,
+        crate::ArchiveReadOptions::new(),
+        &allowance,
+        |volume, first, walk| {
+            let reader = volume
+                .source
+                .owned_range_reader(first.block.data_range.clone())?;
+            session.write_lazy_split_to(first, walk, reader, None, writer)
+        },
+    )
+}
+
 #[test]
 fn split_compressed_members_retain_always_crc_work() {
     let data = b"split compressed hash and crc\n".repeat(8192);
     let (archive, original) = fixture(&data, false, false);
-    let middle = original.block.data_range.start + original.packed_size() as usize / 2;
-    let mut first = original.clone();
-    first.block.flags |= HFL_SPLIT_AFTER;
-    first.block.data_range.end = middle;
-    first.block.data_size = Some(first.block.data_range.len() as u64);
-    let mut last = original;
-    last.block.flags |= HFL_SPLIT_BEFORE;
-    last.block.data_range.start = middle;
-    last.block.data_size = Some(last.block.data_range.len() as u64);
+    let mut last = original.clone();
     last.data_crc32 = Some(1); // Its valid BLAKE remains authoritative.
-    let mut volume1 = archive.clone();
-    volume1.blocks = vec![Block::File(first.clone())];
-    let mut volume2 = archive;
-    volume2.blocks = vec![Block::File(last.clone())];
-    let volumes = [volume1, volume2];
-    let mut split = PendingSplitRefs::with_allowance(&first, 0, 0, &Allowance::default()).unwrap();
-    split.append(1, 0).unwrap();
+    let volumes = split_in_two(&archive, &original, &last);
     let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
     let mut output = Vec::new();
-    let (result, work) =
-        measured(|| session.stream_split_to(&volumes, &split, &last, None, &mut output));
+    let (result, work) = measured(|| write_split(&mut session, &volumes, &mut output));
     result.unwrap();
     assert_eq!(output, data);
     assert_eq!(work.bytes + work.zeroes, data.len());
@@ -432,7 +463,12 @@ fn optional_crc_keeps_limited_growth_and_refusals_identical_to_legacy_streaming(
             session.write_file_to(&archive, &file, &mut output)?;
         } else {
             let mut decoder = session.decoder.try_clone()?;
-            let (mut packed, keys) = file.packed_reader_with_allowance(&archive, None, budget)?;
+            let (mut packed, keys) = file.packed_reader_with_allowance(
+                &archive,
+                None,
+                &crate::key_cache::KeyCache::default(),
+                budget,
+            )?;
             file.stream_packed_with_decoder(
                 &mut packed,
                 keys.as_ref(),
@@ -467,7 +503,7 @@ fn optional_crc_keeps_limited_growth_and_refusals_identical_to_legacy_streaming(
 }
 
 #[test]
-fn failed_independent_stream_preserves_checkpoint_for_history_dependent_successor() {
+fn failed_independent_stream_breaks_the_solid_chain() {
     let mut random = 0x1234_5678u32;
     let seed: Vec<_> = (0..32749)
         .map(|_| {
@@ -487,7 +523,7 @@ fn failed_independent_stream_preserves_checkpoint_for_history_dependent_successo
         .add_bytes(b"first".to_vec(), first, None, None)
         .unwrap();
     builder
-        .add_bytes(b"next".to_vec(), next.clone(), None, None)
+        .add_bytes(b"next".to_vec(), next, None, None)
         .unwrap();
     let archive = Archive::parse_owned(builder.to_bytes().unwrap()).unwrap();
     let files: Vec<_> = archive.files().collect();
@@ -500,7 +536,7 @@ fn failed_independent_stream_preserves_checkpoint_for_history_dependent_successo
     let different = b"failed member replaces the old raw dictionary\n".repeat(4096);
     let (failed_archive, valid) = fixture(&different, false, false);
     assert!(!valid.decoded_compression_info().unwrap().solid);
-    for split in [false, true] {
+    for (split, limit) in [(false, 0), (true, 0), (true, u64::MAX)] {
         for bad_hash in [false, true] {
             let mut corrupt = valid.clone();
             if bad_hash {
@@ -509,32 +545,25 @@ fn failed_independent_stream_preserves_checkpoint_for_history_dependent_successo
                 corrupt.hash = None;
                 corrupt.data_crc32 = Some(crc32(&different) ^ 1);
             }
-            let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
+            let mut session = DecoderSession::with_allowance(None, limit, &Allowance::default());
             session
                 .write_file_to(&archive, files[0], &mut std::io::sink())
                 .unwrap();
             let (result, work) = measured(|| {
                 if split {
-                    let pending = PendingSplitRefs::new(&valid, 0, 0);
-                    session.stream_split_to(
-                        std::slice::from_ref(&failed_archive),
-                        &pending,
-                        &corrupt,
-                        None,
-                        &mut std::io::sink(),
-                    )
+                    let volumes = split_in_two(&failed_archive, &valid, &corrupt);
+                    write_split(&mut session, &volumes, &mut std::io::sink())
                 } else {
                     session.write_file_to(&failed_archive, &corrupt, &mut std::io::sink())
                 }
             });
             let error = result.unwrap_err();
-            if bad_hash {
+            assert_eq!(error.kind(), crate::ErrorKind::ChecksumMismatch);
+            if bad_hash && limit == 0 {
                 assert!(matches!(
                     error.root_cause(),
                     Error::HashMismatch { hash_type: 0 }
                 ));
-            } else {
-                assert_eq!(error.kind(), crate::ErrorKind::ChecksumMismatch);
             }
             // Only ordinary hash-verified streams omit CRC work.
             if !split && bad_hash {
@@ -544,21 +573,158 @@ fn failed_independent_stream_preserves_checkpoint_for_history_dependent_successo
                     "bad digest does not change hash authority"
                 );
             }
-            let mut output = Vec::new();
-            session
-                .write_file_to(&archive, files[1], &mut output)
-                .unwrap();
-            assert_eq!(output, next, "split={split}, bad_hash={bad_hash}");
+            let error = session
+                .write_file_to(&archive, files[1], &mut std::io::sink())
+                .unwrap_err();
+            assert!(
+                matches!(error.root_cause(), Error::BrokenSolidChain),
+                "split={split}, limit={limit}, bad_hash={bad_hash}: {error}"
+            );
+
+            if split {
+                let volumes = split_in_two(&failed_archive, &valid, &valid);
+                write_split(&mut session, &volumes, &mut std::io::sink()).unwrap();
+                let error = session
+                    .write_file_to(&archive, files[1], &mut std::io::sink())
+                    .unwrap_err();
+                assert_eq!(error.kind(), crate::ErrorKind::ChecksumMismatch);
+            }
         }
     }
+}
 
-    // Prove a mistakenly committed failed dictionary cannot pass the fixture.
-    let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
-    session
-        .write_file_to(&failed_archive, &valid, &mut std::io::sink())
+fn large_text() -> Vec<u8> {
+    let mut state = 1u32;
+    (0..3 << 20)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            b"abcdefgh ijklmnop\n"[(state >> 16) as usize % 18]
+        })
+        .collect()
+}
+
+struct ThreadRecordingReader<R> {
+    inner: R,
+    threads: Vec<std::thread::ThreadId>,
+}
+
+impl<R: Read> Read for ThreadRecordingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.threads.push(std::thread::current().id());
+        self.inner.read(buf)
+    }
+}
+
+#[test]
+fn large_compressed_members_decode_off_the_caller() {
+    let data = large_text();
+    let (archive, file) = fixture(&data, false, false);
+    let (packed, _) = file
+        .packed_reader_with_allowance(
+            &archive,
+            None,
+            &crate::key_cache::KeyCache::default(),
+            &Allowance::default(),
+        )
         .unwrap();
+    let mut packed = ThreadRecordingReader {
+        inner: packed,
+        threads: Vec::new(),
+    };
+    let mut decoder = ReaderState::new(&Allowance::default());
+    let mut output = Vec::new();
+    file.stream_packed_with_decoder(&mut packed, None, &mut decoder, 0, None, &mut output)
+        .unwrap();
+    assert_eq!(output, data);
+    let caller = std::thread::current().id();
+    assert_eq!(
+        packed.threads.iter().any(|thread| *thread != caller),
+        crate::parallel::may_spawn(),
+    );
+}
+
+#[test]
+fn large_compressed_members_still_fail_their_checksums() {
+    let data = large_text();
+    let (archive, original) = fixture(&data, false, false);
+    let mut bad_hash = original.clone();
+    bad_hash.hash.as_mut().unwrap().data[0] ^= 1;
+    let (result, work) = ordinary(&archive, &bad_hash);
+    assert!(matches!(
+        result.unwrap_err().root_cause(),
+        Error::HashMismatch { hash_type: 0 }
+    ));
+    assert_eq!(work.bytes + work.zeroes, 0);
+
+    let mut bad_crc = original;
+    bad_crc.hash = None;
+    bad_crc.data_crc32 = Some(crc32(&data) ^ 1);
+    let (result, work) = ordinary(&archive, &bad_crc);
+    assert!(matches!(
+        result.unwrap_err().root_cause(),
+        Error::Crc32Mismatch { .. }
+    ));
+    assert_eq!(work.bytes + work.zeroes, data.len());
+}
+
+#[test]
+fn large_compressed_members_report_write_failures() {
+    let data = large_text();
+    let (archive, file) = fixture(&data, false, false);
+    let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
     let error = session
-        .write_file_to(&archive, files[1], &mut std::io::sink())
+        .write_file_to(&archive, &file, &mut RejectWrite)
         .unwrap_err();
-    assert_eq!(error.kind(), crate::ErrorKind::ChecksumMismatch);
+    assert_eq!(error.kind(), crate::ErrorKind::Io);
+    assert_eq!(error.entry_context().unwrap().1, "decoding");
+    assert!(error.to_string().contains("ordinary streaming sink failed"));
+}
+
+struct FailsAfter(usize);
+impl Write for FailsAfter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0 < buf.len() {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.0 -= buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn large_compressed_members_report_write_failures_mid_stream() {
+    let data = large_text();
+    let (archive, file) = fixture(&data, false, false);
+    let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
+    let error = session
+        .write_file_to(&archive, &file, &mut FailsAfter(1 << 20))
+        .unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Io);
+    assert!(error.to_string().contains("disk full"), "{error}");
+}
+
+#[test]
+fn large_split_compressed_members_count_and_check_their_sums() {
+    let data = large_text();
+    let (archive, original) = fixture(&data, false, false);
+    let volumes = split_in_two(&archive, &original, &original);
+    let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
+    let mut output = Vec::new();
+    let (result, work) = measured(|| write_split(&mut session, &volumes, &mut output));
+    result.unwrap();
+    assert_eq!(output, data);
+    assert_eq!(work.bytes + work.zeroes, data.len());
+
+    let mut bad_hash = original.clone();
+    bad_hash.hash.as_mut().unwrap().data[0] ^= 1;
+    let volumes = split_in_two(&archive, &original, &bad_hash);
+    let mut session = DecoderSession::with_allowance(None, 0, &Allowance::default());
+    let error = write_split(&mut session, &volumes, &mut std::io::sink()).unwrap_err();
+    assert!(
+        matches!(error.root_cause(), Error::HashMismatch { hash_type: 0 }),
+        "{error}"
+    );
 }

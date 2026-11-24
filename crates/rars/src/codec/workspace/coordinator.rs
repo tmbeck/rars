@@ -1,5 +1,7 @@
 //! Batch admission happens before dispatch. Workers cannot borrow a sibling's
 //! unused allowance, and publication starts only after every callback joins.
+//! A member refused within its share ends the run, so the caller can stream
+//! it with the whole workspace, as sequential extraction would.
 use super::{Buffer, Limited, Reservation, RESERVATION_BYTES};
 use crate::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,13 +13,16 @@ struct Slot<T, O> {
     result: Option<Result<O>>,
 }
 
+/// Returns how many of `items` were published. Fewer than all means the next
+/// one was refused within its share of the workspace, and it and those after
+/// it are left to the caller.
 pub(crate) fn extract_windowed<T, O, I, H, M, P>(
     items: I,
     ledger: &Limited,
     hint: H,
     map: M,
     mut publish: P,
-) -> Result<()>
+) -> Result<usize>
 where
     T: Copy + Send,
     O: Send,
@@ -26,9 +31,16 @@ where
     M: Fn(T, &Limited) -> Result<O> + Sync + Send,
     P: FnMut(O) -> Result<()>,
 {
+    let overhead = std::mem::size_of::<Slot<T, O>>() as u64;
+    // A member estimated above the whole workspace runs alone with all of it,
+    // as it would sequentially; its real allocations decide.
+    let ceiling = ledger
+        .available()
+        .saturating_sub(overhead + RESERVATION_BYTES);
+    let hint = |item| hint(item).min(ceiling);
     let mut items = items.peekable();
+    let mut published = 0;
     while let Some(&first) = items.peek() {
-        let overhead = std::mem::size_of::<Slot<T, O>>() as u64;
         let first_cost = hint(first)
             .saturating_add(overhead)
             .saturating_add(RESERVATION_BYTES);
@@ -78,19 +90,30 @@ where
             }
             reservation.retire();
         });
-        // No successful sibling is published on a batch failure. Dropping slots
-        // frees their results, including results whose reservations have retired.
-        for slot in &mut slots {
-            if slot.result.as_ref().is_some_and(Result::is_err) {
-                return Err(slot.result.take().expect("failed worker").err().unwrap());
+        // The members ahead of a failure are published, as sequential
+        // extraction would; a member skipped once a later one failed ends the
+        // prefix. Dropping slots frees the rest, including results whose
+        // reservations have retired. A refusal, or a member skipped once a
+        // sibling was refused, ends the run there, unpublished.
+        for index in 0..slots.len() {
+            match slots[index].result.take() {
+                Some(Err(error)) if super::is_refusal(&error) => return Ok(published),
+                Some(result) => publish(result?)?,
+                None => {
+                    let failure = slots[index..]
+                        .iter_mut()
+                        .find_map(|slot| slot.result.take()?.err())
+                        .unwrap_or(Error::Cancelled);
+                    if super::is_refusal(&failure) {
+                        return Ok(published);
+                    }
+                    return Err(failure);
+                }
             }
-        }
-        for slot in &mut slots {
-            let result = slot.result.take().ok_or(Error::Cancelled)??;
-            publish(result)?;
+            published += 1;
         }
     }
-    Ok(())
+    Ok(published)
 }
 
 #[cfg(test)]
@@ -133,6 +156,62 @@ mod tests {
     }
 
     #[test]
+    fn a_hint_above_the_whole_workspace_runs_alone_with_all_of_it() {
+        let ledger = Allowance::limited(1 << 20);
+        let mut published = Vec::new();
+        extract_windowed(
+            0..3usize,
+            &ledger,
+            |index| if index == 1 { u64::MAX } else { 16 },
+            |index, local| {
+                Ok(Buffer::filled(
+                    if index == 1 { 900 << 10 } else { 16 },
+                    0u8,
+                    local,
+                )?)
+            },
+            |data| {
+                published.push(data.len());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(published, [16, 900 << 10, 16]);
+        assert_eq!(ledger.used(), 0);
+    }
+
+    #[test]
+    fn the_members_ahead_of_a_failure_are_published() {
+        let ledger = Allowance::limited(1 << 20);
+        let finished = AtomicUsize::new(0);
+        let mut published = Vec::new();
+        let error = extract_windowed(
+            0..3usize,
+            &ledger,
+            |_| 16,
+            |index, _| {
+                if index < 2 {
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    return Ok(index);
+                }
+                // Fail only once the others are done, so none is skipped.
+                while finished.load(Ordering::SeqCst) < 2 {
+                    std::hint::spin_loop();
+                }
+                Err(Error::Cancelled)
+            },
+            |index| {
+                published.push(index);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+        assert_eq!(published, [0, 1]);
+        assert_eq!(ledger.used(), 0);
+    }
+
+    #[test]
     fn admitted_results_remain_charged_during_publication() {
         let ledger = Allowance::limited(8192);
         let published = AtomicUsize::new(0);
@@ -171,15 +250,49 @@ mod tests {
     #[test]
     fn underestimated_hint_refuses_runtime_growth_without_publishing() {
         let ledger = Allowance::limited(8192);
-        let error = extract_windowed(
+        let published = extract_windowed(
             0..2,
             &ledger,
             |_| 1,
             |_, local| Ok(Buffer::filled(16384, 0u8, local)?),
             |_| panic!("refused result published"),
         )
-        .unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
+        .unwrap();
+        assert_eq!(published, 0, "the refused member is left to the caller");
+        assert_eq!(ledger.used(), 0);
+    }
+
+    #[test]
+    fn a_refusal_ends_the_run_after_the_members_ahead() {
+        let ledger = Allowance::limited(1 << 20);
+        let finished = AtomicUsize::new(0);
+        let mut seen = Vec::new();
+        let published = extract_windowed(
+            0..3usize,
+            &ledger,
+            |_| 16,
+            |index, local| {
+                if index < 2 {
+                    let data = Buffer::filled(16, 0u8, local)?;
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    return Ok((index, data));
+                }
+                // Refused only once the others are done, so none is skipped.
+                while finished.load(Ordering::SeqCst) < 2 {
+                    std::hint::spin_loop();
+                }
+                // Larger than the whole workspace, so refused however the
+                // window, which follows the thread count, groups the members.
+                Ok((index, Buffer::filled(2 << 20, 0u8, local)?))
+            },
+            |(index, _)| {
+                seen.push(index);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(published, 2, "the refused member is left to the caller");
+        assert_eq!(seen, [0, 1]);
         assert_eq!(ledger.used(), 0);
     }
 

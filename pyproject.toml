@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rars"
-version = "0.12.3"
+version = "0.13.1"
 description = "Python bindings for rars RAR archive toolkit"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,15 +21,45 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Topic :: System :: Archiving :: Compression",
 ]
+
+# The standalone binary's code, run through the extension module. No `unrar`
+# alias: it would shadow a real unrar on PATH.
+[project.scripts]
+unrars = "rars.rars:_unrars_main"
 
 [tool.maturin]
 manifest-path = "crates/rars-python/Cargo.toml"
 module-name = "rars"
 features = ["extension-module"]
-include = [{ path = "COPYING", format = "sdist" }]
+profile = "release-python"
+include = [
+    { path = "COPYING", format = "sdist" },
+    { path = "rars.pyi", format = "sdist" },
+]
+
+# The oldest CPython builds the abi3 wheel and the newest reuses it, so tests
+# run at both ends.
+[tool.cibuildwheel]
+build = "cp310-* cp315-*"
+config-settings = { build-args = "--locked" }
+test-requires = ["pytest"]
+test-sources = ["python/tests", "crates/rars/tests/fixtures"]
+test-command = "pytest -q python/tests"
+
+[tool.cibuildwheel.linux]
+build-frontend = "build[uv]"
+manylinux-x86_64-image = "manylinux2014"
+manylinux-aarch64-image = "manylinux2014"
+before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+environment = { PATH = "$HOME/.cargo/bin:$PATH" }
+
+# Rust targets macOS 10.12 at the oldest; CPython before 3.12 would allow 10.9.
+[tool.cibuildwheel.macos.environment]
+MACOSX_DEPLOYMENT_TARGET = "10.12"
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
@@ -37,5 +67,6 @@ testpaths = ["python/tests"]
 [dependency-groups]
 dev = [
     "maturin>=1.13.3",
+    "mypy>=2.4.1",
     "pytest>=9.0.3",
 ]

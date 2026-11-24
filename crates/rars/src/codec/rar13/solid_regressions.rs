@@ -32,9 +32,8 @@ fn decode_solid_run(packed: &[Vec<u8>], members: &[&[u8]]) -> Vec<Vec<u8>> {
 }
 
 /// The short-LZ literal run does not survive a member boundary: the decoder
-/// clears it for every member, solid or not. The encoder kept it, so where
-/// a member happened to end mid-run the next one opened with a break bit
-/// nothing would read, and every symbol after it was a bit out of step.
+/// clears it for every member, solid or not, so the encoder must too: a member
+/// ending mid-run would open the next with a break bit nothing reads.
 ///
 /// This pair is the smallest one that ends a member with the run at two.
 #[test]
@@ -54,8 +53,7 @@ fn a_member_boundary_clears_the_short_lz_literal_run() {
 }
 
 /// A decoder handed a solid member first skips the non-solid reset, so
-/// whatever it was constructed with is what decodes the member. It used to
-/// be constructed with the Huffman tables left at zero.
+/// whatever it was constructed with is what decodes the member.
 #[test]
 fn a_first_member_marked_solid_decodes_against_real_tables() {
     let member = b"the quick brown fox jumps over the lazy dog\n".repeat(40);
@@ -136,8 +134,11 @@ fn long_match_search_rejects_zero_history_or_distance_budget() {
     let input = b"repeated repeated";
     assert_eq!(find_long_lz(input, 0, 16), None);
     assert_eq!(find_long_lz(input, 9, 0), None);
-    let buckets = long_lz_buckets(input);
-    assert_eq!(find_long_lz_with_buckets(input, 9, 0, &buckets, 8), None);
+    let mut buckets = long_lz_buckets(input);
+    assert_eq!(
+        find_long_lz_with_buckets(input, 9, 0, &mut buckets, 8),
+        None
+    );
 }
 
 #[test]
@@ -164,9 +165,9 @@ fn equal_length_match_candidates_keep_nearest_distance() {
         long.extend_from_slice(prefix);
         long.push(suffix);
     }
-    let buckets = long_lz_buckets(&long);
+    let mut buckets = long_lz_buckets(&long);
     assert_eq!(
-        find_long_lz_with_buckets(&long, 26, 0x7fff, &buckets, 64),
+        find_long_lz_with_buckets(&long, 26, 0x7fff, &mut buckets, 64),
         Some(LongLz {
             distance: 13,
             length: 12,

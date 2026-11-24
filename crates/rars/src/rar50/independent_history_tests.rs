@@ -7,6 +7,14 @@ use std::sync::Arc;
 
 type ExtractedFiles = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// These tests exercise the hash record, which rars writes only on request.
+fn hashed() -> FeatureSet {
+    FeatureSet {
+        blake2sp: true,
+        ..FeatureSet::store_only()
+    }
+}
+
 fn entry(name: &[u8], data: &[u8]) -> ArchiveEntry {
     ArchiveEntry::new(
         name.to_vec(),
@@ -27,7 +35,7 @@ impl Write for Sink {
 fn archive(version: ArchiveVersion, filter: Option<FilterKind>) -> (Archive, Vec<u8>) {
     let data = b"independent buffered dictionary filter member repeated bytes\n".repeat(64);
     let mut writer = Rar50Writer::new(
-        WriterOptions::new(version, FeatureSet::store_only())
+        WriterOptions::new(version, hashed())
             .with_compression_level(1)
             .with_dictionary_size(if version == ArchiveVersion::Rar70 {
                 192 * 1024
@@ -154,8 +162,7 @@ fn independent_history_encrypted_digest_and_password_errors_match_stateful_decod
     let data = b"encrypted independent Delta and BLAKE2sp MAC bytes\n".repeat(64);
     for filter in [None, Some(FilterKind::Delta { channels: 2 })] {
         let mut writer = Rar50Writer::new(
-            WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
-                .with_compression_level(1),
+            WriterOptions::new(ArchiveVersion::Rar50, hashed()).with_compression_level(1),
         )
         .entry(entry(b"encrypted", &data).with_password(b"password".to_vec()));
         if let Some(filter) = filter {
@@ -195,12 +202,8 @@ fn entry_result<B: Budget>(
     value
         .map(|entry| match entry {
             ParallelExtractedEntry::File { meta, data } => (format!("{meta:?}"), data.to_vec()),
-            ParallelExtractedEntry::Directory(meta) | ParallelExtractedEntry::Verified(meta) => {
-                (format!("{meta:?}"), Vec::new())
-            }
-            ParallelExtractedEntry::Redirection { meta, redirection } => {
-                (format!("{meta:?} {redirection:?}"), Vec::new())
-            }
+            ParallelExtractedEntry::Opened(meta) => (format!("{meta:?}"), Vec::new()),
+            ParallelExtractedEntry::Nothing => (String::new(), Vec::new()),
         })
         .map_err(|error| format!("{error:?}"))
 }
@@ -241,10 +244,9 @@ fn independent_history_worker_limited_keeps_original_attempts_callbacks_and_erro
                     old_options,
                     &old,
                 ));
-                let output = entry_result(decode_parallel_entry_with_allowance(
+                let output = entry_result(decode_parallel_entry(
                     &archive,
                     file,
-                    None,
                     u64::MAX,
                     actual_options,
                     false,
@@ -344,16 +346,13 @@ fn reference_decode_parallel_entry<B: Budget>(
     let mut budget = crate::output_limit::OutputBudget::new(options);
     file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
     file.check_output_limit(&budget)?;
-    if let Some(redirection) = &file.redirection {
-        return Ok(ParallelExtractedEntry::Redirection {
-            meta: file.metadata(),
-            redirection: redirection.clone(),
-        });
+    if file.redirection.is_some() {
+        return Ok(ParallelExtractedEntry::Nothing);
     }
     // The only caller dispatches workers after excluding split members.
     let meta = file.metadata();
     if meta.is_directory {
-        return Ok(ParallelExtractedEntry::Directory(meta));
+        return Ok(ParallelExtractedEntry::Opened(meta));
     }
     let mut data = Buffer::new(allowance);
     let mut session = DecoderSession::with_allowance(password, buffered_decode_limit, allowance);

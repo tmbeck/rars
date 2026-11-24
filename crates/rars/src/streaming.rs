@@ -12,8 +12,34 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Default aggregate compression workspace budget (256 MiB).
+/// Default aggregate compression workspace budget at one thread (256 MiB).
 pub const DEFAULT_WRITER_MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// What each worker thread past the first adds to the default budget: one RAR 5
+/// block job at the default level and dictionary, so every thread can hold one.
+pub const DEFAULT_WRITER_MEMORY_PER_THREAD: u64 = 160 * 1024 * 1024;
+
+/// The default compression workspace budget for the current thread count.
+///
+/// [`DEFAULT_WRITER_MEMORY_LIMIT`] plus [`DEFAULT_WRITER_MEMORY_PER_THREAD`] for
+/// each thread past the first. On Linux it stops at a quarter of physical
+/// memory, or of the cgroup's memory limit when that is lower, but never below
+/// the one-thread default.
+pub fn default_writer_memory_limit() -> u64 {
+    scaled_writer_memory_limit(
+        crate::parallel::threads(),
+        crate::memory_limit::physical_memory(),
+    )
+}
+
+fn scaled_writer_memory_limit(threads: usize, physical: Option<u64>) -> u64 {
+    let extra = u64::try_from(threads.saturating_sub(1)).unwrap_or(u64::MAX);
+    let scaled = DEFAULT_WRITER_MEMORY_LIMIT
+        .saturating_add(DEFAULT_WRITER_MEMORY_PER_THREAD.saturating_mul(extra));
+    physical.map_or(scaled, |total| {
+        scaled.min((total / 4).max(DEFAULT_WRITER_MEMORY_LIMIT))
+    })
+}
 
 /// A rewindable input reader used by streaming archive writers.
 pub trait EntryReader: Read + Seek + Send {}
@@ -64,9 +90,18 @@ impl EntrySource {
         Self::from_factory(MemorySource(data.into()))
     }
 
-    pub(crate) fn copy_for_writer(data: &[u8], resources: &WriterResources) -> Result<Self> {
+    /// Share a builder's in-memory payload with the writer without copying it.
+    ///
+    /// Under a memory quota the payload is charged once, for as long as the
+    /// writer or one of its readers holds it.
+    pub(crate) fn share_with_writer(
+        data: &Arc<Vec<u8>>,
+        resources: &WriterResources,
+    ) -> Result<Self> {
         let Some(mut charge) = resources.execution_charge() else {
-            return Ok(Self::from_bytes(Arc::<[u8]>::from(data)));
+            return Ok(Self::from_factory(MemorySource(SharedBytes(Arc::clone(
+                data,
+            )))));
         };
         let bytes = data
             .len()
@@ -75,7 +110,7 @@ impl EntrySource {
             .ok_or(Error::InvalidArgument("writer source capacity overflows"))?;
         charge.grow_to(bytes as u64)?;
         let data = Arc::new(WriterMemoryData {
-            bytes: data.to_vec(),
+            bytes: Arc::clone(data),
             _charge: charge,
         });
         Ok(Self::from_factory(WriterMemorySource {
@@ -111,22 +146,38 @@ impl EntrySource {
     }
 }
 
-struct MemorySource(Arc<[u8]>);
+struct MemorySource<B>(B);
 
-impl SourceFactory for MemorySource {
+impl<B> SourceFactory for MemorySource<B>
+where
+    B: AsRef<[u8]> + Clone + Send + Sync + 'static,
+{
     fn len(&self) -> Result<u64> {
-        Ok(self.0.len() as u64)
+        Ok(self.0.as_ref().len() as u64)
     }
 
     fn open(&self) -> Result<Box<dyn EntryReader>> {
-        Ok(Box::new(Cursor::new(Arc::clone(&self.0))))
+        Ok(Box::new(Cursor::new(self.0.clone())))
+    }
+}
+
+/// A builder's payload, shared rather than copied. `Cursor` needs
+/// `AsRef<[u8]>`, which `Arc<Vec<u8>>` lacks.
+#[derive(Clone)]
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 
 // The shared owner keeps both its bytes and its charge alive if a reader
 // outlives the converted entry. Reader boxes get separate capacity charges.
+// The bytes are the builder's, shared rather than copied; the charge counts
+// them once while the write can still read them.
 struct WriterMemoryData {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     _charge: CapacityCharge,
 }
 struct WriterMemorySource {
@@ -143,7 +194,7 @@ impl SourceFactory for WriterMemorySource {
         Ok(self.data.bytes.len() as u64)
     }
     fn open(&self) -> Result<Box<dyn EntryReader>> {
-        // WriterMemorySource is constructed only after copy_for_writer has
+        // WriterMemorySource is constructed only after share_with_writer has
         // admitted an execution charge from these same resources.
         let mut charge = self
             .resources
@@ -159,7 +210,7 @@ impl SourceFactory for WriterMemorySource {
 }
 impl Read for WriterMemoryReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let mut cursor = Cursor::new(&self.data.bytes);
+        let mut cursor = Cursor::new(self.data.bytes.as_slice());
         cursor.set_position(self.position);
         let count = cursor.read(out)?;
         self.position = cursor.position();
@@ -168,7 +219,7 @@ impl Read for WriterMemoryReader {
 }
 impl Seek for WriterMemoryReader {
     fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
-        let mut cursor = Cursor::new(&self.data.bytes);
+        let mut cursor = Cursor::new(self.data.bytes.as_slice());
         cursor.set_position(self.position);
         self.position = cursor.seek(from)?;
         Ok(self.position)
@@ -234,6 +285,8 @@ impl WriteCancellation {
 /// bare-WASM spool payload and index capacity, excluding other writer memory.
 pub struct WriterResources {
     memory_limit: u64,
+    /// The budget for one job, which decides what gets written.
+    planning_limit: u64,
     temp_dir: Option<Arc<PathBuf>>,
     budget: Arc<MemoryBudget>,
     spool_budget: Option<Arc<StorageBudget>>,
@@ -245,8 +298,14 @@ pub struct WriterResources {
 }
 
 impl Default for WriterResources {
+    /// Budgets [`default_writer_memory_limit`] for the thread count at the time
+    /// of the call. Each job is still planned within
+    /// [`DEFAULT_WRITER_MEMORY_LIMIT`], so threads add room for more jobs at
+    /// once and never change the archive written.
     fn default() -> Self {
-        Self::new(DEFAULT_WRITER_MEMORY_LIMIT)
+        let mut resources = Self::new(default_writer_memory_limit());
+        resources.planning_limit = DEFAULT_WRITER_MEMORY_LIMIT.min(resources.memory_limit);
+        resources
     }
 }
 
@@ -254,6 +313,7 @@ impl WriterResources {
     pub fn new(memory_limit: u64) -> Self {
         Self {
             memory_limit,
+            planning_limit: memory_limit,
             temp_dir: None,
             budget: Arc::new(MemoryBudget::new(memory_limit)),
             spool_budget: None,
@@ -263,6 +323,20 @@ impl WriterResources {
             cancellation: None,
             execution: None,
         }
+    }
+
+    /// Replace the compression workspace budget, keeping the rest of the policy.
+    ///
+    /// Unlike [`WriterResources::new`], each job is still planned within the
+    /// limit it had, or within `limit` when that is lower. A budget at or above
+    /// [`DEFAULT_WRITER_MEMORY_LIMIT`] therefore changes only how many jobs run
+    /// at once, never the archive written; a lower one also plans smaller jobs.
+    /// Configure before execution; clones share the new budget.
+    pub fn with_memory_limit(mut self, limit: u64) -> Self {
+        self.memory_limit = limit;
+        self.planning_limit = self.planning_limit.min(limit);
+        self.budget = Arc::new(MemoryBudget::new(limit));
+        self
     }
 
     /// Set a hard ceiling on managed writer allocation capacity for RAR5/7.
@@ -424,6 +498,15 @@ impl WriterResources {
         CapacityCharge::new(self, &self.preparation_budget)
     }
 
+    /// Charges `bytes` of preparation capacity held elsewhere, as [`preparation::Bytes`] charges its own.
+    pub(crate) fn reserve_preparation(&self, bytes: u64) -> Result<Option<CapacityCharge>> {
+        let mut charge = self.preparation_charge();
+        if let Some(charge) = &mut charge {
+            charge.grow_to(bytes)?;
+        }
+        Ok(charge)
+    }
+
     #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
     fn spool_capacity_charge(&self) -> Option<CapacityCharge> {
         CapacityCharge::new(self, &self.spool_memory_budget)
@@ -475,6 +558,13 @@ impl WriterResources {
         self.memory_limit
     }
 
+    /// What one job may plan to use: the dictionary it fits and how it splits
+    /// a member are decided within this, so the output never depends on how
+    /// many jobs run at once.
+    pub(crate) fn planning_memory_limit(&self) -> u64 {
+        self.planning_limit
+    }
+
     pub fn temp_dir(&self) -> Option<&Path> {
         self.temp_dir.as_deref().map(PathBuf::as_path)
     }
@@ -482,6 +572,12 @@ impl WriterResources {
     #[cfg(test)]
     pub(crate) fn workspace_in_use(&self) -> u64 {
         *self.budget.used.lock().unwrap()
+    }
+
+    /// The most workspace ever in use at once.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn workspace_peak(&self) -> u64 {
+        self.budget.peak.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -532,6 +628,25 @@ impl WriterResources {
             .acquire_cancellable(required.min(self.memory_limit), &|| {
                 self.is_cancelled() || cancelled()
             })
+    }
+
+    /// Reserves `required` if the budget has that much free now, and never
+    /// waits for it.
+    ///
+    /// For work that can run in the time it is admitted or wait for work in
+    /// flight instead: a member asking for more beside what it already holds
+    /// must not queue behind members waiting for what it holds.
+    pub(crate) fn try_acquire(&self, required: u64) -> Option<MemoryPermit> {
+        self.budget.try_acquire(required)
+    }
+
+    /// [`Self::acquire_serialising_cancellable`] without the wait: `None` when
+    /// the budget has no room for it yet.
+    pub(crate) fn try_acquire_serialising(&self, required: u64) -> Result<Option<MemoryPermit>> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(self.budget.try_acquire(required.min(self.memory_limit)))
     }
 }
 
@@ -698,6 +813,9 @@ struct MemoryBudget {
     limit: u64,
     used: Mutex<u64>,
     changed: Condvar,
+    /// The most ever in use at once, for tests that bound it.
+    #[cfg(all(test, feature = "parallel"))]
+    peak: crate::atomic64::AtomicU64,
 }
 
 impl MemoryBudget {
@@ -706,6 +824,8 @@ impl MemoryBudget {
             limit,
             used: Mutex::new(0),
             changed: Condvar::new(),
+            #[cfg(all(test, feature = "parallel"))]
+            peak: crate::atomic64::AtomicU64::new(0),
         }
     }
 
@@ -720,14 +840,11 @@ impl MemoryBudget {
             if cancelled() {
                 return Err(Error::Cancelled);
             }
-            let mut used = self.used.lock().expect("memory budget lock poisoned");
-            if self.limit.saturating_sub(*used) >= bytes {
-                *used += bytes;
-                return Ok(MemoryPermit {
-                    budget: Arc::clone(self),
-                    bytes,
-                });
-            }
+            let used = self.used.lock().expect("memory budget lock poisoned");
+            let used = match self.admit(used, bytes) {
+                Ok(permit) => return Ok(permit),
+                Err(used) => used,
+            };
             // Tokens and progress callbacks need not notify this condition
             // variable, so wake periodically even while all permits are held.
             drop(
@@ -742,6 +859,55 @@ impl MemoryBudget {
 pub(crate) struct MemoryPermit {
     budget: Arc<MemoryBudget>,
     bytes: u64,
+}
+
+impl MemoryBudget {
+    /// Takes `bytes` if they fit, handing the lock back if they don't.
+    fn admit<'g>(
+        self: &Arc<Self>,
+        mut used: std::sync::MutexGuard<'g, u64>,
+        bytes: u64,
+    ) -> std::result::Result<MemoryPermit, std::sync::MutexGuard<'g, u64>> {
+        if self.limit.saturating_sub(*used) < bytes {
+            return Err(used);
+        }
+        *used += bytes;
+        #[cfg(all(test, feature = "parallel"))]
+        self.peak
+            .fetch_max(*used, std::sync::atomic::Ordering::Relaxed);
+        Ok(MemoryPermit {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, bytes: u64) -> Option<MemoryPermit> {
+        let used = self.used.lock().expect("memory budget lock poisoned");
+        self.admit(used, bytes).ok()
+    }
+}
+
+impl MemoryPermit {
+    /// Hands back all but `bytes` of the charge, once the work that needed the
+    /// rest is done. A permit never grows.
+    pub(crate) fn shrink_to(&mut self, bytes: u64) {
+        if bytes >= self.bytes {
+            return;
+        }
+        let mut used = self
+            .budget
+            .used
+            .lock()
+            .expect("memory budget lock poisoned");
+        *used = used.saturating_sub(self.bytes - bytes);
+        self.bytes = bytes;
+        self.budget.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 /// Where a spool keeps its bytes.
@@ -956,6 +1122,26 @@ impl Spool {
     }
 }
 
+/// Bare WebAssembly's spool is already memory: its bytes become the source.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Spool {
+    pub(crate) fn into_source(mut self) -> EntrySource {
+        let mut bytes = Vec::with_capacity(usize::try_from(self.len).unwrap_or(0));
+        let read = self
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| self.read_to_end(&mut bytes));
+        match read {
+            Ok(_) => EntrySource::from_bytes(bytes),
+            Err(error) => {
+                let message = error.to_string();
+                EntrySource::from_opener(self.len, move || {
+                    Err(std::io::Error::other(message.clone()).into())
+                })
+            }
+        }
+    }
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct SpoolReader {
     file: std::fs::File,
@@ -1013,6 +1199,42 @@ impl Drop for MemoryPermit {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_default_budget_grows_with_threads_up_to_a_quarter_of_memory() {
+        use super::*;
+
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(scaled_writer_memory_limit(1, None), 256 * MIB);
+        assert_eq!(scaled_writer_memory_limit(0, None), 256 * MIB);
+        assert_eq!(scaled_writer_memory_limit(8, None), (256 + 7 * 160) * MIB);
+        assert_eq!(
+            scaled_writer_memory_limit(32, Some(8 * 1024 * MIB)),
+            2 * 1024 * MIB
+        );
+        // A small machine keeps the one-thread default rather than shrinking it.
+        assert_eq!(scaled_writer_memory_limit(32, Some(512 * MIB)), 256 * MIB);
+        assert_eq!(scaled_writer_memory_limit(usize::MAX, None), u64::MAX);
+        // A 2 GiB container on a 32-thread host gets a quarter of its limit.
+        assert_eq!(scaled_writer_memory_limit(32, Some(2048 * MIB)), 512 * MIB);
+    }
+
+    #[test]
+    fn a_new_budget_keeps_jobs_planned_as_before_unless_it_is_smaller() {
+        use super::*;
+
+        const MIB: u64 = 1024 * 1024;
+        let raised = WriterResources::default().with_memory_limit(4096 * MIB);
+        assert_eq!(raised.memory_limit(), 4096 * MIB);
+        assert_eq!(raised.planning_memory_limit(), DEFAULT_WRITER_MEMORY_LIMIT);
+        let lowered = WriterResources::default().with_memory_limit(64 * MIB);
+        assert_eq!(lowered.memory_limit(), 64 * MIB);
+        assert_eq!(lowered.planning_memory_limit(), 64 * MIB);
+        let quota = WriterResources::default()
+            .with_max_memory_bytes(MIB)
+            .with_memory_limit(512 * MIB);
+        assert_eq!(quota.max_memory_bytes(), Some(MIB));
+    }
+
     #[test]
     fn entry_source_length_helpers_handle_empty_data_and_length_errors() {
         use super::*;
@@ -1109,17 +1331,40 @@ mod tests {
     fn writer_memory_reader_retains_payload_after_source_drop() {
         use super::*;
         let resources = WriterResources::default().with_max_memory_bytes(8192);
-        let source = EntrySource::copy_for_writer(&[42; 4096], &resources).unwrap();
+        let payload = Arc::new(vec![42; 4096]);
+        let source = EntrySource::share_with_writer(&payload, &resources).unwrap();
         let retained = resources.managed_memory_in_use();
         assert!(retained >= 4096);
         let mut reader = source.open().unwrap();
         drop(source);
         assert!(resources.managed_memory_in_use() > retained);
+        assert_eq!(Arc::strong_count(&payload), 2);
         let mut bytes = [0; 4096];
         reader.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, [42; 4096]);
         drop(reader);
         assert_eq!(resources.managed_memory_in_use(), 0);
+        assert_eq!(Arc::strong_count(&payload), 1);
+    }
+
+    #[test]
+    fn shared_writer_payload_is_the_callers_buffer_with_or_without_a_quota() {
+        use super::*;
+        for resources in [
+            WriterResources::default(),
+            WriterResources::default().with_max_memory_bytes(8192),
+        ] {
+            let payload = Arc::new((0..4096).map(|byte| byte as u8).collect::<Vec<_>>());
+            let source = EntrySource::share_with_writer(&payload, &resources).unwrap();
+            assert_eq!(Arc::strong_count(&payload), 2);
+            assert_eq!(source.len().unwrap(), 4096);
+            let mut bytes = Vec::new();
+            source.open().unwrap().read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, *payload);
+            drop(source);
+            assert_eq!(Arc::strong_count(&payload), 1);
+            assert_eq!(resources.managed_memory_in_use(), 0);
+        }
     }
 
     use super::*;
@@ -1578,6 +1823,33 @@ mod tests {
         });
         assert!(unwind.is_err());
         assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
+    }
+
+    /// The legacy writers' rule: a member costing more than the whole limit is
+    /// admitted, not refused, but only alone. The limit bounds how many run at
+    /// once, never how large one is.
+    #[test]
+    fn an_oversized_member_is_admitted_alone_rather_than_refused() {
+        let resources = WriterResources::new(100);
+        let alone = resources
+            .acquire_serialising_cancellable(10_000, &|| false)
+            .unwrap();
+        assert_eq!(*resources.budget.used.lock().unwrap(), 100);
+        // A second one would have to wait for the first; asked not to wait, it
+        // is cancelled rather than admitted beside it.
+        let polls = AtomicU64::new(0);
+        assert_eq!(
+            resources
+                .acquire_serialising_cancellable(10_000, &|| {
+                    polls.fetch_add(1, Ordering::Relaxed) >= 2
+                })
+                .map(|_| ()),
+            Err(Error::Cancelled)
+        );
+        drop(alone);
+        assert!(resources
+            .acquire_serialising_cancellable(10_000, &|| false)
+            .is_ok());
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

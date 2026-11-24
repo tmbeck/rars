@@ -15,11 +15,11 @@
 //! repeat at, and its regions become ranged delta filters at the record size.
 //! Filters with no detector are measured on a sample of the member and have to
 //! win by a clear margin to earn a whole-member encode. What survives is a
-//! handful of finalists, each encoded once at the caller's real settings,
-//! smallest wins.
-//!
-//! The unfiltered member is always one of the finalists, so the result can never
-//! be larger than leaving the data alone.
+//! handful of finalists. A trial on windows of the member ranks them and only
+//! the winner is encoded at the caller's real settings; a small member, or a
+//! search that asks for it, has every finalist encoded in full and the smallest
+//! wins. Only that full comparison is sure never to come out larger than
+//! leaving the data alone.
 
 use crate::codec::workspace::{Allowance, Budget, Buffer};
 use crate::{FilterKind, FilterSpec, Result};
@@ -58,11 +58,13 @@ const X86_ASSUMED_REGIONS: u64 = 4;
 /// container headers and trailers are not part of the sampled signal.
 pub(crate) const AUTO_DELTA_EDGE_SKIP: usize = 64;
 
-/// How much of the member the table scanner judges at a time.
+/// How much of the member the table scanner judges at a time, unless the
+/// format asks for another size (see [`OwnedSearch::table_scan_window`]).
 ///
 /// A window is the resolution of the region boundaries: a table loses at most
-/// one window at each end. Smaller windows find smaller tables and cost more
-/// scanning per member.
+/// one window at each end, and the smallest table found is two windows long.
+/// Smaller windows find smaller tables, and every table found is another
+/// sample to screen and another filter record to write.
 const TABLE_SCAN_WINDOW: usize = 16 * 1024;
 
 /// The widest record stride the table scanner looks for.
@@ -90,8 +92,8 @@ const TABLE_STRIDE_HIT_PERCENT: usize = 40;
 /// picking a harmonic.
 const TABLE_STRIDE_TIE_PERCENT: usize = 95;
 
-/// The smallest run of table-like windows worth a filter of its own.
-const MIN_TABLE_REGION: usize = 2 * TABLE_SCAN_WINDOW;
+/// How many table-like windows in a row are worth a filter of their own.
+const MIN_TABLE_WINDOWS: usize = 2;
 
 /// How many table regions the progress estimate assumes the scanner will find.
 ///
@@ -130,6 +132,21 @@ pub(crate) trait FilterSearch {
     /// refuse, and there is no safe guess to make on its behalf.
     fn max_delta_channels(&self) -> usize;
 
+    /// How much of the member the table scanner judges at a time: the
+    /// resolution its regions are found at. See [`TABLE_SCAN_WINDOW`].
+    fn table_scan_window(&self) -> usize {
+        TABLE_SCAN_WINDOW
+    }
+
+    /// How much of an x86 region each of the screen's samples stands for.
+    ///
+    /// Defaults to [`X86_REGION_SAMPLE_SPAN`]. RAR 2.9 searches a large member
+    /// in pieces of that size, so a region there is never longer than one
+    /// span, and one sample in its middle would stand for all of it.
+    fn x86_region_sample_span(&self) -> usize {
+        X86_REGION_SAMPLE_SPAN
+    }
+
     /// Cheaper settings for the screens, when ranking candidates at less than
     /// full effort ranks them the same way.
     ///
@@ -141,23 +158,54 @@ pub(crate) trait FilterSearch {
         options
     }
 
+    /// Whether every finalist is encoded in full at the caller's settings,
+    /// rather than ranked by a trial on windows of the member. See
+    /// [`OwnedSearch::exhaustive`].
+    fn exhaustive(&self) -> bool {
+        false
+    }
+
+    /// Whether the x86 scanner's regions are taken as it finds them, the pair
+    /// of filters over each, rather than screened by sample encodes. See
+    /// [`OwnedSearch::trusts_x86_scanner`].
+    fn trusts_x86_scanner(&self) -> bool {
+        false
+    }
+
     /// Apply the filters to a copy of `data`, without encoding it.
     ///
     /// This is how a screen prices a filter it can only afford to try on a slice
     /// of the member: compress the transformed bytes and compare against the
-    /// unfiltered ones. Comparing a filtered *encode* with an unfiltered one used
-    /// to measure something else entirely. On a 396 KB binary the 128 KiB sample
-    /// said the E8E9 filter cost 10% (74322 plain against 81744 filtered) while
-    /// the same filter was worth 7.4% of the finished archive, so every x86
-    /// member was screened out before anything measured it.
-    ///
-    /// That gap was the two paths cutting blocks at different sizes, fixed in
-    /// 6ce759c: they now agree to within a filter token per block. So a screen
-    /// that can encode the whole member goes straight to
-    /// [`FilterSearch::encode_filtered`] and keeps the result, and this stays for
-    /// the case it was written for, where the sample is a slice and there is
-    /// nothing to keep.
+    /// unfiltered ones. A screen that can encode the whole member uses
+    /// [`FilterSearch::encode_filtered`] instead and keeps the result; this is
+    /// for a sample slice, where there is nothing to keep.
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Vec<u8>>;
+
+    /// [`FilterSearch::filtered_bytes`] for `data` lying `offset` bytes into
+    /// the data searched, which the x86 filters convert by position. The
+    /// filters' ranges are in `data`.
+    ///
+    /// Defaults to filtering `data` behind `offset` bytes of padding, which a
+    /// format whose filters can start at an offset should not pay for.
+    fn filtered_window(
+        &self,
+        data: &[u8],
+        offset: usize,
+        filters: &[FilterSpec],
+    ) -> Result<Vec<u8>> {
+        let mut padded = vec![0; offset];
+        padded.extend_from_slice(data);
+        let filters: Vec<FilterSpec> = filters
+            .iter()
+            .map(|spec| {
+                let range = spec.range.clone().unwrap_or(0..data.len());
+                FilterSpec::range(spec.kind, offset + range.start..offset + range.end)
+            })
+            .collect();
+        let mut filtered = self.filtered_bytes(&padded, &filters)?;
+        filtered.drain(..offset);
+        Ok(filtered)
+    }
 
     /// Encode without filters.
     ///
@@ -194,13 +242,61 @@ pub(crate) trait OwnedSearch {
     fn allowance(&self) -> &Self::Memory;
     fn screened_kinds(&self, data: &[u8]) -> Result<Buffer<FilterKind, Self::Memory>>;
     fn detects_x86(&self) -> bool;
+    /// Whether to measure the E8-only filter wherever the x86 screen keeps
+    /// code, rather than only where a sample says the jumps cost more. See
+    /// [`x86_screened_regions`].
+    fn prices_calls_alone(&self) -> bool {
+        false
+    }
     fn max_delta_channels(&self) -> usize;
+    /// See [`FilterSearch::table_scan_window`].
+    fn table_scan_window(&self) -> usize {
+        TABLE_SCAN_WINDOW
+    }
+    /// See [`FilterSearch::x86_region_sample_span`].
+    fn x86_region_sample_span(&self) -> usize {
+        X86_REGION_SAMPLE_SPAN
+    }
     fn screen_options(&self, options: Self::Options) -> Self::Options;
+    /// Whether every finalist is encoded in full at the caller's settings and
+    /// the smallest kept, rather than the finalists ranked by a trial and only
+    /// the winner encoded. See [`trial_winner`].
+    fn exhaustive(&self) -> bool {
+        false
+    }
+    /// Whether [`x86_screened_regions`] keeps every region the scanner
+    /// proposed and converts the jumps with the calls, without a sample
+    /// encode. For a level that would rather be fast: the scanner is right
+    /// about most of what it finds, and the screens were most of what the
+    /// search cost there.
+    fn trusts_x86_scanner(&self) -> bool {
+        false
+    }
     fn filtered_bytes(
         &self,
         data: &[u8],
         filters: &[FilterSpec],
     ) -> Result<Buffer<u8, Self::Memory>>;
+    /// See [`FilterSearch::filtered_window`], and the same default.
+    fn filtered_window(
+        &self,
+        data: &[u8],
+        offset: usize,
+        filters: &[FilterSpec],
+    ) -> Result<Buffer<u8, Self::Memory>> {
+        let mut padded = Buffer::filled(offset + data.len(), 0, self.allowance())?;
+        padded[offset..].copy_from_slice(data);
+        let filters = Buffer::collect(
+            filters.iter().map(|spec| {
+                let range = spec.range.clone().unwrap_or(0..data.len());
+                FilterSpec::range(spec.kind, offset + range.start..offset + range.end)
+            }),
+            self.allowance(),
+        )?;
+        let mut filtered = self.filtered_bytes(&padded, &filters)?;
+        filtered.discard_prefix(offset);
+        Ok(filtered)
+    }
     fn encode_plain(
         &self,
         data: &[u8],
@@ -231,11 +327,33 @@ impl<S: FilterSearch> OwnedSearch for UnlimitedSearch<'_, S> {
     fn max_delta_channels(&self) -> usize {
         self.0.max_delta_channels()
     }
+    fn table_scan_window(&self) -> usize {
+        self.0.table_scan_window()
+    }
+    fn x86_region_sample_span(&self) -> usize {
+        self.0.x86_region_sample_span()
+    }
     fn screen_options(&self, options: Self::Options) -> Self::Options {
         self.0.screen_options(options)
     }
+    fn exhaustive(&self) -> bool {
+        self.0.exhaustive()
+    }
+    fn trusts_x86_scanner(&self) -> bool {
+        self.0.trusts_x86_scanner()
+    }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
         self.0.filtered_bytes(data, filters).map(Buffer::from_vec)
+    }
+    fn filtered_window(
+        &self,
+        data: &[u8],
+        offset: usize,
+        filters: &[FilterSpec],
+    ) -> Result<Buffer<u8>> {
+        self.0
+            .filtered_window(data, offset, filters)
+            .map(Buffer::from_vec)
     }
     fn encode_plain(
         &self,
@@ -304,14 +422,37 @@ impl<S: OwnedSearch> OwnedSearch for ReportingSearch<'_, S> {
     fn detects_x86(&self) -> bool {
         self.search.detects_x86()
     }
+    fn prices_calls_alone(&self) -> bool {
+        self.search.prices_calls_alone()
+    }
     fn max_delta_channels(&self) -> usize {
         self.search.max_delta_channels()
+    }
+    fn table_scan_window(&self) -> usize {
+        self.search.table_scan_window()
+    }
+    fn x86_region_sample_span(&self) -> usize {
+        self.search.x86_region_sample_span()
     }
     fn screen_options(&self, options: Self::Options) -> Self::Options {
         self.search.screen_options(options)
     }
+    fn exhaustive(&self) -> bool {
+        self.search.exhaustive()
+    }
+    fn trusts_x86_scanner(&self) -> bool {
+        self.search.trusts_x86_scanner()
+    }
     fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8, S::Memory>> {
         self.search.filtered_bytes(data, filters)
+    }
+    fn filtered_window(
+        &self,
+        data: &[u8],
+        offset: usize,
+        filters: &[FilterSpec],
+    ) -> Result<Buffer<u8, S::Memory>> {
+        self.search.filtered_window(data, offset, filters)
     }
     fn encode_plain(
         &self,
@@ -341,19 +482,54 @@ impl<S: OwnedSearch> OwnedSearch for ReportingSearch<'_, S> {
 ///
 /// An empty member has nothing to filter, and text does not benefit from any of
 /// them, so neither should cost a single encode to find that out.
-pub(crate) fn search_applies(data: &[u8]) -> bool {
+fn search_applies(data: &[u8]) -> bool {
     !data.is_empty() && !is_text_like(data)
 }
 
 fn is_text_like(data: &[u8]) -> bool {
-    let sample_len = data.len().min(8192);
+    let sample_len = data.len().min(TEXT_SAMPLE_LEN);
     // `search_applies` screens empty members before calling this helper.
-    let sample = &data[..sample_len];
-    let text_bytes = sample
+    text_byte_count(&data[..sample_len]) * 100 / sample_len >= 95
+}
+
+/// How much of a member [`search_applies_throughout`] reads at each place.
+const TEXT_SAMPLE_LEN: usize = 8192;
+
+/// How many places across a member [`search_applies_throughout`] reads.
+const TEXT_SAMPLES: usize = 16;
+
+/// [`search_applies`], judged from samples spread across the whole of `data`
+/// rather than from its start.
+///
+/// A member's first bytes need not say what the rest is. A tar of `/usr`
+/// can open with a script and go on to megabytes of ELF code, and judged by
+/// its first 8 KiB the whole member was taken for text and never searched.
+/// Cut into runs, the same bytes were searched wherever a run did not open
+/// with text, so the two paths came out 7% apart. Sixteen samples cost
+/// nothing next to one encode, and the whole member and each of its runs are
+/// then judged by what they hold.
+///
+/// The RAR 1.5 to 4 writer asks the same question of a whole member, of each
+/// segment of a streamed one and of each member of a solid chain, and gets the
+/// same answer. A shell script carrying an ELF payload had gone unsearched
+/// there too, and came out 4% to 5% larger at every level.
+pub(crate) fn search_applies_throughout(data: &[u8]) -> bool {
+    if data.len() <= TEXT_SAMPLE_LEN * 2 {
+        return search_applies(data);
+    }
+    let samples = TEXT_SAMPLES.min(data.len() / TEXT_SAMPLE_LEN);
+    let stride = data.len() / samples;
+    let text_bytes: usize = (0..samples)
+        .map(|sample| text_byte_count(&data[sample * stride..][..TEXT_SAMPLE_LEN]))
+        .sum();
+    text_bytes * 100 / (samples * TEXT_SAMPLE_LEN) < 95
+}
+
+fn text_byte_count(sample: &[u8]) -> usize {
+    sample
         .iter()
         .filter(|&&byte| matches!(byte, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
-        .count();
-    text_bytes * 100 / sample_len >= 95
+        .count()
 }
 
 fn screen_wins(filtered: usize, baseline: usize) -> bool {
@@ -363,12 +539,42 @@ fn screen_wins(filtered: usize, baseline: usize) -> bool {
 /// A window from the middle of the member, used to screen the filters that have
 /// nothing but a trial encode to go on.
 fn screen_sample(data: &[u8]) -> &[u8] {
-    if data.len() <= SCREEN_SAMPLE_LEN {
-        return data;
+    &data[screen_sample_range(data.len())]
+}
+
+/// Where [`screen_sample`] takes its window from, in a member this long.
+fn screen_sample_range(len: usize) -> Range<usize> {
+    if len <= SCREEN_SAMPLE_LEN {
+        return 0..len;
     }
-    let middle = (data.len() - SCREEN_SAMPLE_LEN) / 2;
+    let middle = (len - SCREEN_SAMPLE_LEN) / 2;
     let start = middle / SCREEN_SAMPLE_ALIGNMENT * SCREEN_SAMPLE_ALIGNMENT;
-    &data[start..start + SCREEN_SAMPLE_LEN]
+    start..start + SCREEN_SAMPLE_LEN
+}
+
+/// A sample of the member as `kind` would leave it, filtered where it lies.
+///
+/// The x86 filters turn a call's displacement into the address it reaches, and
+/// leave alone a call that reaches outside the file. Filtered on its own, a
+/// sample starts at address zero, so every call back past its first byte looks
+/// like one of those and stays as it was: half the calls in ordinary code. The
+/// screen then prices a filter doing half its work, and that is the price it
+/// turned regions down at. So the sample is filtered at its own offset in the
+/// data, as a filter over its range alone would leave it.
+///
+/// It used to be filtered as a copy of the data up to the sample's end, which
+/// is the same bytes, but a copy as long as the member for every sample.
+fn filtered_sample<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    sample: Range<usize>,
+    kind: FilterKind,
+) -> Result<Buffer<u8, S::Memory>> {
+    search.filtered_window(
+        &data[sample.clone()],
+        sample.start,
+        &[FilterSpec::whole(kind)],
+    )
 }
 
 /// What the screen made of one filter kind.
@@ -423,6 +629,7 @@ fn screen_kinds<S: OwnedSearch>(
     // something else and keeps the two-encode path.
     let measures_the_member = sample.len() == data.len() && screen_options == options;
     let baseline = search.encode_plain(sample, screen_options, None)?;
+    let mut sampled = Buffer::new(search.allowance());
     for kind in search.screened_kinds(data)? {
         let filters = [FilterSpec::whole(kind)];
         let packed = if measures_the_member {
@@ -442,11 +649,57 @@ fn screen_kinds<S: OwnedSearch>(
             // The screen measured the transform, not the encode the writer
             // would emit, so this is evidence for a finalist rather than a
             // measurement the search can reuse.
-            outcome.kinds.try_push(ScreenedKind {
-                kind,
-                measured: None,
-                worth_a_range,
-            })?;
+            sampled.try_push((
+                ScreenedKind {
+                    kind,
+                    measured: None,
+                    worth_a_range,
+                },
+                packed.len(),
+            ))?;
+        }
+    }
+    // The screen parses with less effort than the caller, and a filter is
+    // only worth what the caller's parse cannot find without it. Where the
+    // caller's parse reaches a repeat the screen's does not, a filter can
+    // win the screen and lose the real encode: delta on a long period whose
+    // copy only a deep search finds. So the kind the screen liked best is
+    // encoded again at the caller's settings, on the same sample, beside the
+    // plain sample. If it no longer wins, no kind goes on. That costs two
+    // sample encodes, and only on a member some kind got through on.
+    //
+    // An exhaustive search skips this. It encodes the plain member in full
+    // beside every finalist anyway.
+    let confirms = !measures_the_member && screen_options != options && !search.exhaustive();
+    if let Some((best, _)) = sampled
+        .iter()
+        .min_by_key(|&&(_, packed)| packed)
+        .filter(|_| confirms)
+    {
+        let filters = [FilterSpec::whole(best.kind)];
+        let transformed = search.filtered_bytes(sample, &filters)?;
+        let filtered = search.encode_plain(&transformed, options, None)?.len();
+        let plain = search.encode_plain(sample, options, None)?.len();
+        if !screen_wins(filtered, plain) {
+            sampled.clear();
+        }
+    }
+    // A kind the sample shows losing to another by the same margin it has to
+    // beat the plain member by is not worth a whole-member encode either. On
+    // 16-bit stereo audio delta 2 and delta 4 both clear the screen, and delta
+    // 2 then cost two whole encodes, its own and its ranged one, to come out
+    // 6% behind delta 4 as the sample already said it would.
+    //
+    // Only when the screen ran at the finalists' own settings. A screen at
+    // reduced effort, as RAR 2.9 runs above its lowest level, is fit to say
+    // whether a kind helps at all but not which of two helps more: on a few
+    // hundred bytes of stereo samples it ranked another kind 1% ahead of the
+    // delta that won the real encode.
+    let ranks = screen_options == options;
+    let best = sampled.iter().map(|&(_, packed)| packed).min();
+    for (kind, packed) in sampled {
+        if !ranks || best.is_none_or(|best| !screen_wins(best, packed)) {
+            outcome.kinds.try_push(kind)?;
         }
     }
     if measures_the_member {
@@ -471,10 +724,12 @@ fn x86_code_regions<B: Budget>(data: &[u8], allowance: &B) -> Result<Buffer<Rang
 /// whole-member encode costs.
 ///
 /// Every region gets its own sample, because on an unstripped binary the biggest
-/// region is the debug data rather than the code. Screening only the largest, as
-/// this did, declined the filter on every unstripped binary measured: it read
-/// DWARF, saw no win, and stopped before anything measured the member. Regions
-/// are disjoint, so the samples together never come to more than the member.
+/// region is the debug data rather than the code; screening only that one reads
+/// DWARF, sees no win, and declines the filter. Regions are disjoint, so the
+/// samples together never come to more than the member.
+///
+/// A long region gets one sample per [`X86_REGION_SAMPLE_SPAN`] of it, and is
+/// judged on their sum (see [`x86_region_samples`]).
 ///
 /// A region the filter makes bigger is dropped rather than counted against the
 /// rest, which is what keeps the debug data out of the ranged candidate. On a
@@ -489,43 +744,88 @@ fn x86_code_regions<B: Budget>(data: &[u8], allowance: &B) -> Result<Buffer<Rang
 /// no. Over twenty-four members it won seven times and never by more than
 /// 0.21%, while carrying the pair cost a third of the search; screening it here
 /// keeps the wins and spends the encode only where a sample gives a reason to.
+///
+/// A search that [`OwnedSearch::prices_calls_alone`] skips that question and
+/// measures both. RAR 5 searches a large member in 4 MiB pieces, where one
+/// sample per region often has to stand for a whole piece, and there it
+/// guessed wrong: on a 32 MiB slice of ELF binaries E8 alone came out 0.9%
+/// smaller over the member, and the samples priced it in four pieces of
+/// eight.
 fn x86_screened_regions<S: OwnedSearch>(
     search: &S,
     data: &[u8],
     regions: &[Range<usize>],
     options: S::Options,
 ) -> Result<X86Screen<S::Memory>> {
+    // At the screens' settings, unless the search is exhaustive. This used to
+    // run at the caller's own, on the grounds that it is a yes or no with no
+    // margin under it. But a tar of `/usr` has a region for nearly every
+    // file, and these samples came to 60% as many bytes as the member; at
+    // level 3 every one of them went through the shortest-path parse. At the
+    // screens' settings, 64 MiB of `/usr` at level 3 packed to within 75
+    // bytes of what it did, as files and as a tar.
+    let options = if search.exhaustive() {
+        options
+    } else {
+        search.screen_options(options)
+    };
+    // The packed size of a region's samples under `kind`, or left alone.
+    let priced = |region: &Range<usize>, kind: Option<FilterKind>| -> Result<usize> {
+        let mut packed = 0;
+        for within in x86_region_samples(region, search.x86_region_sample_span()) {
+            packed += match kind {
+                None => search.encode_plain(&data[within], options, None)?.len(),
+                Some(kind) => {
+                    let filtered = filtered_sample(search, data, within, kind)?;
+                    search.encode_plain(&filtered, options, None)?.len()
+                }
+            };
+        }
+        Ok(packed)
+    };
+    if search.trusts_x86_scanner() {
+        return Ok(X86Screen {
+            kept: Buffer::collect(regions.iter().cloned(), search.allowance())?,
+            rejected_a_region: false,
+            jumps_pay: !regions.is_empty(),
+            jumps_cost_more: false,
+        });
+    }
     let mut kept = Buffer::new(search.allowance());
     let mut helped = false;
     for region in regions {
-        let sample = screen_sample(&data[region.clone()]);
-        if sample.len() < SCREEN_SAMPLE_ALIGNMENT {
+        if screen_sample_range(region.len()).len() < SCREEN_SAMPLE_ALIGNMENT {
             // Scanner padding makes this possible only when the entire
             // member is too short to provide a useful x86 sample.
             continue;
         }
-        // Measured at the caller's real settings, not the cheaper screen ones.
-        // The detectorless screens rank many candidates against each other,
-        // where a reduced parse ranks them the same way; this is a yes or no
-        // with no margin under it, and a sample encode is cheap enough to get
-        // right.
-        let baseline = search.encode_plain(sample, options, None)?;
-        let transformed = search.filtered_bytes(sample, &[FilterSpec::whole(FilterKind::E8E9)])?;
-        let filtered = search.encode_plain(&transformed, options, None)?;
-        if filtered.len() > baseline.len() {
-            continue;
-        }
+        let baseline = priced(region, None)?;
+        let pair = priced(region, Some(FilterKind::E8E9))?;
         // No margin here, unlike the detectorless filters: the scanner has
         // already ruled on where code is, so a small win on this sample is
         // evidence rather than noise.
-        helped |= filtered.len() < baseline.len();
-        kept.try_push((region.clone(), filtered.len()))?;
+        if pair <= baseline {
+            helped |= pair < baseline;
+            kept.try_push((region.clone(), Some(pair)))?;
+            continue;
+        }
+        // The pair losing is not the calls losing. Where jumps are dense and
+        // short, as in unoptimised code, converting them costs more than the
+        // calls give back, and the region was turned down with the calls
+        // never priced: on one 4 MiB run of a debug build the pair came out
+        // 1.3% bigger than no filter and the calls alone 7.6% smaller. Only a
+        // region the pair fails pays for this second question.
+        if priced(region, Some(FilterKind::E8))? < baseline {
+            helped = true;
+            kept.try_push((region.clone(), None))?;
+        }
     }
     let rejected_a_region = kept.len() < regions.len();
     if !helped {
         return Ok(X86Screen {
             kept: Buffer::new(search.allowance()),
             rejected_a_region: false,
+            jumps_pay: false,
             jumps_cost_more: false,
         });
     }
@@ -534,12 +834,19 @@ fn x86_screened_regions<S: OwnedSearch>(
     // per region inside the loop above priced the jump opcodes on members that
     // then declined every filter, which is a sample encode each for an answer
     // nothing reads.
+    let mut jumps_pay = false;
     let mut jumps_cost_more = false;
-    for (region, e8e9) in kept.iter() {
-        let sample = screen_sample(&data[region.clone()]);
-        let e8_only = search.filtered_bytes(sample, &[FilterSpec::whole(FilterKind::E8)])?;
-        let e8_only = search.encode_plain(&e8_only, options, None)?;
-        jumps_cost_more |= e8_only.len() < *e8e9;
+    for (region, pair) in kept.iter() {
+        let Some(pair) = pair else {
+            jumps_cost_more = true;
+            continue;
+        };
+        jumps_pay = true;
+        if search.prices_calls_alone() {
+            jumps_cost_more = true;
+            continue;
+        }
+        jumps_cost_more |= priced(region, Some(FilterKind::E8))? < *pair;
     }
 
     Ok(X86Screen {
@@ -548,7 +855,39 @@ fn x86_screened_regions<S: OwnedSearch>(
             kept.into_iter().map(|(region, _)| region),
             search.allowance(),
         )?,
+        jumps_pay,
         jumps_cost_more,
+    })
+}
+
+/// How much of an x86 region each of its screen samples stands for.
+///
+/// The same span RAR 5 searches a large member in, so a region no longer than
+/// one of its pieces is sampled once, in the middle, as it always was.
+const X86_REGION_SAMPLE_SPAN: usize = 4 * 1024 * 1024;
+
+/// Where the x86 screen samples `region`: the middle of each of as many equal
+/// parts as it takes to keep each part within `span`, which is
+/// [`X86_REGION_SAMPLE_SPAN`] unless the format asks for less.
+///
+/// One sample used to stand for a region however long. On a 32 MiB slice of a
+/// tar of `/usr/bin` the scanner proposed one region for the last 26 MiB of ELF
+/// executables, and its one 128 KiB sample came out 20 bytes bigger under the
+/// filter at one setting and 500 bytes smaller at another. Turning the region
+/// down also took the whole-member candidate away, so 19 MiB of code went
+/// unfiltered and the member came out 5% larger, at some levels and not
+/// others. Summed over a sample for each 4 MiB, the code in the region
+/// outweighs whatever one window happens to land on.
+fn x86_region_samples(
+    region: &Range<usize>,
+    span: usize,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    let parts = region.len().div_ceil(span.max(1)).max(1);
+    (0..parts).map(move |part| {
+        let start = region.start + region.len() * part / parts;
+        let end = region.start + region.len() * (part + 1) / parts;
+        let within = screen_sample_range(end - start);
+        start + within.start..start + within.end
     })
 }
 
@@ -559,6 +898,9 @@ struct X86Screen<B: Budget> {
     /// Whether any region came out bigger under the filter, which rules out
     /// filtering the member end to end.
     rejected_a_region: bool,
+    /// Whether any kept region did no worse with the jump opcodes converted
+    /// than with no filter. Where none did, the pair is not worth an encode.
+    jumps_pay: bool,
     /// Whether any kept region did better with the jump opcodes left alone,
     /// which is the only reason to price the E8-only filter separately. A tie
     /// does not count: it usually means the sample held no jump opcodes at all,
@@ -570,10 +912,9 @@ struct X86Screen<B: Budget> {
 /// The x86 filter specs worth measuring against the whole member, given what the
 /// screen made of the regions the scanner proposed.
 ///
-/// The scanner proposes overlapping regions at several clustering distances, and
-/// the search this replaced priced every one of them with its own whole-member
-/// encode. Measured at full effort the whole spread is worth about a third of a
-/// percent, so this keeps the two that are structurally different: filter
+/// The scanner proposes overlapping regions at several clustering distances.
+/// Pricing each with a whole-member encode is worth about a third of a percent
+/// at full effort, so this keeps the two that are structurally different: filter
 /// everything, or filter only where the screen saw code.
 ///
 /// Which of the two is worth an encode is mostly already known. Filtering
@@ -597,9 +938,12 @@ fn x86_finalists<B: Budget>(
     let (numerator, denominator) = X86_CODE_COVERAGE_RATIO;
     let sparse = covered * denominator < data.len() * numerator;
     let mut finalists = Buffer::new(&allowance);
-    for kind in [FilterKind::E8E9, FilterKind::E8]
-        .into_iter()
-        .take(if screen.jumps_cost_more { 2 } else { 1 })
+    for kind in [
+        screen.jumps_pay.then_some(FilterKind::E8E9),
+        screen.jumps_cost_more.then_some(FilterKind::E8),
+    ]
+    .into_iter()
+    .flatten()
     {
         if screen.rejected_a_region || sparse {
             finalists.try_push(Buffer::collect(
@@ -631,14 +975,7 @@ fn table_stride(window: &[u8], max_stride: usize) -> Option<usize> {
     if max_stride == 0 {
         return None;
     }
-    let mut hits = [0usize; MAX_TABLE_STRIDE + 1];
-    for index in max_stride..window.len() {
-        let byte = window[index];
-        for stride in 1..=max_stride {
-            let diff = (byte.wrapping_sub(window[index - stride]) as i8).unsigned_abs();
-            hits[stride] += usize::from(diff <= TABLE_STRIDE_NEAR);
-        }
-    }
+    let hits = stride_hits(window, max_stride);
     let total = window.len() - max_stride;
     let best = *hits[1..=max_stride]
         .iter()
@@ -648,6 +985,39 @@ fn table_stride(window: &[u8], max_stride: usize) -> Option<usize> {
         return None;
     }
     (1..=max_stride).find(|&stride| hits[stride] * 100 >= best * TABLE_STRIDE_TIE_PERCENT)
+}
+
+/// For each stride up to `max_stride`, how many bytes of `window` past the
+/// first `max_stride` land within [`TABLE_STRIDE_NEAR`] of the byte that far
+/// back.
+///
+/// One stride at a time over two slices the same length, counted a short run
+/// at a time in a byte that no run can overflow: a loop the compiler runs
+/// sixteen bytes to an instruction. Taking every stride at each byte in turn,
+/// as this did, was a quarter of the time spent writing a member with no
+/// table anywhere in it, and every member pays for the scan.
+fn stride_hits(window: &[u8], max_stride: usize) -> [usize; MAX_TABLE_STRIDE + 1] {
+    let mut hits = [0usize; MAX_TABLE_STRIDE + 1];
+    let Some(current) = window.get(max_stride..) else {
+        return hits;
+    };
+    for stride in 1..=max_stride {
+        let behind = &window[max_stride - stride..window.len() - stride];
+        hits[stride] = current
+            .chunks(128)
+            .zip(behind.chunks(128))
+            .map(|(current, behind)| {
+                let mut near = 0u8;
+                for (byte, behind) in current.iter().zip(behind) {
+                    // Within TABLE_STRIDE_NEAR either way, as one unsigned test.
+                    let apart = byte.wrapping_sub(*behind).wrapping_add(TABLE_STRIDE_NEAR);
+                    near += u8::from(apart <= 2 * TABLE_STRIDE_NEAR);
+                }
+                usize::from(near)
+            })
+            .sum();
+    }
+    hits
 }
 
 /// Where the member holds arrays of fixed-size records, each with the stride
@@ -662,12 +1032,15 @@ fn table_stride(window: &[u8], max_stride: usize) -> Option<usize> {
 fn table_regions<B: Budget>(
     data: &[u8],
     max_stride: usize,
+    scan_window: usize,
     allowance: &B,
 ) -> Result<Buffer<(Range<usize>, usize), B>> {
     let max_stride = max_stride.min(MAX_TABLE_STRIDE);
+    // A window has to hold more than a stride's worth of bytes to be scored.
+    let scan_window = scan_window.max(2 * MAX_TABLE_STRIDE);
     let mut regions: Buffer<(Range<usize>, usize), B> = Buffer::new(allowance);
-    for start in (0..).map(|window| window * TABLE_SCAN_WINDOW) {
-        let Some(window) = data.get(start..start + TABLE_SCAN_WINDOW) else {
+    for start in (0..).map(|window| window * scan_window) {
+        let Some(window) = data.get(start..start + scan_window) else {
             break;
         };
         let Some(stride) = table_stride(window, max_stride) else {
@@ -675,13 +1048,52 @@ fn table_regions<B: Budget>(
         };
         match regions.last_mut() {
             Some((last, last_stride)) if *last_stride == stride && last.end == start => {
-                last.end = start + TABLE_SCAN_WINDOW;
+                last.end = start + scan_window;
             }
-            _ => regions.try_push((start..start + TABLE_SCAN_WINDOW, stride))?,
+            _ => regions.try_push((start..start + scan_window, stride))?,
         }
     }
-    regions.retain(|(range, _)| range.len() >= MIN_TABLE_REGION);
+    // The scan steps in whole windows, so a file that is one table loses its
+    // last partial window. Keep that tail when it has the same stride. A
+    // different tail stays out, which is what keeps a table from swallowing
+    // the bytes after it. The last region has to reach the last whole window,
+    // or the tail would also cover the windows the scan rejected.
+    let whole_windows = data.len() - data.len() % scan_window;
+    if let Some((last, last_stride)) = regions.last_mut() {
+        if last.end == whole_windows && last.end < data.len() {
+            let tail = &data[last.end..];
+            if tail.len() > max_stride && table_stride(tail, max_stride) == Some(*last_stride) {
+                last.end = data.len();
+            }
+        }
+    }
+    regions.retain(|(range, stride)| {
+        range.len() >= MIN_TABLE_WINDOWS * scan_window
+            && !delta_is_identity(&data[range.clone()], *stride)
+    });
     Ok(regions)
+}
+
+/// How much of a region delta has to leave as it is before the region is
+/// not worth a filter, as a fraction: fifteen sixteenths.
+const TABLE_IDENTITY_RATIO: (usize, usize) = (15, 16);
+
+/// Whether delta at `stride` would leave nearly every byte of `region` as it
+/// found it.
+///
+/// Delta subtracts the byte a stride back, so a byte comes out unchanged
+/// wherever that byte is zero. A run of zeros scans as a table at every
+/// stride, and a filter over it changes nothing. Its screen sample packs to
+/// a few dozen bytes either way, so the screen alone would pass it or not on
+/// a byte of noise. A real table has fields that move from one record to the
+/// next, and those are what delta changes.
+fn delta_is_identity(region: &[u8], stride: usize) -> bool {
+    let Some(behind) = region.len().checked_sub(stride).map(|len| &region[..len]) else {
+        return false;
+    };
+    let zeros = behind.iter().filter(|&&byte| byte == 0).count();
+    let (numerator, denominator) = TABLE_IDENTITY_RATIO;
+    zeros * denominator >= behind.len() * numerator
 }
 
 /// Which of the scanner's table regions the delta filter actually shrinks.
@@ -786,6 +1198,61 @@ fn graft_owned<B: Budget>(
     )?)
 }
 
+/// The tables left once the code has had its say on the ones inside it.
+///
+/// The table scanner reads repetition at a stride, and code built from one
+/// instruction pattern repeats at the pattern's length. A run of calls sixteen
+/// bytes apart scans as a table of sixteen-byte records from end to end, and
+/// the delta filter does shrink it, so the table screen keeps it. Grafting then
+/// cut the whole run out of every x86 finalist, and the x86 filter, worth far
+/// more there, was never measured.
+///
+/// So a table that lies in code the x86 screen kept is priced both ways on
+/// its own sample, and goes to whichever filter leaves that smaller. A real
+/// table inside a code region, a jump table or the relocations the scanner
+/// swept up with the code around them, still wins: the x86 filter finds
+/// little in it to convert.
+fn tables_outside_code<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    tables: TableRegions<S::Memory>,
+    code: &X86Screen<S::Memory>,
+    options: S::Options,
+) -> Result<TableRegions<S::Memory>> {
+    let screen_options = search.screen_options(options);
+    let kind = if code.jumps_pay {
+        FilterKind::E8E9
+    } else {
+        FilterKind::E8
+    };
+    let mut kept = Buffer::new(search.allowance());
+    for (region, stride) in tables {
+        // Sampled as the x86 screen samples a region, so a table as long as
+        // the code it lies in is not judged on whatever its middle holds.
+        let mut as_table = 0;
+        let mut as_code = 0;
+        for within in x86_region_samples(&region, search.x86_region_sample_span()) {
+            let in_code = code
+                .kept
+                .iter()
+                .any(|code| code.start < within.end && within.start < code.end);
+            if !in_code {
+                continue;
+            }
+            let filters = [FilterSpec::whole(FilterKind::Delta { channels: stride })];
+            let table = search.filtered_bytes(&data[within.clone()], &filters)?;
+            as_table += search.encode_plain(&table, screen_options, None)?.len();
+            let code = filtered_sample(search, data, within, kind)?;
+            as_code += search.encode_plain(&code, screen_options, None)?.len();
+        }
+        if as_code < as_table {
+            continue;
+        }
+        kept.try_push((region, stride))?;
+    }
+    Ok(kept)
+}
+
 /// The filter specs worth measuring against the whole member, paired with the
 /// bytes for any the screen already measured.
 ///
@@ -801,8 +1268,13 @@ fn finalists<S: OwnedSearch>(
     let allowance = search.allowance();
     let mut finalists = Buffer::collect([(Buffer::new(allowance), screen.plain)], allowance)?;
 
-    let table_regions = table_regions(data, search.max_delta_channels(), allowance)?;
-    let tables = table_screened_regions(search, data, &table_regions, options)?;
+    let table_regions = table_regions(
+        data,
+        search.max_delta_channels(),
+        search.table_scan_window(),
+        allowance,
+    )?;
+    let mut tables = table_screened_regions(search, data, &table_regions, options)?;
 
     // The tables graft into every x86 finalist rather than competing against
     // them, so when the x86 screen kept anything they cost no encode of their
@@ -813,6 +1285,7 @@ fn finalists<S: OwnedSearch>(
         let screen =
             x86_screened_regions(search, data, &x86_code_regions(data, allowance)?, options)?;
         if !screen.kept.is_empty() {
+            tables = tables_outside_code(search, data, tables, &screen, options)?;
             tables_carried = !tables.is_empty();
             for specs in x86_finalists(data, &screen)? {
                 finalists.try_push((graft_owned(specs, &tables, data.len())?, None))?;
@@ -841,7 +1314,205 @@ fn finalists<S: OwnedSearch>(
         }
     }
 
+    // The table scanner can find a table the length of the member, and then
+    // offers the same filter over the same bytes as a screened kind does,
+    // ranged where the other is whole. That is one transform encoded twice.
+    // Keep the first of each: a later equal one could only tie, and a tie
+    // never displaces the first.
+    let member = 0..data.len();
+    let same = |left: &[FilterSpec], right: &[FilterSpec]| {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(left, right)| {
+                left.kind == right.kind
+                    && left.range.as_ref().unwrap_or(&member)
+                        == right.range.as_ref().unwrap_or(&member)
+            })
+    };
+    let mut kept: Buffer<Finalist<S::Memory>, S::Memory> = Buffer::new(allowance);
+    for (specs, measured) in finalists {
+        if kept.iter().any(|(earlier, _)| same(earlier, &specs)) {
+            continue;
+        }
+        kept.try_push((specs, measured))?;
+    }
+    let finalists = kept;
     Ok(finalists)
+}
+
+/// How much of the member each trial window stands for. The trial encodes one
+/// [`TRIAL_WINDOW_LEN`] window from the middle of each part this long.
+const TRIAL_SPAN: usize = 256 * 1024;
+
+/// How long each trial window is.
+///
+/// A quarter of the member. On 1 MiB pieces of a tar of `/usr` at level 1, the
+/// filter this picked came to 0.07% more than the best finalist encoded in
+/// full; an eighth of the member, as 64 KiB in each 512 KiB or 32 KiB in each
+/// 256 KiB, came to 0.11%.
+const TRIAL_WINDOW_LEN: usize = 64 * 1024;
+
+/// Where the trial encodes a member this long: the middle of each
+/// [`TRIAL_SPAN`] of it.
+fn trial_windows(len: usize) -> impl Iterator<Item = Range<usize>> {
+    let parts = len.div_ceil(TRIAL_SPAN).max(1);
+    (0..parts).map(move |part| {
+        let start = len * part / parts;
+        let end = len * (part + 1) / parts;
+        let middle = start + (end - start).saturating_sub(TRIAL_WINDOW_LEN) / 2;
+        middle..(middle + TRIAL_WINDOW_LEN).min(end)
+    })
+}
+
+/// What the finalist with these specs packs to over the trial windows, at
+/// `trial_options`.
+///
+/// Each window is filtered on its own, where it lies in the member, with the
+/// finalist's ranges cut to it, as the screens filter their samples. Cutting a
+/// window out of the member filtered whole would cut it out of delta's planes,
+/// and a window of one plane is no measure of the whole: on a binary that was
+/// mostly a relocation table, delta 4 over the member won such a trial against
+/// delta 24 over the table that it lost to in full.
+///
+/// `seen` holds every window already encoded, as its index, a hash of its
+/// bytes and what it packed to. A window that comes out the same bytes under
+/// two finalists, as a ranged filter leaves the bytes outside its ranges, is
+/// encoded once.
+fn trial_size<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    specs: &[FilterSpec],
+    trial_options: S::Options,
+    seen: &mut Buffer<(usize, u64, usize), S::Memory>,
+) -> Result<usize> {
+    let mut total = 0;
+    for (index, window) in trial_windows(data.len()).enumerate() {
+        let mut cut = Buffer::new(search.allowance());
+        for spec in specs {
+            let range = spec.range.clone().unwrap_or(0..data.len());
+            let start = range.start.max(window.start);
+            let end = range.end.min(window.end);
+            if start < end {
+                cut.try_push(FilterSpec::range(
+                    spec.kind,
+                    start - window.start..end - window.start,
+                ))?;
+            }
+        }
+        let filtered;
+        let window_bytes = &data[window.clone()];
+        let bytes = if cut.is_empty() {
+            window_bytes
+        } else {
+            filtered = search.filtered_window(window_bytes, window.start, &cut)?;
+            &filtered[..]
+        };
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            hasher.finish()
+        };
+        let known = seen
+            .iter()
+            .find(|&&(seen_index, seen_hash, _)| seen_index == index && seen_hash == hash)
+            .map(|&(_, _, packed)| packed);
+        total += match known {
+            Some(packed) => packed,
+            None => {
+                let packed = search.encode_plain(bytes, trial_options, None)?.len();
+                seen.try_push((index, hash, packed))?;
+                packed
+            }
+        };
+    }
+    Ok(total)
+}
+
+/// The one finalist worth encoding at the caller's settings, or `None` when
+/// they should all be encoded in full and the smallest kept.
+///
+/// Encoding every finalist in full was most of the time spent writing a
+/// binary: up to six encodes of the member to keep one. On 64 MiB of a tar of
+/// `/usr` the search was 70% of level 1 and half of level 3, for filters
+/// worth 7% to 8%. So the finalists are ranked by a trial, and only the winner
+/// is encoded.
+///
+/// The trial encodes a window from each [`TRIAL_SPAN`] of the member under
+/// each finalist, at the screens' settings (see [`trial_size`]). The smallest
+/// total wins and the earliest takes a tie.
+///
+/// Leaving the member alone is not one of the candidates the windows rank.
+/// Every finalist but the plain member is there because a screen saw its
+/// filter win, and a window without the member's history behind it undersells
+/// the filters: x86 code converted to absolute addresses gains from calls to
+/// the same place far apart. Ranked with the others, the plain member won the
+/// trial on 1 MiB pieces of a tar of `/usr` that it lost by 7% in full, and
+/// the choice came to 0.35% more than the best finalist; left out, 0.07%. So
+/// when the screens pass only one filter, it is taken without a trial. A kind
+/// the screens pass has already beaten the plain sample at the caller's own
+/// settings (see [`screen_kinds`]).
+///
+/// A member no longer than one span has no history to lose. It is encoded
+/// whole under each finalist, the plain member included, and at the caller's
+/// own settings that is the full comparison, so that is what it gets. So does
+/// a search that is [`OwnedSearch::exhaustive`].
+fn trial_winner<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    finalists: &mut Buffer<Finalist<S::Memory>, S::Memory>,
+) -> Result<Option<Finalist<S::Memory>>> {
+    if finalists.len() <= 1 {
+        return Ok(finalists.pop());
+    }
+    let trial_options = search.screen_options(options);
+    let whole = data.len() <= TRIAL_SPAN;
+    if search.exhaustive()
+        || (whole && trial_options == options)
+        || finalists.iter().any(|(_, measured)| measured.is_some())
+    {
+        return Ok(None);
+    }
+    let mut seen = Buffer::new(search.allowance());
+    let mut best: Option<(usize, usize)> = None;
+    for (index, (specs, _)) in finalists.iter().enumerate() {
+        let packed = match (whole, specs.is_empty()) {
+            (true, true) => search.encode_plain(data, trial_options, None)?.len(),
+            (true, false) => search
+                .encode_filtered(data, specs, trial_options, None)?
+                .len(),
+            (false, true) => continue,
+            // The only filter a screen passed.
+            (false, false) if finalists.len() == 2 => {
+                best = Some((index, 0));
+                break;
+            }
+            (false, false) => trial_size(search, data, specs, trial_options, &mut seen)?,
+        };
+        if best.is_none_or(|(_, best)| packed < best) {
+            best = Some((index, packed));
+        }
+    }
+    let (best, _) = best.expect("a trial has a candidate");
+    Ok(
+        std::mem::replace(finalists, Buffer::new(search.allowance()))
+            .into_iter()
+            .nth(best),
+    )
+}
+
+/// The finalists worth encoding at the caller's settings: the trial's winner
+/// alone, or all of them when the search compares them in full.
+fn ranked_finalists<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+) -> Result<Buffer<Finalist<S::Memory>, S::Memory>> {
+    let mut finalists = finalists(search, data, options)?;
+    Ok(match trial_winner(search, data, options, &mut finalists)? {
+        Some(winner) => Buffer::collect([winner], search.allowance())?,
+        None => finalists,
+    })
 }
 
 /// The candidate filter lists, screened but not ranked.
@@ -854,7 +1525,7 @@ fn finalists<S: OwnedSearch>(
 ///
 /// A solid chain is that caller. Its members code against everything before
 /// them, so a candidate encoded on its own has not been measured at all, and
-/// the bytes [`choose_filter`] returns are bytes the chain would never write.
+/// the bytes [`choose_owned`] returns are bytes the chain would never write.
 pub(crate) fn filter_candidates<S: FilterSearch>(
     search: &S,
     data: &[u8],
@@ -876,6 +1547,7 @@ pub(crate) fn filter_candidates<S: FilterSearch>(
 /// Which filter suits a member is a property of the data, not of how hard the
 /// encoder is trying, so this is worth doing once even when several encoder
 /// settings are going to be compared afterwards.
+#[cfg(test)]
 pub(crate) fn choose_filter<S: FilterSearch>(
     search: &S,
     data: &[u8],
@@ -889,6 +1561,336 @@ pub(crate) fn choose_filter<S: FilterSearch>(
         progress,
     )
     .map(|(specs, bytes)| (specs.into_vec(), bytes.into_vec()))
+}
+
+/// The filters [`choose_owned`] would pick, for a caller that encodes the
+/// member itself, under filters chosen for more than this one search. A
+/// winner the trial picks is not encoded at all.
+pub(crate) fn choose_filter_specs<S: FilterSearch>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
+) -> Result<Vec<FilterSpec>> {
+    choose_owned_specs(
+        &UnlimitedSearch(search, Allowance::default()),
+        data,
+        options,
+        progress,
+    )
+    .map(|specs| specs.into_vec())
+}
+
+/// [`choose_owned`], with the whole-member encodes run side by side where
+/// there is room for them.
+///
+/// Each finalist's encode fans out inside, but it still fills its match finder
+/// ahead and screens its filters serially, so encoding the finalists one after
+/// another leaves most threads idle for most of the search. Run beside each
+/// other, those serial stretches overlap. The plain member is a finalist the
+/// screen cannot measure on anything but a member one sample long, so beyond
+/// that it is encoded while the screens run.
+///
+/// The choice is [`choose_owned`]'s: the finalists are the same, the trial
+/// that ranks them is the same, each is encoded the same way whatever runs
+/// beside it, and they are compared in order, the smallest winning and a tie
+/// going to the earlier. A failure is the one the earliest failing finalist
+/// met, as when they ran in turn. When the trial picks the winner, there is
+/// only that one to encode.
+///
+/// `admit` is asked for room before each encode beyond the first that would
+/// run at once, and the room it hands back is held until that encode's bytes
+/// have been compared and the losers dropped. When it has none, the search
+/// waits for the encodes in flight instead, so it runs within what `admit`
+/// grants and never waits on it.
+///
+/// `progress` is told how many bytes an encode walked since it last reported,
+/// zero as each encode starts, from whichever thread runs it. False stops the
+/// search with [`crate::Error::Cancelled`].
+pub(crate) fn choose_filter_side_by_side<S, R>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    progress: Option<&(dyn Fn(usize) -> bool + Sync)>,
+    admit: &(dyn Fn() -> Option<R> + Sync),
+) -> Result<(Vec<FilterSpec>, Vec<u8>)>
+where
+    S: FilterSearch + Sync,
+    S::Options: Send + Sync,
+    R: Send,
+{
+    let search = UnlimitedSearch(search, Allowance::default());
+    match progress {
+        Some(progress) => side_by_side(
+            &SharedReporting {
+                search: &search,
+                progress,
+            },
+            data,
+            options,
+            admit,
+        ),
+        None => side_by_side(&search, data, options, admit),
+    }
+    .map(|(specs, bytes)| (specs.into_vec(), bytes.into_vec()))
+}
+
+/// Reports every encode of a search to one sink, from whichever thread runs it.
+///
+/// Each encode keeps its own place, so encodes running side by side report
+/// what each of them walked rather than one another's positions.
+struct SharedReporting<'a, S> {
+    search: &'a S,
+    progress: &'a (dyn Fn(usize) -> bool + Sync),
+}
+
+impl<S: OwnedSearch> SharedReporting<'_, S> {
+    fn pass<T>(
+        &self,
+        encode: impl FnOnce(Option<&mut dyn FnMut(usize) -> bool>) -> Result<T>,
+    ) -> Result<T> {
+        if !(self.progress)(0) {
+            return Err(crate::Error::Cancelled);
+        }
+        let mut last = 0usize;
+        encode(Some(&mut |position| {
+            let walked = position.saturating_sub(last);
+            last = position;
+            (self.progress)(walked)
+        }))
+    }
+}
+
+impl<S: OwnedSearch> OwnedSearch for SharedReporting<'_, S> {
+    type Options = S::Options;
+    type Memory = S::Memory;
+    fn allowance(&self) -> &Self::Memory {
+        self.search.allowance()
+    }
+    fn screened_kinds(&self, data: &[u8]) -> Result<Buffer<FilterKind, S::Memory>> {
+        self.search.screened_kinds(data)
+    }
+    fn detects_x86(&self) -> bool {
+        self.search.detects_x86()
+    }
+    fn max_delta_channels(&self) -> usize {
+        self.search.max_delta_channels()
+    }
+    fn table_scan_window(&self) -> usize {
+        self.search.table_scan_window()
+    }
+    fn x86_region_sample_span(&self) -> usize {
+        self.search.x86_region_sample_span()
+    }
+    fn screen_options(&self, options: Self::Options) -> Self::Options {
+        self.search.screen_options(options)
+    }
+    fn exhaustive(&self) -> bool {
+        self.search.exhaustive()
+    }
+    fn trusts_x86_scanner(&self) -> bool {
+        self.search.trusts_x86_scanner()
+    }
+    fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8, S::Memory>> {
+        self.search.filtered_bytes(data, filters)
+    }
+    fn filtered_window(
+        &self,
+        data: &[u8],
+        offset: usize,
+        filters: &[FilterSpec],
+    ) -> Result<Buffer<u8, S::Memory>> {
+        self.search.filtered_window(data, offset, filters)
+    }
+    fn encode_plain(
+        &self,
+        data: &[u8],
+        options: Self::Options,
+        _: Option<&mut dyn FnMut(usize) -> bool>,
+    ) -> Result<Buffer<u8, S::Memory>> {
+        self.pass(|progress| self.search.encode_plain(data, options, progress))
+    }
+    fn encode_filtered(
+        &self,
+        data: &[u8],
+        filters: &[FilterSpec],
+        options: Self::Options,
+        _: Option<&mut dyn FnMut(usize) -> bool>,
+    ) -> Result<Buffer<u8, S::Memory>> {
+        self.pass(|progress| {
+            self.search
+                .encode_filtered(data, filters, options, progress)
+        })
+    }
+}
+
+fn side_by_side<S, R>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    admit: &(dyn Fn() -> Option<R> + Sync),
+) -> Result<FilterChoice<S::Memory>>
+where
+    S: OwnedSearch + Sync,
+    S::Options: Send + Sync,
+    R: Send,
+{
+    let at_once = if crate::parallel::may_nest() {
+        crate::parallel::threads()
+    } else {
+        1
+    };
+    // The screen measures the plain member itself only when the member is no
+    // longer than its sample. Past that the plain encode is always the first
+    // finalist, and nothing the screen decides changes it, so it can start at
+    // once. The room taken for the screens beside it then goes to the
+    // finalists after it, one at a time, for as long as it runs.
+    // Only a search that encodes every finalist in full is sure to encode the
+    // plain member at these settings.
+    let early = if at_once > 1 && data.len() > SCREEN_SAMPLE_LEN && search.exhaustive() {
+        admit()
+    } else {
+        None
+    };
+    let Some(room) = early else {
+        let finalists = ranked_finalists(search, data, options)?.into_iter();
+        return Ok(smallest(search, data, options, finalists, at_once, admit)?
+            .expect("the unfiltered member is always a finalist"));
+    };
+    let (plain, rest) = crate::parallel::join(
+        || search.encode_plain(data, options, None),
+        || -> Result<Result<_>> {
+            let mut finalists = finalists(search, data, options)?.into_iter();
+            let plain = finalists.next().expect("the plain member is first");
+            debug_assert!(plain.0.is_empty() && plain.1.is_none());
+            let rest = smallest(search, data, options, finalists, at_once - 1, admit);
+            drop(room);
+            Ok(rest)
+        },
+    );
+    // In the order they would have failed in turn: the screens, the plain
+    // member, then the finalists after it.
+    let rest = rest?;
+    let plain = plain?;
+    Ok(match rest? {
+        Some(rest) if rest.1.len() < plain.len() => rest,
+        _ => (Buffer::new(search.allowance()), plain),
+    })
+}
+
+/// The smallest of `finalists`, the earliest on a tie, with up to `at_once` of
+/// them encoded side by side.
+///
+/// One encode at a time, and the smallest so far, are the caller's to cover;
+/// every encode beside that one runs in room `admit` grants, held until its
+/// bytes have been compared and the larger dropped. A failure is the earliest
+/// failing finalist's, and nothing after it is compared.
+fn smallest<S, R>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    finalists: impl Iterator<Item = Finalist<S::Memory>>,
+    at_once: usize,
+    admit: &(dyn Fn() -> Option<R> + Sync),
+) -> Result<Option<FilterChoice<S::Memory>>>
+where
+    S: OwnedSearch + Sync,
+    S::Options: Send + Sync,
+{
+    let encode = |(specs, measured): Finalist<S::Memory>| -> Result<FilterChoice<S::Memory>> {
+        let packed = match measured {
+            Some(packed) => packed,
+            None if specs.is_empty() => search.encode_plain(data, options, None)?,
+            None => search.encode_filtered(data, &specs, options, None)?,
+        };
+        Ok((specs, packed))
+    };
+    let mut finalists = finalists.peekable();
+    let mut best: Option<FilterChoice<S::Memory>> = None;
+    while let Some(first) = finalists.next() {
+        // A finalist the screen measured costs no encode, and so no room.
+        let mut encodes = usize::from(first.1.is_none());
+        let mut window = vec![first];
+        let mut rooms = Vec::new();
+        while let Some((_, measured)) = finalists.peek() {
+            if measured.is_none() {
+                if encodes >= at_once.max(1) {
+                    break;
+                }
+                if encodes > 0 {
+                    match admit() {
+                        Some(room) => rooms.push(room),
+                        None => break,
+                    }
+                }
+                encodes += 1;
+            }
+            window.push(finalists.next().expect("peeked"));
+        }
+        let (packed, failure) = if encodes > 1 {
+            crate::parallel::map_prefix(window, encode)
+        } else {
+            let mut packed = Vec::with_capacity(window.len());
+            let mut failure = None;
+            for finalist in window {
+                match encode(finalist) {
+                    Ok(choice) => packed.push(choice),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            (packed, failure)
+        };
+        for (specs, packed) in packed {
+            if best
+                .as_ref()
+                .is_none_or(|(_, best)| packed.len() < best.len())
+            {
+                best = Some((specs, packed));
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        drop(rooms);
+    }
+    Ok(best)
+}
+
+/// The filters [`choose_owned`] would pick, for a caller that throws the
+/// bytes away. A winner picked by the trial is not encoded at all.
+pub(crate) fn choose_owned_specs<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    progress: Option<&mut dyn FnMut(EncodeProgress) -> bool>,
+) -> Result<Buffer<FilterSpec, S::Memory>> {
+    match progress {
+        Some(progress) => specs_only(
+            &ReportingSearch {
+                search,
+                progress: std::cell::RefCell::new(progress),
+            },
+            data,
+            options,
+        ),
+        None => specs_only(search, data, options),
+    }
+}
+
+fn specs_only<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+) -> Result<Buffer<FilterSpec, S::Memory>> {
+    let mut finalists = ranked_finalists(search, data, options)?;
+    if finalists.len() == 1 {
+        let (specs, _) = finalists.pop().expect("one finalist");
+        return Ok(specs);
+    }
+    choose_filter_inner_from(search, data, options, finalists).map(|(specs, _)| specs)
 }
 
 pub(crate) fn choose_owned<S: OwnedSearch>(
@@ -915,8 +1917,20 @@ fn choose_filter_inner<S: OwnedSearch>(
     data: &[u8],
     options: S::Options,
 ) -> Result<FilterChoice<S::Memory>> {
+    let finalists = ranked_finalists(search, data, options)?;
+    choose_filter_inner_from(search, data, options, finalists)
+}
+
+/// The smallest of `finalists`, each encoded in full at `options`, the
+/// earliest on a tie.
+fn choose_filter_inner_from<S: OwnedSearch>(
+    search: &S,
+    data: &[u8],
+    options: S::Options,
+    finalists: Buffer<Finalist<S::Memory>, S::Memory>,
+) -> Result<FilterChoice<S::Memory>> {
     let mut best: Option<FilterChoice<S::Memory>> = None;
-    for (specs, measured) in finalists(search, data, options)? {
+    for (specs, measured) in finalists {
         let packed = match measured {
             Some(packed) => packed,
             None if specs.is_empty() => search.encode_plain(data, options, None)?,
@@ -969,6 +1983,14 @@ pub(crate) fn walk_bytes_for_kinds(data: &[u8], screened: u64, encoder_candidate
     // whether this format screens at full effort, which needs the caller's
     // settings; RAR 5 is the only format that reports progress through here
     // and it always does.
+    if member > TRIAL_SPAN as u64 {
+        // Past one span the trial ranks the filters on a window from each,
+        // leaving out the unfiltered member, and only the winner is encoded.
+        let windows = trial_windows(data.len())
+            .map(|window| window.len() as u64)
+            .sum::<u64>();
+        return screen + windows * (1 + x86_finalists) + member * encoder_candidates;
+    }
     let finalists = if sample == member {
         x86_finalists
     } else {
@@ -1056,7 +2078,7 @@ mod tests {
             .collect()
     }
     fn delta_table_regions(data: &[u8], max_stride: usize) -> Vec<(Range<usize>, usize)> {
-        table_regions(data, max_stride, &Allowance::default())
+        table_regions(data, max_stride, TABLE_SCAN_WINDOW, &Allowance::default())
             .unwrap()
             .into_vec()
     }
@@ -1086,6 +2108,33 @@ mod tests {
         graft_owned(Buffer::from_vec(specs), tables, member)
             .unwrap()
             .into_vec()
+    }
+
+    #[test]
+    fn a_member_is_judged_text_by_what_it_holds_not_how_it_opens() {
+        let text = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n".repeat(1200);
+        let mut state = 0x9e37_79b9u32;
+        let noise: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        // Text in front of a megabyte of binary.
+        let opens_with_text = [&text[..], &noise[..]].concat();
+        assert!(!search_applies(&opens_with_text));
+        assert!(search_applies_throughout(&opens_with_text));
+        // A binary header in front of a megabyte of text.
+        let text_body = text.repeat(16);
+        let opens_with_binary = [&noise[..2048], &text_body[..]].concat();
+        assert!(search_applies(&opens_with_binary));
+        assert!(!search_applies_throughout(&opens_with_binary));
+        // A member of up to two samples is judged as it always was.
+        for len in [0, 1, TEXT_SAMPLE_LEN, 2 * TEXT_SAMPLE_LEN] {
+            for data in [&opens_with_text[..len], &opens_with_binary[..len]] {
+                assert_eq!(search_applies_throughout(data), search_applies(data));
+            }
+        }
     }
 
     #[test]
@@ -1286,6 +2335,95 @@ mod tests {
         })
         .take(len)
         .collect()
+    }
+
+    /// Two channels of 16-bit samples, a slow wave each with a little noise.
+    /// Delta at width 4 takes each channel's sample from the last; width 2
+    /// helps too, but less.
+    fn stereo_samples(len: usize) -> Vec<u8> {
+        let mut noise = 0x2545_f491u32;
+        let mut data = Vec::with_capacity(len + 4);
+        let mut phase = 0f64;
+        while data.len() < len {
+            phase += 0.013;
+            for (scale, rate) in [(12_000.0, 1.0), (9_000.0, 1.5)] {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let jitter = f64::from((noise >> 24) as u8) - 128.0;
+                let sample = (scale * (phase * rate).sin() + jitter) as i16;
+                data.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        data.truncate(len);
+        data
+    }
+
+    fn finalist_specs(search: &TestSearch, data: &[u8]) -> Vec<Vec<FilterSpec>> {
+        super::finalists(
+            &UnlimitedSearch(search, Allowance::default()),
+            data,
+            options(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(specs, _)| specs.into_vec())
+        .collect()
+    }
+
+    /// A screen at the finalists' own settings ranks the kinds as they will
+    /// be measured, so one that loses by the margin is not encoded whole.
+    /// Nor is the same filter twice, once whole from the screen and once over
+    /// the whole member from the table scanner.
+    #[test]
+    fn only_kinds_the_screen_cannot_rank_apart_are_encoded_whole() {
+        let data = stereo_samples(SCREEN_SAMPLE_LEN * 2);
+        let finalists = finalist_specs(&FULL, &data);
+        let member = 0..data.len();
+        let widths: Vec<usize> = finalists
+            .iter()
+            .flatten()
+            .filter_map(|spec| match spec.kind {
+                FilterKind::Delta { channels } => Some(channels),
+                _ => None,
+            })
+            .collect();
+        assert!(widths.contains(&4), "{finalists:?}");
+        assert!(
+            !widths.contains(&2),
+            "delta 2 lost on the sample: {finalists:?}"
+        );
+        for (index, specs) in finalists.iter().enumerate() {
+            for later in &finalists[index + 1..] {
+                let effective = |specs: &[FilterSpec]| {
+                    specs
+                        .iter()
+                        .map(|spec| (spec.kind, spec.range.clone().unwrap_or(member.clone())))
+                        .collect::<Vec<_>>()
+                };
+                assert_ne!(effective(specs), effective(later), "{finalists:?}");
+            }
+        }
+        let (specs, _) = choose_filter(&FULL, &data, options(), None).unwrap();
+        assert!(
+            specs
+                .iter()
+                .all(|spec| spec.kind == FilterKind::Delta { channels: 4 }),
+            "{specs:?}"
+        );
+
+        // A screen at reduced effort can tell a kind helps, not which of two
+        // helps more, so both stay.
+        let cheap = TestSearch {
+            cheap_screens: true,
+        };
+        let widths: Vec<usize> = finalist_specs(&cheap, &data)
+            .iter()
+            .flatten()
+            .filter_map(|spec| match spec.kind {
+                FilterKind::Delta { channels } => Some(channels),
+                _ => None,
+            })
+            .collect();
+        assert!(widths.contains(&2) && widths.contains(&4), "{widths:?}");
     }
 
     #[test]
@@ -1547,6 +2685,7 @@ mod tests {
             let screen = X86Screen {
                 rejected_a_region: true,
                 kept: Buffer::collect(std::iter::once(0..3), budget)?,
+                jumps_pay: true,
                 jumps_cost_more: true,
             };
             let finalists = super::x86_finalists(&[0; 100], &screen)?;
@@ -1970,6 +3109,64 @@ mod tests {
         data
     }
 
+    /// The scan counts a stride at a time, in runs. This is the count it
+    /// replaced, a byte at a time and every stride at each.
+    #[test]
+    fn the_stride_scan_counts_what_a_byte_at_a_time_count_does() {
+        fn byte_at_a_time(window: &[u8], max_stride: usize) -> [usize; MAX_TABLE_STRIDE + 1] {
+            let mut hits = [0usize; MAX_TABLE_STRIDE + 1];
+            for index in max_stride..window.len() {
+                for stride in 1..=max_stride {
+                    let diff =
+                        (window[index].wrapping_sub(window[index - stride]) as i8).unsigned_abs();
+                    hits[stride] += usize::from(diff <= TABLE_STRIDE_NEAR);
+                }
+            }
+            hits
+        }
+        let noise = incompressible(TABLE_SCAN_WINDOW);
+        let table = reloc_table(TABLE_SCAN_WINDOW / 24 + 1);
+        // Every difference there is, at stride one and across the wrap, so
+        // the edges of "near" are each counted on the right side.
+        let steps: Vec<u8> = (0..=255u8)
+            .flat_map(|step| [100, 100u8.wrapping_add(step), 250, 250u8.wrapping_add(step)])
+            .collect();
+        let flat = vec![7u8; 1000];
+        for window in [&noise[..], &table[..], &steps[..], &flat[..]] {
+            // Lengths either side of a run of 128, and windows shorter than
+            // the strides they are asked about.
+            for len in [
+                0,
+                1,
+                31,
+                32,
+                33,
+                127,
+                128,
+                129,
+                160,
+                161,
+                1000,
+                window.len(),
+            ] {
+                let window = &window[..len.min(window.len())];
+                for max_stride in [1, 2, 24, MAX_TABLE_STRIDE] {
+                    assert_eq!(
+                        stride_hits(window, max_stride),
+                        if window.len() >= max_stride {
+                            byte_at_a_time(window, max_stride)
+                        } else {
+                            [0; MAX_TABLE_STRIDE + 1]
+                        },
+                        "{} bytes at up to stride {max_stride}",
+                        window.len()
+                    );
+                }
+            }
+        }
+        assert_eq!(stride_hits(&flat, 3)[1..=3], [997; 3]);
+    }
+
     #[test]
     fn a_struct_table_scans_as_its_record_stride() {
         let data = reloc_table(20_000);
@@ -1981,6 +3178,104 @@ mod tests {
             region.len() * 10 >= data.len() * 9,
             "the region has to cover the table: {region:?} of {}",
             data.len()
+        );
+    }
+
+    /// One executable's relocations are a few kilobytes: too short for two
+    /// default windows, and found by a format that scans finer.
+    #[test]
+    fn a_small_table_needs_a_fine_scan_window() {
+        let table = reloc_table(200);
+        let mut data = incompressible(64 * 1024);
+        let table_start = data.len();
+        data.extend_from_slice(&table);
+        data.extend(incompressible(64 * 1024));
+
+        assert_eq!(delta_table_regions(&data, MAX_TABLE_STRIDE), vec![]);
+        let regions = table_regions(&data, MAX_TABLE_STRIDE, 256, &Allowance::default())
+            .unwrap()
+            .into_vec();
+        assert_eq!(regions.len(), 1, "{regions:?}");
+        let (region, stride) = &regions[0];
+        assert_eq!(*stride, 24);
+        // A window is the resolution either way: one that is mostly table
+        // joins it, one that is mostly noise does not.
+        let table_end = table_start + table.len();
+        assert!(
+            region.start + 256 > table_start && region.end < table_end + 256,
+            "{region:?} strays a window past the table at {table_start}..{table_end}"
+        );
+        assert!(
+            region.len() + 2 * 256 >= table.len(),
+            "{region:?} loses more than a window at each end of {} bytes",
+            table.len()
+        );
+    }
+
+    #[test]
+    fn a_table_keeps_the_partial_window_at_the_end_of_the_file() {
+        // 2,000 records is 48,000 bytes, two scan windows plus a tail. The
+        // scanner only steps in whole windows, so without the tail check the
+        // delta would stop 15,232 bytes early and those records would be
+        // stored as they are.
+        let data = reloc_table(2_000);
+        assert!(data.len() > MIN_TABLE_WINDOWS * TABLE_SCAN_WINDOW);
+        assert!(!data.len().is_multiple_of(TABLE_SCAN_WINDOW));
+        let regions = delta_table_regions(&data, MAX_TABLE_STRIDE);
+        assert_eq!(regions, vec![(0..data.len(), 24)]);
+
+        let cut = (data.len() / TABLE_SCAN_WINDOW * TABLE_SCAN_WINDOW) / 24 * 24;
+        assert!(cut < data.len());
+        let truncated = FULL
+            .encode_filtered(
+                &data,
+                &[FilterSpec::range(
+                    FilterKind::Delta { channels: 24 },
+                    0..cut,
+                )],
+                options(),
+                None,
+            )
+            .unwrap();
+        let covered = FULL
+            .encode_filtered(
+                &data,
+                &[FilterSpec::range(
+                    FilterKind::Delta { channels: 24 },
+                    0..data.len(),
+                )],
+                options(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            covered.len() < truncated.len(),
+            "covering the tail packed {} against {} for the cut at {cut}",
+            covered.len(),
+            truncated.len()
+        );
+    }
+
+    #[test]
+    fn the_table_tail_does_not_reach_back_over_a_rejected_window() {
+        // A table window, a noise window, then a partial window of table.
+        let table = reloc_table(4_000);
+        let mut data = table[..TABLE_SCAN_WINDOW].to_vec();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..TABLE_SCAN_WINDOW {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            data.push(x as u8);
+        }
+        data.extend_from_slice(&table[TABLE_SCAN_WINDOW..TABLE_SCAN_WINDOW + 16_000]);
+        let regions = delta_table_regions(&data, MAX_TABLE_STRIDE);
+        assert!(
+            regions
+                .iter()
+                .all(|(range, _)| range.end <= TABLE_SCAN_WINDOW
+                    || range.start >= 2 * TABLE_SCAN_WINDOW),
+            "{regions:?}"
         );
     }
 
@@ -2116,13 +3411,94 @@ mod tests {
     /// sample encode is what stops a useless filter there.
     #[test]
     fn a_run_of_constant_bytes_screens_out_of_the_table_regions() {
-        let data = vec![0u8; 200 * 1024];
+        let data = vec![0x41u8; 200 * 1024];
         let regions = delta_table_regions(&data, MAX_TABLE_STRIDE);
         assert!(!regions.is_empty(), "the scanner sees repetition in a run");
         assert_eq!(
             table_screened_regions(&FULL, &data, &regions, options()).unwrap(),
             vec![]
         );
+    }
+
+    /// The period of the sweep's `large-compressible` file: a run of zeros,
+    /// then one phrase over and over.
+    fn zero_run_and_phrase(len: usize) -> Vec<u8> {
+        let phrase = b"the quick brown fox jumps over the lazy dog. ";
+        let mut period = vec![0u8; 4096];
+        while period.len() + phrase.len() <= 8191 {
+            period.extend_from_slice(phrase);
+        }
+        period.iter().copied().cycle().take(len).collect()
+    }
+
+    /// Delta leaves a byte alone wherever the byte a stride back is zero, so
+    /// it does nothing to a run of zeros, which scans as a table at every
+    /// stride. The scanner drops such a region rather than leave it to a
+    /// screen sample a few dozen bytes long.
+    #[test]
+    fn a_run_of_zeros_is_not_a_table() {
+        let data = zero_run_and_phrase(256 * 1024);
+        assert_eq!(
+            table_regions(&data, MAX_TABLE_STRIDE, 256, &Allowance::default())
+                .unwrap()
+                .into_vec(),
+            vec![]
+        );
+        assert!(delta_is_identity(&[0; 512], 4));
+        assert!(!delta_is_identity(&reloc_table(64), 24));
+        // A table with zeros between its records is still a table.
+        let mut padded = Vec::new();
+        for record in reloc_table(64).chunks(24) {
+            padded.extend_from_slice(record);
+            padded.extend_from_slice(&[0; 8]);
+        }
+        assert!(!delta_is_identity(&padded, 32));
+    }
+
+    /// The screens parse at less than the caller's effort. On the period
+    /// above that parse never reaches the copy a period back, so delta wins
+    /// its sample; at level 3's own settings the copy is found and delta
+    /// loses. The kind that won the screen is measured again at the
+    /// caller's settings before it earns a whole-member encode.
+    #[test]
+    fn a_screened_kind_has_to_win_at_the_callers_settings_too() {
+        let data = zero_run_and_phrase(4 * SCREEN_SAMPLE_LEN);
+        let cheap = TestSearch {
+            cheap_screens: true,
+        };
+        let level_three = EncodeOptions::new(32)
+            .with_optimal_parse(true)
+            .with_nice_match_length(64)
+            .with_parse_passes(2)
+            .with_max_match_distance(4 << 20);
+        let sample = screen_sample(&data);
+        let delta = [FilterSpec::whole(FilterKind::Delta { channels: 1 })];
+        let filtered = cheap.filtered_bytes(sample, &delta).unwrap();
+        let price = |bytes: &[u8], options| cheap.encode_plain(bytes, options, None).unwrap().len();
+        let screen = cheap.screen_options(level_three);
+        assert!(screen_wins(price(&filtered, screen), price(sample, screen)));
+        assert!(!screen_wins(
+            price(&filtered, level_three),
+            price(sample, level_three)
+        ));
+
+        let screened = screen_kinds(&cheap, &data, level_three).unwrap();
+        assert!(
+            screened.kinds.is_empty(),
+            "{:?}",
+            screened
+                .kinds
+                .iter()
+                .map(|kind| kind.kind)
+                .collect::<Vec<_>>()
+        );
+        let (specs, _) = choose_filter(&cheap, &data, level_three, None).unwrap();
+        assert_eq!(specs, vec![]);
+
+        // A kind that wins at both keeps its place.
+        let screened =
+            screen_kinds(&cheap, &stereo_samples(4 * SCREEN_SAMPLE_LEN), level_three).unwrap();
+        assert!(!screened.kinds.is_empty());
     }
 
     #[test]
@@ -2182,6 +3558,165 @@ mod tests {
         );
     }
 
+    /// Code whose calls all reach back to a few functions at the start of the
+    /// member, the way the calls in the later part of a binary reach the
+    /// earlier part.
+    fn calls_back_to_the_start(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491u32;
+        let mut data = Vec::with_capacity(len + 16);
+        while data.len() < len {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Bodies of several lengths, so the calls fall at no fixed stride
+            // and nothing here scans as a table.
+            const BODY: [u8; 13] = [
+                0x48, 0x89, 0x45, 0xf8, 0x8b, 0x45, 0xfc, 0x48, 0x83, 0xc0, 0x01, 0x66, 0x90,
+            ];
+            data.extend_from_slice(&BODY[..7 + 2 * ((state >> 20) as usize % 4)]);
+            let target = 0x40u32 + ((state >> 24) & 7) * 0x400;
+            let call_end = (data.len() + 5) as u32;
+            data.push(0xe8);
+            data.extend_from_slice(&target.wrapping_sub(call_end).to_le_bytes());
+        }
+        data.truncate(len);
+        data
+    }
+
+    /// A sample filtered as if it began the file converts no call that reaches
+    /// back past its first byte, which here is every call there is. The screen
+    /// used to price that, see no difference, and decline the filter.
+    #[test]
+    fn the_x86_screen_filters_a_sample_where_it_lies_in_the_member() {
+        let data = calls_back_to_the_start(SCREEN_SAMPLE_LEN * 4);
+        let within = screen_sample_range(data.len());
+        assert!(
+            within.start > 0x2000,
+            "the sample has to lie past the targets"
+        );
+        let whole = [FilterSpec::whole(FilterKind::E8E9)];
+        let alone = FULL.filtered_bytes(&data[within.clone()], &whole).unwrap();
+        assert_eq!(alone, &data[within.clone()], "nothing converts on its own");
+
+        let search = UnlimitedSearch(&FULL, Allowance::default());
+        let placed = filtered_sample(&search, &data, within.clone(), FilterKind::E8E9).unwrap();
+        assert_eq!(placed.len(), within.len());
+        let in_member = FULL.filtered_bytes(&data, &whole).unwrap();
+        assert_eq!(&placed[..], &in_member[within.clone()]);
+        assert_ne!(&placed[..], &data[within]);
+
+        let plain = FULL.encode_plain(&data, options(), None).unwrap();
+        let (specs, packed) = choose_filter(&FULL, &data, options(), None).unwrap();
+        assert!(
+            specs
+                .iter()
+                .any(|spec| matches!(spec.kind, FilterKind::E8 | FilterKind::E8E9)),
+            "the calls went unfiltered: {specs:?}"
+        );
+        assert!(
+            packed.len() * 10 < plain.len() * 9,
+            "the x86 filter is worth more than this: {} against {}",
+            packed.len(),
+            plain.len()
+        );
+    }
+
+    /// One instruction sequence over and over, sixteen bytes long: load an
+    /// argument, call one of a few dozen functions, test what came back. Only
+    /// the argument and the call's displacement change from one to the next.
+    fn calls_in_one_pattern(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491u32;
+        let mut step = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 16
+        };
+        let mut data = Vec::with_capacity(len + 16);
+        while data.len() < len {
+            data.push(0xbf);
+            data.extend_from_slice(&(step() % 4096).to_le_bytes());
+            let target = 0x0010_0000u32 + (step() % 64) * 0x1230;
+            let call_end = (data.len() + 5) as u32;
+            data.push(0xe8);
+            data.extend_from_slice(&target.wrapping_sub(call_end).to_le_bytes());
+            data.extend_from_slice(&[0x85, 0xc0, 0x75, 0x04, 0x0f, 0x1f]);
+        }
+        data.truncate(len);
+        data
+    }
+
+    /// Calls a fixed sixteen bytes apart are code and scan as a table. The
+    /// delta filter the scanner offers does shrink them, which is how it gets
+    /// past its screen, and the x86 filter shrinks them further.
+    #[test]
+    fn code_that_scans_as_a_table_is_still_measured_as_code() {
+        let data = calls_in_one_pattern(SCREEN_SAMPLE_LEN * 4);
+        let tables = delta_table_regions(&data, FULL.max_delta_channels());
+        let tables = table_screened_regions(&FULL, &data, &tables, options()).unwrap();
+        assert!(
+            tables
+                .iter()
+                .any(|(range, stride)| *stride == 16 && range.len() * 2 > data.len()),
+            "the fixture no longer scans as a table: {:?}",
+            &tables[..]
+        );
+
+        let delta = [FilterSpec::whole(FilterKind::Delta { channels: 16 })];
+        let delta = FULL
+            .encode_filtered(&data, &delta, options(), None)
+            .unwrap();
+        let (specs, packed) = choose_filter(&FULL, &data, options(), None).unwrap();
+        assert!(
+            specs
+                .iter()
+                .all(|spec| matches!(spec.kind, FilterKind::E8 | FilterKind::E8E9))
+                && !specs.is_empty(),
+            "the code went to the table filter: {specs:?}"
+        );
+        assert!(
+            packed.len() * 10 < delta.len() * 9,
+            "the x86 filter is worth more than this: {} against {} under delta",
+            packed.len(),
+            delta.len()
+        );
+    }
+
+    /// A relocation table in the middle of code stays a table: the x86 filter
+    /// finds nothing in it, and the code around it is no reason to give it up.
+    #[test]
+    fn a_table_inside_code_is_still_a_table() {
+        let mut data = calls_to_fixed_addresses(SCREEN_SAMPLE_LEN * 2);
+        let table_start = data.len();
+        data.extend_from_slice(&reloc_table(20_000));
+        let table_end = data.len();
+        data.extend_from_slice(&calls_to_fixed_addresses(SCREEN_SAMPLE_LEN * 2));
+
+        let search = UnlimitedSearch(&FULL, Allowance::default());
+        let tables = delta_table_regions(&data, FULL.max_delta_channels());
+        let tables = table_screened_regions(&FULL, &data, &tables, options()).unwrap();
+        assert!(!tables.is_empty());
+        // The scanner's own regions may stop at the table. Code that covers
+        // the member is the case where the table has to defend itself.
+        let code = X86Screen {
+            kept: Buffer::collect(std::iter::once(0..data.len()), &Allowance::default()).unwrap(),
+            rejected_a_region: false,
+            jumps_pay: true,
+            jumps_cost_more: false,
+        };
+        let expected = tables.to_vec();
+        let kept = tables_outside_code(&search, &data, tables, &code, options()).unwrap();
+        assert_eq!(&kept[..], &expected[..]);
+
+        let (specs, _) = choose_filter(&FULL, &data, options(), None).unwrap();
+        assert!(
+            specs.iter().any(|spec| {
+                matches!(spec.kind, FilterKind::Delta { channels: 24 })
+                    && spec
+                        .range
+                        .as_ref()
+                        .is_some_and(|range| range.start < table_end && table_start < range.end)
+            }),
+            "the table lost its filter: {specs:?}"
+        );
+    }
+
     #[test]
     fn grafting_cuts_the_tables_out_of_whatever_the_specs_covered() {
         let tables = [(200..300, 24), (600..700, 8)];
@@ -2206,10 +3741,9 @@ mod tests {
         assert_eq!(graft_tables(code_only.clone(), &[], 1000), code_only);
     }
 
-    /// The member this change exists for: an unstripped binary with a
-    /// relocation table in it. The bundled candidate this replaces lost to the
-    /// x86-only finalist here, because it carried the tables and the trimmed
-    /// code coverage as one bet, and the table went unfiltered with it.
+    /// An unstripped binary with a relocation table in it. A candidate that
+    /// bundles the table delta with the trimmed code coverage as one bet loses
+    /// to the x86-only finalist here, and the table goes unfiltered.
     #[test]
     fn the_winner_filters_the_code_and_deltas_the_table_in_one_member() {
         let (mut data, code_len) = code_then_debug();
@@ -2288,5 +3822,296 @@ mod tests {
             vec![0..200, 400..500]
         );
         assert_eq!(disjoint_filter_ranges(vec![0..100, 100..200]), vec![0..200]);
+    }
+
+    /// A search whose whole-member encodes come out the sizes it is given, and
+    /// take longer the earlier the finalist, so encodes run side by side finish
+    /// out of order.
+    #[cfg(feature = "parallel")]
+    struct Scripted {
+        /// The plain member, then each delta width's whole and ranged encode.
+        sizes: [usize; 7],
+        /// The finalist that fails, by the same index, and how; 7 is the screen.
+        failures: Vec<(usize, &'static str)>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        /// Room granted and not yet handed back.
+        rooms: std::sync::atomic::AtomicUsize,
+        /// Set when more encodes ran at once than the room granted covers.
+        overran: std::sync::atomic::AtomicBool,
+        encodes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "parallel")]
+    impl Scripted {
+        const SAMPLE: usize = 8;
+        const SCREEN: usize = 7;
+
+        fn new(sizes: [usize; 7]) -> Self {
+            Self {
+                sizes,
+                failures: Vec::new(),
+                in_flight: 0.into(),
+                peak: 0.into(),
+                rooms: 0.into(),
+                overran: false.into(),
+                encodes: 0.into(),
+            }
+        }
+
+        fn encode(
+            &self,
+            finalist: usize,
+            len: usize,
+            progress: Option<&mut dyn FnMut(usize) -> bool>,
+        ) -> Result<Vec<u8>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let running = self.in_flight.fetch_add(1, SeqCst) + 1;
+            self.encodes.fetch_add(1, SeqCst);
+            self.peak.fetch_max(running, SeqCst);
+            if running > 1 + self.rooms.load(SeqCst) {
+                self.overran.store(true, SeqCst);
+            }
+            let whole = finalist < Self::SCREEN;
+            if whole {
+                std::thread::sleep(std::time::Duration::from_millis(5 * (7 - finalist as u64)));
+            }
+            self.in_flight.fetch_sub(1, SeqCst);
+            if let Some(&(_, error)) = self.failures.iter().find(|&&(at, _)| at == finalist) {
+                return Err(crate::Error::InvalidArgument(error));
+            }
+            if progress.is_some_and(|report| !report(len)) {
+                return Err(crate::Error::Cancelled);
+            }
+            Ok(vec![0; if whole { self.sizes[finalist] } else { 1000 }])
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    impl FilterSearch for Scripted {
+        type Options = ();
+        fn screened_kinds(&self, _: &[u8]) -> Vec<FilterKind> {
+            (1..=3)
+                .map(|channels| FilterKind::Delta { channels })
+                .collect()
+        }
+        fn detects_x86(&self) -> bool {
+            false
+        }
+        fn max_delta_channels(&self) -> usize {
+            0
+        }
+        // A sample is tagged with the width it was filtered at, and each width
+        // wins its screen by the same margin, so none ranks another out.
+        fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Vec<u8>> {
+            let mut data = data.to_vec();
+            if let [FilterSpec {
+                kind: FilterKind::Delta { channels },
+                ..
+            }] = filters
+            {
+                data[0] = *channels as u8;
+            }
+            Ok(data)
+        }
+        fn encode_plain(
+            &self,
+            data: &[u8],
+            _: (),
+            progress: Option<&mut dyn FnMut(usize) -> bool>,
+        ) -> Result<Vec<u8>> {
+            if data.len() != SCREEN_SAMPLE_LEN {
+                return self.encode(0, data.len(), progress);
+            }
+            let screen = if self.failures.iter().any(|&(at, _)| at == Self::SCREEN) {
+                Self::SCREEN
+            } else {
+                Self::SAMPLE
+            };
+            let packed = self.encode(screen, data.len(), progress)?;
+            Ok(if data[0] == 0 {
+                packed
+            } else {
+                vec![0; packed.len() / 10 * 9]
+            })
+        }
+        fn encode_filtered(
+            &self,
+            data: &[u8],
+            filters: &[FilterSpec],
+            _: (),
+            progress: Option<&mut dyn FnMut(usize) -> bool>,
+        ) -> Result<Vec<u8>> {
+            let [filter] = filters else {
+                unreachable!("one filter per finalist")
+            };
+            let FilterKind::Delta { channels } = filter.kind else {
+                unreachable!("only delta is screened")
+            };
+            let ranged = filter
+                .range
+                .as_ref()
+                .is_some_and(|range| range.len() < data.len());
+            self.encode(2 * channels - 1 + usize::from(ranged), data.len(), progress)
+        }
+    }
+
+    /// Room for one more encode, while `granted` is not all held.
+    #[cfg(feature = "parallel")]
+    struct Room<'a>(&'a std::sync::atomic::AtomicUsize);
+    #[cfg(feature = "parallel")]
+    impl Drop for Room<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    #[cfg(feature = "parallel")]
+    fn room(search: &Scripted, granted: usize) -> Option<Room<'_>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Granted first and handed back if it was one too many, so an encode
+        // can see more room than there is but never less.
+        let room = Room(&search.rooms);
+        (search.rooms.fetch_add(1, SeqCst) < granted).then_some(room)
+    }
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn finalists_side_by_side_choose_what_they_choose_in_turn() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let data = vec![0u8; 2 * SCREEN_SAMPLE_LEN];
+        let delta = |channels, ranged: bool| {
+            let kind = FilterKind::Delta { channels };
+            if ranged {
+                FilterSpec::range(kind, auto_delta_filter_range(&data, channels).unwrap())
+            } else {
+                FilterSpec::whole(kind)
+            }
+        };
+        let cases: [([usize; 7], Vec<FilterSpec>); 4] = [
+            // A tie goes to the earlier finalist.
+            ([500, 400, 400, 300, 300, 300, 301], vec![delta(2, false)]),
+            ([500, 400, 399, 300, 301, 300, 299], vec![delta(3, true)]),
+            // The plain member keeps a tie with the best of the rest.
+            ([500, 600, 500, 700, 500, 501, 900], Vec::new()),
+            ([500, 501, 502, 503, 504, 505, 499], vec![delta(3, true)]),
+        ];
+        let pool = crate::parallel::private_pool(4);
+        for (sizes, winner) in cases {
+            let search = Scripted::new(sizes);
+            let (specs, packed) = choose_filter(&search, &data, (), None).unwrap();
+            assert_eq!(
+                (&specs, packed.len()),
+                (&winner, *sizes.iter().min().unwrap())
+            );
+            for granted in [0, 1, 2, 8] {
+                let search = Scripted::new(sizes);
+                let chosen = pool.install(|| {
+                    choose_filter_side_by_side(&search, &data, (), None, &|| room(&search, granted))
+                });
+                assert_eq!(
+                    chosen.unwrap(),
+                    (specs.clone(), packed.clone()),
+                    "{sizes:?} {granted}"
+                );
+                assert!(!search.overran.load(SeqCst), "{sizes:?} {granted}");
+                assert_eq!(search.rooms.load(SeqCst), 0, "room handed back");
+                // Room for one more puts the plain member beside the screens,
+                // and room for more puts the finalists after it side by side.
+                assert_eq!(
+                    search.peak.load(SeqCst).min(3),
+                    granted.min(2) + 1,
+                    "{granted}"
+                );
+            }
+            // Capped to one thread there is nothing to run beside, so no room is asked for.
+            let search = Scripted::new(sizes);
+            let chosen = pool.install(|| {
+                let _cap = crate::parallel::ThreadCap::set(Some(1));
+                choose_filter_side_by_side(&search, &data, (), None, &|| -> Option<()> {
+                    panic!("room asked for at one thread")
+                })
+            });
+            assert_eq!(chosen.unwrap(), (specs.clone(), packed.clone()));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn finalists_side_by_side_fail_and_cancel_as_they_do_in_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let data = vec![0u8; 2 * SCREEN_SAMPLE_LEN];
+        let pool = crate::parallel::private_pool(4);
+        let sizes = [500, 400, 400, 300, 300, 300, 301];
+        for failures in [
+            vec![(3, "delta 2"), (5, "delta 3")],
+            vec![(6, "last")],
+            // The plain member is encoded beside the screens, but in turn the
+            // screens ran first, so theirs is the failure reported.
+            vec![(0, "plain"), (Scripted::SCREEN, "screen")],
+            vec![(0, "plain"), (4, "ranged")],
+        ] {
+            let mut search = Scripted::new(sizes);
+            search.failures = failures.clone();
+            let serial = choose_filter(&search, &data, (), None).unwrap_err();
+            for granted in [0, 1, 8] {
+                let chosen = pool.install(|| {
+                    choose_filter_side_by_side(&search, &data, (), None, &|| room(&search, granted))
+                });
+                assert_eq!(chosen.unwrap_err(), serial, "{failures:?} {granted}");
+                assert_eq!(search.rooms.load(SeqCst), 0);
+            }
+        }
+
+        // Each encode reports its own walk, so the total is the one reported in turn.
+        let search = Scripted::new(sizes);
+        let mut serial = 0;
+        let mut last = 0;
+        choose_filter(
+            &search,
+            &data,
+            (),
+            Some(&mut |event| {
+                match event {
+                    EncodeProgress::PassStarted => last = 0,
+                    EncodeProgress::Advanced(position) => {
+                        serial += position - last;
+                        last = position;
+                    }
+                }
+                true
+            }),
+        )
+        .unwrap();
+        let search = Scripted::new(sizes);
+        let walked = AtomicUsize::new(0);
+        let starts = AtomicUsize::new(0);
+        pool.install(|| {
+            choose_filter_side_by_side(
+                &search,
+                &data,
+                (),
+                Some(&|bytes| {
+                    walked.fetch_add(bytes, SeqCst);
+                    starts.fetch_add(usize::from(bytes == 0), SeqCst);
+                    true
+                }),
+                &|| room(&search, 8),
+            )
+        })
+        .unwrap();
+        assert_eq!(walked.into_inner(), serial);
+        assert_eq!(starts.into_inner(), search.encodes.load(SeqCst));
+
+        // A cancelled search encodes nothing, beside the screens or after them.
+        for granted in [0, 8] {
+            let search = Scripted::new(sizes);
+            let chosen = pool.install(|| {
+                choose_filter_side_by_side(&search, &data, (), Some(&|_| false), &|| {
+                    room(&search, granted)
+                })
+            });
+            assert_eq!(chosen, Err(crate::Error::Cancelled));
+            assert_eq!(search.encodes.load(SeqCst), 0);
+        }
     }
 }

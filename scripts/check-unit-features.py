@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run isolated library unit tests for all 16 optional-feature combinations.
+"""Test the library units for all 16 optional-feature combinations.
 
 Use --features none or a comma-separated subset for one configuration. This
 selects only rars's library harness, avoiding workspace feature unification.
@@ -13,11 +13,19 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = ("write", "recovery", "encryption", "parallel")
+# Clippy builds a set's unit tests a second time, so it runs on two: write
+# alone, which compiles the fewest helpers the writer's tests lean on (its
+# `useless_vec` buffers only had to be a Vec with encryption on), and no
+# features at all. The workspace clippy run lints them with every feature on.
+# Every set still builds with warnings denied.
+LINTED = {("write",), ()}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", help="One comma-separated subset, or 'none'")
+    parser.add_argument("-j", "--jobs", type=int,
+                        help="Parallel cargo jobs (default: CARGO_BUILD_JOBS, else 1)")
     args = parser.parse_args()
     if args.features is None:
         combinations = [tuple(f for f, selected in zip(FEATURES, mask) if selected)
@@ -31,6 +39,8 @@ def main():
     # Resolve an externally supplied relative target before subprocess cwd changes.
     target = Path(env.get("CARGO_TARGET_DIR", ROOT / "target/unit-features")).resolve()
     env["CARGO_TARGET_DIR"] = str(target)
+    if args.jobs is not None:
+        env["CARGO_BUILD_JOBS"] = str(args.jobs)
     env.setdefault("CARGO_BUILD_JOBS", "1")
     env.setdefault("CARGO_INCREMENTAL", "0")
     env.setdefault("RUST_TEST_THREADS", "2")
@@ -45,15 +55,22 @@ def main():
     for features in combinations:
         name = "-".join(features) or "none"
         flags = ["--features", ",".join(features)] if features else []
-        command = ["cargo", "test", "--locked", "-p", "rars", "--lib",
-                   "--no-default-features", *flags]
+        selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
+        commands = [["cargo", "test", *selection]]
+        if features in LINTED:
+            # The test profile lints the unit-test target of this subset.
+            commands.insert(0, ["cargo", "clippy", *selection, "--profile", "test",
+                                "--", "-D", "warnings"])
         print(f"Testing library units: {name}", flush=True)
         log_path = logs / (name + ".log")
         with log_path.open("w") as log:
-            log.write("$ " + " ".join(command) + "\n")
-            log.flush()
-            result = subprocess.run(command, cwd=ROOT, env=env,
-                                    stdout=log, stderr=subprocess.STDOUT)
+            for command in commands:
+                log.write("$ " + " ".join(command) + "\n")
+                log.flush()
+                result = subprocess.run(command, cwd=ROOT, env=env,
+                                        stdout=log, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    break
         if result.returncode:
             print(log_path.read_text()[-16000:])
             raise SystemExit(result.returncode)

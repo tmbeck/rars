@@ -77,7 +77,7 @@ fn reader_workspace_refusals_release_streaming_history_and_input() {
         match result {
             Ok(()) => {
                 assert_eq!(emitted, data.len());
-                assert_eq!(&*state.history, &data[data.len() - 1024..]);
+                assert_eq!(state.history_bytes(), &data[data.len() - 1024..]);
                 Ok(())
             }
             Err(StreamDecodeError::Decode(error)) => Err(error),
@@ -213,7 +213,7 @@ fn bounded_reader_admits_input_before_reading_and_releases_on_errors() {
 
 #[test]
 fn filtered_state_owns_transform_scratch_history_and_outputs() {
-    let data: Vec<_> = (0..FILTERED_LZ_BLOCK_SIZE + 257)
+    let data: Vec<_> = (0..LZ_BLOCK_SIZE + 257)
         .map(|i| ((i * 17) ^ (i >> 9)) as u8)
         .collect();
     for version in [0, 1] {
@@ -504,7 +504,7 @@ fn large_member_search_setup_failures_release_the_allowance() {
         for limit in [128, data.len() as u64 + 4096] {
             let filtered = Allowance::limited(limit);
             assert!(matches!(
-                filtered_lz_blocks(&data, &filters, &[], 0, options, None, &filtered),
+                filtered_lz_blocks(&data, &filters, &[], 0, true, 0, options, None, &filtered),
                 Err(Error::WorkspaceLimitExceeded(_))
             ));
             assert_eq!(filtered.used(), 0);
@@ -759,12 +759,21 @@ fn member_allocation_refusals_release_search_and_output_owners() {
         assert!(attempts > 1);
 
         let specs = [crate::FilterSpec::whole(crate::FilterKind::E8)];
-        let expected =
-            filtered_lz_blocks(&data, &specs, &[], 0, options, None, &Allowance::default())
-                .unwrap();
+        let expected = filtered_lz_blocks(
+            &data,
+            &specs,
+            &[],
+            0,
+            true,
+            0,
+            options,
+            None,
+            &Allowance::default(),
+        )
+        .unwrap();
         assert_eq!(decode_lz(&expected, 0, data.len()).unwrap(), data);
         let attempts = assert_each_allocation_refusal(|budget| {
-            filtered_lz_blocks(&data, &specs, &[], 0, options, None, budget)
+            filtered_lz_blocks(&data, &specs, &[], 0, true, 0, options, None, budget)
         });
         assert!(attempts > 1);
     }
@@ -772,13 +781,15 @@ fn member_allocation_refusals_release_search_and_output_owners() {
 
 #[test]
 fn filtered_multiblock_output_growth_refusals_release_storage() {
-    let data = vec![b'A'; FILTERED_LZ_BLOCK_SIZE + 1];
+    let data = vec![b'A'; LZ_BLOCK_SIZE + 1];
     let filters = [crate::FilterSpec::whole(crate::FilterKind::E8)];
     let options = EncodeOptions::new(16).with_max_match_distance(256);
     let expected = filtered_lz_blocks(
         &data,
         &filters,
         &[],
+        0,
+        true,
         0,
         options,
         None,
@@ -787,7 +798,7 @@ fn filtered_multiblock_output_growth_refusals_release_storage() {
     .unwrap();
     assert_eq!(decode_lz(&expected, 0, data.len()).unwrap(), data);
     assert_each_allocation_refusal(|budget| {
-        filtered_lz_blocks(&data, &filters, &[], 0, options, None, budget)
+        filtered_lz_blocks(&data, &filters, &[], 0, true, 0, options, None, budget)
     });
 }
 
@@ -1460,6 +1471,7 @@ fn shorter_equal_price_match_can_expose_a_better_continuation() {
     let mut matches = BlockMatches {
         runs: Buffer::new(&Allowance::default()),
         starts: Buffer::new(&Allowance::default()),
+        commits: Buffer::new(&Allowance::default()),
     };
     for pos in 0..data.len() {
         matches.starts.push(matches.runs.len() as u32).unwrap();
@@ -2228,8 +2240,8 @@ fn detects_rar50_align_mode_when_align_lengths_are_not_uniform_four() {
 
 #[test]
 fn decodes_synthetic_literal_only_block() {
-    let payload = literal_only_payload(b"ABBA");
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = literal_only_payload(b"ABBA");
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
 
     let output = decode_literal_only(&input, 0, 4).unwrap();
 
@@ -2693,8 +2705,7 @@ fn truncated_filter_fields_and_overflowing_start_fail() {
     try_write_filter_data(&mut type_missing, 0).unwrap();
     try_write_filter_data(&mut type_missing, 1).unwrap();
     let data = type_missing.finish();
-    let mut bits = BitReader::new(&data);
-    bits.bit_pos = 4;
+    let mut bits = BitReader::at(&data, 4);
     assert_eq!(read_filter(&mut bits, 0), Err(Error::NeedMoreInput));
 
     let mut channels_missing = BitWriter::new();
@@ -2873,6 +2884,37 @@ fn streaming_decode_applies_each_filter_kind() {
     }
 }
 
+/// Bytes with no repeats short enough for the encoder to find.
+fn noise(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn streaming_match_from_leading_zeros_into_data_copies_the_data() {
+    // The leading zeros encode as a literal and a distance-one match, so the
+    // streaming decoder emits them as a run it never stores. The later copy
+    // of the first 16 bytes starts in that run and ends in the stored data,
+    // the shape of a pak index entry repeating its zeroed header.
+    let mut data = vec![0; 8];
+    data.extend(noise(1_242, 0x428));
+    data.extend_from_within(..16);
+    data.extend(noise(64, 0x429));
+    let packed = Unpack50Encoder::new().encode_member(&data, 0).unwrap();
+    assert_eq!(decode_lz(&packed, 0, data.len()).unwrap(), data);
+
+    let output = stream_without_filter_records(&packed, data.len()).unwrap();
+
+    assert!(output == data, "the streamed bytes differ");
+}
+
 /// x86-like code: calls to a few functions from successive addresses.
 fn x86_calls(len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len + 16);
@@ -3024,6 +3066,145 @@ fn filter_stage_leaves_filters_it_cannot_hold_to_the_caller() {
     );
 }
 
+/// A solid run filters each member's bytes from the member's own offset, in
+/// records cut at the run's blocks and at what one record can describe.
+#[test]
+fn a_solid_run_filters_each_member_where_it_lies() {
+    let allowance = Allowance::default();
+    let mut state = 0x2545_f491u32;
+    let mut code = Vec::new();
+    while code.len() < 900 * 1024 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        code.extend_from_slice(&[0x48, 0x89, (state >> 16) as u8, 0xe5, 0x90, 0x90, 0x90]);
+        code.push(0xe8);
+        code.extend_from_slice(&(0x4000u32 + (state >> 28) * 0x400).to_le_bytes());
+    }
+    // The tail of one member, a whole second member, and the head of a third.
+    let segments = [
+        (0..300 * 1024, 1_000_000),
+        (300 * 1024..500 * 1024, 0),
+        (500 * 1024..900 * 1024, 0),
+    ];
+    let blocks = [
+        (64 * 1024, false),
+        (300 * 1024, true),
+        (500 * 1024, true),
+        (900 * 1024, false),
+    ];
+    let filters = [
+        crate::FilterSpec::range(crate::FilterKind::E8, 10_000..300 * 1024),
+        crate::FilterSpec::range(
+            crate::FilterKind::Delta { channels: 4 },
+            500 * 1024..900 * 1024,
+        ),
+        crate::FilterSpec::range(crate::FilterKind::E8E9, 300 * 1024..500 * 1024),
+    ];
+    let mut data = code.clone();
+    let records =
+        filter_streaming_blocks_in_place(&mut data, &blocks, &filters, &segments, &allowance)
+            .unwrap();
+
+    // Each filter's bytes are what the one-member transform makes of them at
+    // that member's offset, wherever the member sits in the run. Checked a
+    // record at a time, since a record is transformed on its own.
+    let mut expected = code.clone();
+    let mut covered = 0;
+    let mut block_start = 0;
+    for (block, &(block_end, _)) in records.iter().zip(&blocks) {
+        for record in block.iter() {
+            assert!(record.length <= MAX_FILTER_BLOCK_LENGTH);
+            let range = block_start + record.offset..block_start + record.offset + record.length;
+            assert!(range.end <= block_end, "a record leaves its block");
+            let (segment, file_offset) = segments
+                .iter()
+                .find(|(segment, _)| segment.start <= range.start && range.end <= segment.end)
+                .expect("a record lies in one member");
+            let filter = filters
+                .iter()
+                .find(|filter| {
+                    let within = filter.range.as_ref().unwrap();
+                    within.start <= range.start && range.end <= within.end
+                })
+                .expect("a record comes from one filter");
+            // The record's bytes placed that far into a file of their own,
+            // and filtered there in one piece.
+            let at = file_offset + (range.start - segment.start);
+            let mut placed = vec![0; at];
+            placed.extend_from_slice(&code[range.clone()]);
+            let within = crate::FilterSpec::range(filter.kind, at..placed.len());
+            let (alone, _) = filtered_lz_member(&placed, &[within]).unwrap();
+            expected[range.clone()].copy_from_slice(&alone[at..]);
+            covered += range.len();
+        }
+        block_start = block_end;
+    }
+    assert_eq!(covered, 300 * 1024 - 10_000 + 200 * 1024 + 400 * 1024);
+    assert!(data == expected);
+    assert!(data != code);
+    // The 400 KiB delta range is more than one record can describe.
+    assert!(records[3].len() >= 2);
+    // The first member's tail is far into its file: converted from the
+    // start of the run instead, its calls would come out differently.
+    let (from_zero, _) = filtered_lz_member(
+        &code[..64 * 1024],
+        &[crate::FilterSpec::range(
+            crate::FilterKind::E8,
+            10_000..64 * 1024,
+        )],
+    )
+    .unwrap();
+    assert!(data[10_000..64 * 1024] != from_zero[10_000..]);
+
+    // The run codes with those records and decodes back to the members.
+    let options = EncodeOptions::new(32).with_max_match_distance(1024 * 1024);
+    let history = b"what the window already holds";
+    let packed = streaming_blocks_with_records(
+        &data,
+        history,
+        &blocks,
+        Some(&records),
+        0,
+        options,
+        None,
+        &allowance,
+    )
+    .unwrap();
+    assert_eq!(packed.len(), blocks.len());
+    let plain =
+        streaming_blocks_with_allowance(&data, history, &blocks, 0, options, None, &allowance)
+            .unwrap();
+    assert!(packed
+        .iter()
+        .zip(plain.iter())
+        .any(|(with, without)| with != without));
+
+    // A filter may not straddle two members, and the record lists have to
+    // match the blocks.
+    let straddling = [crate::FilterSpec::range(
+        crate::FilterKind::E8,
+        200 * 1024..400 * 1024,
+    )];
+    assert!(filter_streaming_blocks_in_place(
+        &mut code.clone(),
+        &blocks,
+        &straddling,
+        &segments,
+        &allowance
+    )
+    .is_err());
+    assert!(streaming_blocks_with_records(
+        &data,
+        history,
+        &blocks,
+        Some(&records[..2]),
+        0,
+        options,
+        None,
+        &allowance
+    )
+    .is_err());
+}
+
 #[test]
 fn streaming_filter_records_reconstruct_buffered_output() {
     let cases = [
@@ -3150,10 +3331,7 @@ fn encodes_lz_member_with_multiple_filter_records() {
     let block = parse_compressed_block(&input).unwrap();
     let (lengths, table_bits) = read_table_lengths(&input[block.payload.clone()], 0).unwrap();
     let tables = DecodeTables::from_lengths(&lengths).unwrap();
-    let mut bits = BitReader {
-        input: &input[block.payload],
-        bit_pos: table_bits,
-    };
+    let mut bits = BitReader::at(&input[block.payload], table_bits);
     assert_eq!(tables.main.decode(&mut bits).unwrap(), 256);
     let first = read_filter(&mut bits, 0).unwrap();
     assert_eq!(tables.main.decode(&mut bits).unwrap(), 256);
@@ -3432,6 +3610,7 @@ fn optimal_long_match_commitment_prunes_shorter_candidate_endpoints() {
         None,
         &runs,
         &starts,
+        &[],
         OptimalSlices {
             price: &mut price,
             arrive_length: &mut arrive_length,
@@ -3537,8 +3716,7 @@ fn reusing_a_remembered_distance_packs_strided_data_smaller() {
 /// Once the parse commits to a match it steps over the bytes that match
 /// covers, so a block that repeats is emitted as whole matches back to back
 /// rather than as the cheapest split of each one. That is the difference
-/// between the parse pricing 4096 positions per match and pricing one, which
-/// is worth 53.41s against 1.19s on a mebibyte of this.
+/// between the parse pricing 4096 positions per match and pricing one.
 #[test]
 fn the_optimal_parse_steps_over_a_match_it_has_committed_to() {
     let block: Vec<u8> = (0..4096u32)
@@ -3617,8 +3795,7 @@ fn blocks_are_short_enough_to_refit_the_tables_when_the_data_changes() {
     // Four stretches, one block each, every one drawing from its own
     // sixteen bytes. A table per block codes sixteen symbols; one table
     // over the member codes sixty-four. Raising LZ_BLOCK_SIZE trades the
-    // first for the second, which is what cost the corpus 6.4% until the
-    // block came down from a mebibyte.
+    // first for the second.
     let stretch_len = 64 * 1024;
     let mut data = Vec::with_capacity(stretch_len * 4);
     let mut noise = 0x2545_f491_4f6c_dd1du64;
@@ -3645,9 +3822,11 @@ fn blocks_are_short_enough_to_refit_the_tables_when_the_data_changes() {
 
 #[test]
 fn large_filtered_lz_members_split_filter_records_by_block() {
-    let last_block_start = FILTERED_LZ_BLOCK_SIZE * 2;
+    let last_block_start = LZ_BLOCK_SIZE * 2;
+    // Each block's worth draws on bytes of its own, so no block is extended
+    // over the next and the member is cut where an unfiltered one would be.
     let mut data: Vec<_> = (0..last_block_start + 512)
-        .map(|index| index as u8)
+        .map(|index| (index / LZ_BLOCK_SIZE * 64 + index % 61) as u8)
         .collect();
     data[256] = 0xe8;
     data[257..261].copy_from_slice(&0x20u32.to_le_bytes());
@@ -3684,16 +3863,14 @@ fn large_filtered_lz_members_split_filter_records_by_block() {
 
 /// The window a filtered member is parsed in reaches back into the
 /// history the solid stream carries, and keeps reaching for every block
-/// of it rather than only the first. Each block used to be handed its own
-/// copy of that history and its own finder rebuilt from it, which cost
-/// the member a re-insert per block and reached exactly this far.
+/// of it rather than only the first.
 #[test]
 fn a_solid_filtered_member_matches_history_from_every_block() {
     // Bytes that do not compress on their own, so matching the history is
     // the only way this member gets small.
     let mut state = 0x2545_f491_4f6c_dd1du64;
-    let mut earlier = Vec::with_capacity(FILTERED_LZ_BLOCK_SIZE * 3);
-    while earlier.len() < FILTERED_LZ_BLOCK_SIZE * 3 {
+    let mut earlier = Vec::with_capacity(LZ_BLOCK_SIZE * 3);
+    while earlier.len() < LZ_BLOCK_SIZE * 3 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -3729,28 +3906,119 @@ fn a_solid_filtered_member_matches_history_from_every_block() {
 
 #[test]
 fn filters_are_split_before_rar_reader_filter_limit() {
-    let data = vec![0u8; FILTERED_LZ_BLOCK_SIZE + 1];
+    // Zeros never move, so this is one block, and its filter five records.
+    let data = vec![0u8; 4 * FILTER_CELL + 1];
+    let filters = [crate::FilterSpec::whole(crate::FilterKind::Delta {
+        channels: 4,
+    })];
+    let blocks =
+        filter_blocks_in_place(&mut data.clone(), &filters, 0, &Allowance::default()).unwrap();
+    assert_eq!(blocks.len(), 1);
+    let lengths: Vec<_> = blocks[0].1.iter().map(|record| record.length).collect();
+    assert_eq!(lengths, [65536, 65536, 65536, 65536, 1]);
+
     let encoded =
         Unpack50Encoder::with_options(EncodeOptions::new(0).with_max_match_distance(128 * 1024))
-            .encode_member_with_filter(
-                &data,
-                0,
-                crate::FilterSpec::whole(crate::FilterKind::Delta { channels: 4 }),
-            )
+            .encode_member_with_filters(&data, 0, &filters)
             .unwrap();
     let mut cursor = std::io::Cursor::new(encoded.as_slice());
-    let first = read_compressed_block(&mut cursor).unwrap();
-    let second = read_compressed_block(&mut cursor).unwrap();
+    assert!(read_compressed_block(&mut cursor).unwrap().header.is_last);
     let mut decoder = Unpack50Decoder::new();
-
-    assert!(!first.header.is_last);
-    assert!(second.header.is_last);
     assert_eq!(
         decoder
             .decode_member(&encoded, 0, data.len(), false, DecodeMode::Lz)
             .unwrap(),
         data
     );
+}
+
+/// The period of the sweep's `large-compressible` file: a run of zeros, then
+/// one phrase over and over.
+fn zero_run_and_phrase(len: usize) -> Vec<u8> {
+    let phrase = b"the quick brown fox jumps over the lazy dog. ";
+    let mut period = vec![0u8; 4096];
+    while period.len() + phrase.len() <= 8191 {
+        period.extend_from_slice(phrase);
+    }
+    period.iter().copied().cycle().take(len).collect()
+}
+
+/// A filter is cut into the blocks the member would be coded in without
+/// it, rather than costing the member blocks and tables of its own.
+#[test]
+fn a_filtered_member_is_cut_where_an_unfiltered_one_is() {
+    let still = zero_run_and_phrase(2 * MAX_LZ_BLOCK_SIZE + 4096);
+    let moving: Vec<u8> = (0..4 * LZ_BLOCK_SIZE + 100)
+        .map(|index| (index / LZ_BLOCK_SIZE * 64 + (index * 7) % 59) as u8)
+        .collect();
+    let delta = crate::FilterKind::Delta { channels: 1 };
+    for data in [&still, &moving] {
+        let unfiltered: Vec<_> = MemberBlocks::new(data, 0).collect();
+        for filters in [
+            vec![crate::FilterSpec::whole(delta)],
+            vec![crate::FilterSpec::range(delta, 70_000..75_000)],
+            vec![
+                crate::FilterSpec::range(crate::FilterKind::E8, 1_000..200_000),
+                crate::FilterSpec::range(delta, 200_000..data.len() - 50),
+            ],
+        ] {
+            let mut filtered = data.clone();
+            let blocks =
+                filter_blocks_in_place(&mut filtered, &filters, 0, &Allowance::default()).unwrap();
+            let cuts: Vec<_> = blocks.iter().map(|(block, _)| block.clone()).collect();
+            assert_eq!(cuts, unfiltered);
+            // The search sees the bytes the encoder codes.
+            assert_eq!(
+                filtered,
+                &*filtered_run_bytes(data, &filters, 0, &Allowance::default()).unwrap()
+            );
+            // The records cover each filter's bytes once, inside one block
+            // each and no longer than a record may be.
+            let mut covered = Vec::new();
+            for (block, records) in blocks.iter() {
+                for record in records.iter() {
+                    let start = block.start + record.offset;
+                    // One cell of the grid each, so no longer than a cell.
+                    assert_eq!(
+                        start / FILTER_CELL,
+                        (start + record.length - 1) / FILTER_CELL
+                    );
+                    assert!(start + record.length <= block.end);
+                    covered.push(start..start + record.length);
+                }
+            }
+            covered.sort_by_key(|range| range.start);
+            assert!(covered.windows(2).all(|pair| pair[0].end <= pair[1].start));
+            for range in &covered {
+                assert!(filters.iter().any(|filter| {
+                    let within = filter.range.clone().unwrap_or(0..data.len());
+                    within.start <= range.start && range.end <= within.end
+                }));
+            }
+            let filtered_bytes: usize = filters
+                .iter()
+                .map(|filter| filter.range.clone().unwrap_or(0..data.len()).len())
+                .sum();
+            assert_eq!(
+                covered.iter().map(|range| range.len()).sum::<usize>(),
+                filtered_bytes
+            );
+
+            let encoded = Unpack50Encoder::with_options(EncodeOptions::new(16))
+                .encode_member_with_filters(data, 0, &filters)
+                .unwrap();
+            let mut cursor = std::io::Cursor::new(encoded.as_slice());
+            let mut coded = 0;
+            while cursor.position() < encoded.len() as u64 {
+                read_compressed_block(&mut cursor).unwrap();
+                coded += 1;
+            }
+            assert_eq!(coded, unfiltered.len());
+            assert_eq!(decode_lz(&encoded, 0, data.len()).unwrap(), *data);
+        }
+    }
+    // Still data is one block a mebibyte, whatever it carries.
+    assert_eq!(MemberBlocks::new(&still, 0).count(), 3);
 }
 
 #[test]
@@ -3853,8 +4121,8 @@ fn decode_member_from_reader_accepts_incremental_input() {
         }
     }
 
-    let payload = literal_only_payload(b"ABBA");
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = literal_only_payload(b"ABBA");
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
     let mut reader = OneByteReader {
         data: &input,
         pos: 0,
@@ -3870,8 +4138,8 @@ fn decode_member_from_reader_accepts_incremental_input() {
 
 #[test]
 fn decoders_stop_at_declared_size_before_a_nonfinal_block() {
-    let payload = literal_only_payload(b"AB");
-    let block = encode_compressed_block(&payload, payload.len() * 8, true, false).unwrap();
+    let (payload, payload_bits) = literal_only_payload(b"AB");
+    let block = encode_compressed_block(&payload, payload_bits, true, false).unwrap();
     let mut input = block.clone();
     input.extend_from_slice(b"not another block");
 
@@ -3902,8 +4170,8 @@ fn decoders_stop_at_declared_size_before_a_nonfinal_block() {
 
 #[test]
 fn decodes_synthetic_new_match_block() {
-    let payload = new_match_payload();
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = new_match_payload();
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
 
     let output = decode_lz(&input, 0, 4).unwrap();
 
@@ -3912,8 +4180,8 @@ fn decodes_synthetic_new_match_block() {
 
 #[test]
 fn decodes_synthetic_last_length_match_block() {
-    let payload = repeat_payload(257);
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = repeat_payload(257);
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
 
     let output = decode_lz(&input, 0, 6).unwrap();
 
@@ -3922,8 +4190,8 @@ fn decodes_synthetic_last_length_match_block() {
 
 #[test]
 fn decodes_synthetic_repeat_distance_match_block() {
-    let payload = repeat_payload(258);
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = repeat_payload(258);
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
 
     let output = decode_lz(&input, 0, 6).unwrap();
 
@@ -4090,50 +4358,78 @@ fn decoders_report_truncated_match_extra_bits() {
 }
 
 #[test]
-fn decoders_reject_rar7_distance_slot_above_bit_limit() {
-    let mut lengths = TableLengths {
-        main: vec![0; MAIN_TABLE_SIZE],
-        distance: vec![0; DISTANCE_TABLE_SIZE_70],
-        align: vec![0; ALIGN_TABLE_SIZE],
-        length: vec![0; LENGTH_TABLE_SIZE],
-    };
-    lengths.main[262] = 1; // New match with length slot 0.
-    lengths.distance[66] = 1; // (66 - 2) / 2 = 32 extra bits.
-    let (tables, table_bits) = encode_table_lengths_with_bit_count(&lengths, 1).unwrap();
-    let mut input = encode_compressed_block(&tables, table_bits, true, false).unwrap();
-    input.extend(encode_compressed_block(&[0], 2, false, true).unwrap());
-    let expected = Error::InvalidData("RAR 5 distance slot is too large");
+fn decoders_read_rar7_distance_slots_past_31_bits_as_zeros() {
+    for align_mode in [false, true] {
+        let mut lengths = TableLengths {
+            main: vec![0; MAIN_TABLE_SIZE],
+            distance: vec![0; DISTANCE_TABLE_SIZE_70],
+            align: vec![0; ALIGN_TABLE_SIZE],
+            length: vec![0; LENGTH_TABLE_SIZE],
+        };
+        lengths.main[b'A' as usize] = 1;
+        lengths.main[262] = 1; // New match with length slot 0.
+        lengths.distance[66] = 1; // 32 extra bits.
+        lengths.distance[79] = 1; // 38 extra bits, the last slot.
+        if align_mode {
+            lengths.align[0] = 1;
+            lengths.align[15] = 1;
+        }
+        let (tables, table_bits) = encode_table_lengths_with_bit_count(&lengths, 1).unwrap();
+        let mut writer = BitWriter::new();
+        writer.write_bits(0, 1); // 'A'
+        for (slot_code, extra_bits) in [(0, 32), (1, 38)] {
+            writer.write_bits(1, 1); // Match, length 2 plus a bonus of 3.
+            writer.write_bits(slot_code, 1);
+            if align_mode {
+                writer.write_bits((1 << (extra_bits - 4)) - 1, extra_bits - 4);
+                writer.write_bits(1, 1); // Align symbol 15.
+            } else {
+                writer.write_bits((1 << extra_bits) - 1, extra_bits);
+            }
+        }
+        let payload_bits = writer.bit_pos;
+        let payload = writer.finish();
+        let mut input = encode_compressed_block(&tables, table_bits, true, false).unwrap();
+        input.extend(encode_compressed_block(&payload, payload_bits, false, true).unwrap());
+        let expected = b"A\0\0\0\0\0\0\0\0\0\0".to_vec();
 
-    let mut buffered = Unpack50Decoder::new();
-    assert_eq!(
-        buffered.decode_member_with_dictionary(
+        let buffered = Unpack50Decoder::new().decode_member_with_dictionary(
             &input,
             1,
-            2,
+            expected.len(),
             DEFAULT_DICTIONARY_SIZE,
             false,
             DecodeMode::Lz,
-        ),
-        Err(expected.clone())
-    );
-    assert!(buffered.state.tables.is_none());
-    let mut streaming = Unpack50Decoder::new();
-    let result = streaming.decode_member_from_reader_with_dictionary_to_sink(
-        &mut input.as_slice(),
-        1,
-        2,
-        DEFAULT_DICTIONARY_SIZE,
-        false,
-        |_chunk| Ok::<(), std::convert::Infallible>(()),
-    );
-    assert!(matches!(result, Err(StreamDecodeError::Decode(error)) if error == expected));
-    assert!(streaming.state.tables.is_none());
+        );
+        assert_eq!(buffered, Ok(expected.clone()), "align {align_mode}");
+
+        let mut streamed = Vec::new();
+        Unpack50Decoder::new()
+            .decode_member_from_reader_with_dictionary_to_sink(
+                &mut input.as_slice(),
+                1,
+                expected.len(),
+                DEFAULT_DICTIONARY_SIZE,
+                false,
+                |chunk| {
+                    match chunk {
+                        DecodedChunk::Bytes(bytes) => streamed.extend_from_slice(bytes),
+                        DecodedChunk::Repeated { byte, len } => {
+                            streamed.extend(std::iter::repeat_n(byte, len));
+                        }
+                    }
+                    Ok::<(), std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+        assert_eq!(streamed, expected, "align {align_mode}");
+    }
 }
 
 #[test]
 fn solid_decoders_report_truncated_repeat_length() {
-    let bootstrap = new_match_payload();
-    let bootstrap = encode_compressed_block(&bootstrap, bootstrap.len() * 8, true, true).unwrap();
+    let (bootstrap, bits) = new_match_payload();
+    let bootstrap = encode_compressed_block(&bootstrap, bits, true, true).unwrap();
 
     for (length_slot, packed) in [
         (0, 0b0000_0001), // Seven literals and a repeat, without its length code.
@@ -4390,17 +4686,16 @@ fn match_pricing_and_encoding_reject_invalid_internal_candidates() {
             estimated_match_cost(&fresh, 4, 1usize << 40, DISTANCE_TABLE_SIZE_50).unwrap_err(),
             too_distant
         );
-        let invalid_slot = Error::InvalidData("RAR 5 distance slot is too large");
         assert_eq!(
             fresh
-                .encode_match(5, (1usize << 33) + 1, DISTANCE_TABLE_SIZE_70)
+                .encode_match(5, (1usize << 40) + 1, DISTANCE_TABLE_SIZE_70)
                 .unwrap_err(),
-            invalid_slot
+            too_distant
         );
         assert_eq!(
-            estimated_match_cost(&fresh, 5, (1usize << 33) + 1, DISTANCE_TABLE_SIZE_70)
+            estimated_match_cost(&fresh, 5, (1usize << 40) + 1, DISTANCE_TABLE_SIZE_70)
                 .unwrap_err(),
-            invalid_slot
+            too_distant
         );
     }
 }
@@ -4469,8 +4764,8 @@ fn optimal_match_collection_grows_beyond_one_run_per_position() {
 #[test]
 fn distance_slots_beyond_native_address_width_use_out_of_window_sentinel() {
     for (slot, extra, distance) in [
-        (63, (1u32 << 30) - 1, 1u64 << 32),
-        (65, (1u32 << 31) - 1, 1u64 << 33),
+        (63, (1u64 << 30) - 1, 1u64 << 32),
+        (65, (1u64 << 31) - 1, 1u64 << 33),
     ] {
         assert_eq!(
             slot_to_distance(slot, extra).unwrap(),
@@ -4480,15 +4775,25 @@ fn distance_slots_beyond_native_address_width_use_out_of_window_sentinel() {
 }
 
 #[test]
-fn rejects_out_of_range_distance_slots_and_extras() {
-    #[cfg(target_pointer_width = "64")]
-    assert!(slot_to_distance(65, (1 << 31) - 1).is_ok());
+fn distance_slots_reach_the_end_of_the_rar7_alphabet_and_no_further() {
+    for (slot, extra, distance) in [
+        (66, 0, 0x2_0000_0001u64),
+        (67, 0xffff_ffff, 0x4_0000_0000),
+        (79, 0x3f_ffff_ffff, 0x100_0000_0000),
+    ] {
+        let expected = usize::try_from(distance).unwrap_or(usize::MAX);
+        assert_eq!(slot_to_distance(slot, extra), Ok(expected));
+    }
     assert_eq!(
         slot_to_distance(4, 2),
         Err(Error::InvalidData("RAR 5 distance extra bits exceed slot"))
     );
     assert_eq!(
-        slot_to_distance(66, 0),
+        slot_to_distance(79, 1 << 38),
+        Err(Error::InvalidData("RAR 5 distance extra bits exceed slot"))
+    );
+    assert_eq!(
+        slot_to_distance(DISTANCE_TABLE_SIZE_70, 0),
         Err(Error::InvalidData("RAR 5 distance slot is too large"))
     );
 }
@@ -4566,7 +4871,7 @@ fn zero_fills_a_zero_distance_match_in_both_outputs() {
 }
 
 #[test]
-fn clamps_a_match_that_runs_past_the_output_limit() {
+fn copies_only_the_part_of_a_match_within_the_output_limit() {
     let decoder = Unpack50Decoder::new();
     let mut output = b"AB".to_vec();
 
@@ -4646,13 +4951,14 @@ fn filtered_reader_history_retains_only_the_raw_dictionary_tail() {
 
 #[test]
 fn failed_buffered_filter_preserves_previous_solid_history() {
-    let data = b"\xe8\0\0\0\0abcdefghijklmnop".to_vec();
+    let data = [&b"\xe8\0\0\0\0"[..], &b"abcd".repeat(8)].concat();
     let packed = encode_lz_member_with_filter(&data, crate::FilterKind::E8).unwrap();
     let mut decoder = Unpack50Decoder::new();
     decoder.state = ReaderState::with_history(Buffer::from_vec(b"old raw history".to_vec()));
     let history = decoder.state.history.to_vec();
     // The record spans the full member, but the advertised output stops
-    // one byte earlier: the failure happens during filter application.
+    // one byte earlier, inside the final match: the failure happens during
+    // filter application.
     assert_eq!(
         decoder.decode_member_with_dictionary(&packed, 0, data.len() - 1, 64, true, DecodeMode::Lz),
         Err(Error::InvalidData("RAR 5 filter range exceeds output"))
@@ -4663,12 +4969,10 @@ fn failed_buffered_filter_preserves_previous_solid_history() {
 #[test]
 fn solid_history_is_capped_to_dictionary_size() {
     let mut decoder = Unpack50Decoder::new();
-    let first_payload = literal_only_payload(b"ABBA");
-    let first =
-        encode_compressed_block(&first_payload, first_payload.len() * 8, true, true).unwrap();
-    let second_payload = literal_only_payload(b"BAAB");
-    let second =
-        encode_compressed_block(&second_payload, second_payload.len() * 8, true, true).unwrap();
+    let (first_payload, first_bits) = literal_only_payload(b"ABBA");
+    let first = encode_compressed_block(&first_payload, first_bits, true, true).unwrap();
+    let (second_payload, second_bits) = literal_only_payload(b"BAAB");
+    let second = encode_compressed_block(&second_payload, second_bits, true, true).unwrap();
 
     assert_eq!(
         decoder
@@ -4712,8 +5016,11 @@ fn streaming_reader_history_capacity_follows_the_active_dictionary() {
         )
         .unwrap();
     assert_eq!(decoded, data);
-    assert_eq!(&*decoder.state.history, &data[data.len() - 1024..][..]);
-    assert!(decoder.state.history.capacity() <= 1024 + 1024 / 4);
+    assert_eq!(
+        decoder.state.history_bytes(),
+        &data[data.len() - 1024..][..]
+    );
+    assert!(decoder.state.history_capacity() <= 1024 + STREAM_SLACK);
     let next = b"next solid member";
     let packed = encode_literal_only(next, 0).unwrap();
     decoder
@@ -4726,19 +5033,17 @@ fn streaming_reader_history_capacity_follows_the_active_dictionary() {
             |_| Ok::<(), std::convert::Infallible>(()),
         )
         .unwrap();
-    assert_eq!(&*decoder.state.history, &next[next.len() - 8..][..]);
-    assert!(decoder.state.history.capacity() <= 8 + 8 / 4);
+    assert_eq!(decoder.state.history_bytes(), &next[next.len() - 8..][..]);
+    assert!(decoder.state.history_capacity() <= 8 + STREAM_SLACK);
 }
 
 #[test]
 fn streaming_decoder_history_is_capped_without_reordering() {
     let mut decoder = Unpack50Decoder::new();
-    let first_payload = literal_only_payload(b"ABBA");
-    let first =
-        encode_compressed_block(&first_payload, first_payload.len() * 8, true, true).unwrap();
-    let second_payload = literal_only_payload(b"BAAB");
-    let second =
-        encode_compressed_block(&second_payload, second_payload.len() * 8, true, true).unwrap();
+    let (first_payload, first_bits) = literal_only_payload(b"ABBA");
+    let first = encode_compressed_block(&first_payload, first_bits, true, true).unwrap();
+    let (second_payload, second_bits) = literal_only_payload(b"BAAB");
+    let second = encode_compressed_block(&second_payload, second_bits, true, true).unwrap();
     let mut decoded = Vec::new();
 
     decoder
@@ -4760,7 +5065,7 @@ fn streaming_decoder_history_is_capped_without_reordering() {
         )
         .unwrap();
     assert_eq!(decoded, b"ABBA");
-    assert_eq!(&*decoder.state.history, &b"ABBA"[..]);
+    assert_eq!(decoder.state.history_bytes(), &b"ABBA"[..]);
 
     decoded.clear();
     decoder
@@ -4782,13 +5087,13 @@ fn streaming_decoder_history_is_capped_without_reordering() {
         )
         .unwrap();
     assert_eq!(decoded, b"BAAB");
-    assert_eq!(&*decoder.state.history, &b"BABAAB"[..]);
+    assert_eq!(decoder.state.history_bytes(), &b"BABAAB"[..]);
 }
 
 #[test]
 fn solid_streaming_decoder_trims_inherited_history_before_member() {
-    let payload = literal_only_payload(b"AB");
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = literal_only_payload(b"AB");
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
     let mut decoder = Unpack50Decoder::new();
     decoder.state = ReaderState::with_history(Buffer::from_vec(b"123456".to_vec()));
     let mut decoded = Vec::new();
@@ -4813,17 +5118,17 @@ fn solid_streaming_decoder_trims_inherited_history_before_member() {
         .unwrap();
 
     assert_eq!(decoded, b"AB");
-    assert_eq!(&*decoder.state.history, &b"56AB"[..]);
+    assert_eq!(decoder.state.history_bytes(), &b"56AB"[..]);
 }
 
 #[test]
 fn streaming_decoder_handles_each_match_control() {
-    for (payload, expected) in [
+    for ((payload, payload_bits), expected) in [
         (new_match_payload(), b"ABAB".as_slice()),
         (repeat_payload(257), b"ABABAB".as_slice()),
         (repeat_payload(258), b"ABABAB".as_slice()),
     ] {
-        let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+        let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
         let mut decoded = Vec::new();
         Unpack50Decoder::new()
             .decode_member_from_reader_with_dictionary_to_sink(
@@ -5079,45 +5384,67 @@ fn decoders_handle_uninitialized_match_controls() {
 }
 
 #[test]
-fn decoders_clamp_match_that_exceeds_declared_output() {
-    for (payload, declared_size) in [
-        (new_match_payload(), 3), // AB, then a two-byte match.
-        (repeat_payload(257), 5), // ABAB, then the previous match.
-        (repeat_payload(258), 5), // ABAB, then a repeat distance.
+fn final_match_past_declared_size_truncates_and_keeps_overrun_for_solid_member() {
+    // The follow-on member copies two bytes from distance 2, so it reads the
+    // overrun byte only if the window kept it.
+    let follow_on = {
+        let (payload, payload_bits) = match_only_payload();
+        encode_compressed_block(&payload, payload_bits, true, true).unwrap()
+    };
+    for ((payload, payload_bits), declared_size, expected, next) in [
+        // AB, then a two-byte match: ABA|B.
+        (new_match_payload(), 3, &b"ABA"[..], b"AB"),
+        // ABAB, then the previous match: ABABA|B.
+        (repeat_payload(257), 5, b"ABABA", b"AB"),
+        // ABAB, then a repeat distance: ABABA|B.
+        (repeat_payload(258), 5, b"ABABA", b"AB"),
     ] {
-        let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
-        let decoded = Unpack50Decoder::new()
-            .decode_member_with_dictionary(
-                &input,
+        let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
+        let mut buffered = Unpack50Decoder::new();
+        let decode = |decoder: &mut Unpack50Decoder, input: &[u8], size, solid| {
+            decoder.decode_member_with_dictionary(
+                input,
                 0,
-                declared_size,
+                size,
                 DEFAULT_DICTIONARY_SIZE,
-                false,
+                solid,
                 DecodeMode::Lz,
             )
-            .unwrap();
-        assert_eq!(decoded.len(), declared_size);
-        let mut stream_decoded = Vec::new();
-        Unpack50Decoder::new()
-            .decode_member_from_reader_with_dictionary_to_sink(
-                &mut input.as_slice(),
-                0,
-                declared_size,
-                DEFAULT_DICTIONARY_SIZE,
-                false,
-                |chunk| {
-                    match chunk {
-                        DecodedChunk::Bytes(b) => stream_decoded.extend_from_slice(b),
-                        DecodedChunk::Repeated { byte, len } => {
-                            stream_decoded.extend(std::iter::repeat_n(byte, len))
+        };
+        assert_eq!(
+            decode(&mut buffered, &input, declared_size, false).unwrap(),
+            expected
+        );
+        assert_eq!(decode(&mut buffered, &follow_on, 2, true).unwrap(), next);
+
+        let mut streaming = Unpack50Decoder::new();
+        let stream = |decoder: &mut Unpack50Decoder, input: &[u8], size, solid| {
+            let mut out = Vec::new();
+            decoder
+                .decode_member_from_reader_with_dictionary_to_sink(
+                    &mut &*input,
+                    0,
+                    size,
+                    DEFAULT_DICTIONARY_SIZE,
+                    solid,
+                    |chunk| {
+                        match chunk {
+                            DecodedChunk::Bytes(bytes) => out.extend_from_slice(bytes),
+                            DecodedChunk::Repeated { byte, len } => {
+                                out.extend(std::iter::repeat_n(byte, len));
+                            }
                         }
-                    }
-                    Ok::<(), std::convert::Infallible>(())
-                },
-            )
-            .unwrap();
-        assert_eq!(stream_decoded.len(), declared_size);
-        assert_eq!(decoded, stream_decoded);
+                        Ok::<(), std::convert::Infallible>(())
+                    },
+                )
+                .unwrap();
+            out
+        };
+        assert_eq!(
+            stream(&mut streaming, &input, declared_size, false),
+            expected
+        );
+        assert_eq!(stream(&mut streaming, &follow_on, 2, true), next);
     }
 }
 
@@ -5248,8 +5575,8 @@ fn streaming_decoder_rejects_missing_tables_and_invalid_dictionary() {
 
 #[test]
 fn streaming_decoder_propagates_sink_failure() {
-    let payload = literal_only_payload(b"AB");
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = literal_only_payload(b"AB");
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
     let error = Unpack50Decoder::new()
         .decode_member_from_reader_with_dictionary_to_sink(
             &mut input.as_slice(),
@@ -5505,8 +5832,8 @@ fn streaming_decoder_propagates_filter_record_failure() {
 
 #[test]
 fn streaming_decoder_reports_truncated_block_and_incomplete_output() {
-    let payload = literal_only_payload(b"AB");
-    let input = encode_compressed_block(&payload, payload.len() * 8, true, true).unwrap();
+    let (payload, payload_bits) = literal_only_payload(b"AB");
+    let input = encode_compressed_block(&payload, payload_bits, true, true).unwrap();
     for truncated in [&input[..1], &input[..input.len() - 1]] {
         let mut reader = truncated;
         let error = Unpack50Decoder::new()
@@ -5541,7 +5868,7 @@ fn streaming_decoder_reports_truncated_block_and_incomplete_output() {
 }
 
 #[test]
-fn streaming_output_clamps_overruns_to_output_limit() {
+fn streaming_output_rejects_overruns_without_partial_emission() {
     let emitted = std::cell::RefCell::new(Vec::new());
     let mut sink = |chunk: DecodedChunk<'_>| {
         match chunk {
@@ -5555,23 +5882,38 @@ fn streaming_output_clamps_overruns_to_output_limit() {
 
     let mut literal = StreamingOutput::new(Buffer::new(&Allowance::default()), 1, 1, 1).unwrap();
     literal.push(b'A', &mut sink).unwrap();
-    literal.push(b'B', &mut sink).unwrap();
+    assert!(matches!(
+        literal.push(b'B', &mut sink),
+        Err(StreamDecodeError::Decode(Error::InvalidData(
+            "RAR 5 match exceeds output limit"
+        )))
+    ));
     literal.finish(&mut sink).unwrap();
     assert_eq!(&*emitted.borrow(), b"A");
 
     emitted.borrow_mut().clear();
     let mut repeated = StreamingOutput::new(Buffer::new(&Allowance::default()), 1, 1, 1).unwrap();
-    repeated.push_repeated(b'B', 2, &mut sink).unwrap();
-    assert_eq!(repeated.written(), 1);
-    repeated.finish(&mut sink).unwrap();
-    assert_eq!(&*emitted.borrow(), b"B");
+    assert!(matches!(
+        repeated.push_repeated(b'B', 2, &mut sink),
+        Err(StreamDecodeError::Decode(Error::InvalidData(
+            "RAR 5 match exceeds output limit"
+        )))
+    ));
+    assert_eq!(repeated.written(), 0);
+    assert!(emitted.borrow().is_empty());
 
-    emitted.borrow_mut().clear();
     let mut zeroes = StreamingOutput::new(Buffer::from_vec(vec![0]), 1, 1, 1).unwrap();
-    zeroes.push_zeroes(2, &mut sink).unwrap();
-    assert_eq!(zeroes.written(), 1);
+    assert!(matches!(
+        zeroes.push_zeroes(2, &mut sink),
+        Err(StreamDecodeError::Decode(Error::InvalidData(
+            "RAR 5 match exceeds output limit"
+        )))
+    ));
+    assert_eq!(zeroes.written(), 0);
+    assert!(emitted.borrow().is_empty());
+    zeroes.push_zeroes(1, &mut sink).unwrap();
     assert_eq!(&*emitted.borrow(), &[0]);
-    assert_eq!(zeroes.into_history().into_vec(), [0]);
+    assert_eq!(zeroes.into_history().into_buffer().unwrap().into_vec(), [0]);
 }
 
 #[test]
@@ -5588,47 +5930,38 @@ fn virtual_zero_history_does_not_overallocate_a_tiny_dictionary() {
         })
         .unwrap();
     assert_eq!(emitted, 100_000);
-    assert_eq!(output.history.iter().copied().collect::<Vec<_>>(), [0]);
-    assert_eq!(output.history.capacity(), 1);
+    assert_eq!(output.ring.to_vec(), [0]);
+    assert_eq!(output.ring.capacity(), 1);
 }
 
 #[test]
-fn virtual_zero_history_flush_refusal_releases_streaming_charge() {
-    let budget = RefusingBudget::new(1);
+fn ring_growth_refusal_releases_streaming_charge() {
+    let budget = RefusingBudget::new(0);
     {
         let mut output = StreamingOutput::new(Buffer::new(&budget), 3, 1, 1).unwrap();
-        output
-            .push(0, &mut |_| Ok::<(), std::convert::Infallible>(()))
-            .unwrap();
-        let mut emitted = Vec::new();
+        let mut emitted = 0;
         let error = output
-            .copy_match(1, 2, &mut |chunk| {
-                let DecodedChunk::Bytes(bytes) = chunk else {
-                    panic!("expected initial literal")
-                };
-                emitted.extend_from_slice(bytes);
+            .push(7, &mut |_| {
+                emitted += 1;
                 Ok::<(), std::convert::Infallible>(())
             })
             .unwrap_err();
         assert!(matches!(error, StreamDecodeError::Decode(Error::Cancelled)));
-        // The initial literal is streamed before retaining its history fails.
-        assert_eq!(emitted, [0]);
-        assert_eq!(output.written(), 1);
-        assert!(output.history.is_empty());
-        assert_eq!(budget.attempts(), 2);
+        assert_eq!(emitted, 0);
+        assert_eq!(output.written(), 0);
+        assert_eq!(output.ring.len, 0);
     }
     assert_eq!(budget.used(), 0);
 }
 
 #[test]
 fn streaming_flush_preserves_dictionary_tail_with_excess_allocation_capacity() {
-    let mut output = StreamingOutput::new(Buffer::from_vec(b"ABC".to_vec()), 1, 3, 3).unwrap();
     // Model an allocator returning more capacity than requested. Vec's
     // public contract permits this even though this host allocates exactly.
     let mut history = Vec::with_capacity(8);
     history.extend_from_slice(b"ABC");
-    output.history = crate::codec::workspace::Deque::from_buffer(Buffer::from_vec(history));
-    assert!(output.history.capacity() > output.history_limit);
+    let mut output = StreamingOutput::new(Buffer::from_vec(history), 1, 3, 3).unwrap();
+    assert!(output.ring.allocated() > output.history_limit);
     let mut emitted = Vec::new();
     let mut sink = |chunk: DecodedChunk<'_>| {
         let DecodedChunk::Bytes(bytes) = chunk else {
@@ -5640,7 +5973,7 @@ fn streaming_flush_preserves_dictionary_tail_with_excess_allocation_capacity() {
     output.push(b'D', &mut sink).unwrap();
     output.finish(&mut sink).unwrap();
     assert_eq!(emitted, b"D");
-    assert_eq!(output.history.iter().copied().collect::<Vec<_>>(), b"BCD");
+    assert_eq!(output.ring.to_vec(), b"BCD");
 }
 
 #[test]
@@ -5755,6 +6088,39 @@ fn zero_literal_and_initialized_matches_stream_virtual_zero_history() {
 }
 
 #[test]
+fn unstored_zeros_stay_in_the_window_for_the_next_solid_member() {
+    let mut decoded = Vec::new();
+    let mut sink = |chunk: DecodedChunk<'_>| {
+        match chunk {
+            DecodedChunk::Bytes(bytes) => decoded.extend_from_slice(bytes),
+            DecodedChunk::Repeated { byte, len } => decoded.extend(std::iter::repeat_n(byte, len)),
+        }
+        Ok::<(), std::convert::Infallible>(())
+    };
+    // One stored zero and seven the ring never holds.
+    let mut first = StreamingOutput::new(Buffer::new(&Allowance::default()), 8, 64, 64).unwrap();
+    first.push(0, &mut sink).unwrap();
+    first.copy_match(1, 7, &mut sink).unwrap();
+    first.finish(&mut sink).unwrap();
+    let history = first.into_history();
+    assert_eq!(history.window(), 8);
+
+    let mut second = StreamingOutput::new(history, 8, 64, 64).unwrap();
+    second.push_literals(b"ABCD", &mut sink).unwrap();
+    // Starts three zeros back from the data and runs into it.
+    second.copy_match(7, 4, &mut sink).unwrap();
+    second.finish(&mut sink).unwrap();
+
+    assert_eq!(decoded, b"\0\0\0\0\0\0\0\0ABCD\0\0\0A");
+    let mut window = vec![0; 8];
+    window.extend_from_slice(b"ABCD\0\0\0A");
+    assert_eq!(
+        second.into_history().into_buffer().unwrap().into_vec(),
+        window
+    );
+}
+
+#[test]
 fn streaming_zero_history_emits_large_match_without_materializing_it() {
     let mut output = StreamingOutput::new(Buffer::from_vec(vec![0, 0]), 100_000, 2, 2).unwrap();
     let mut chunks = Vec::new();
@@ -5769,7 +6135,10 @@ fn streaming_zero_history_emits_large_match_without_materializing_it() {
         .unwrap();
     assert_eq!(chunks, [(0, 100_000)]);
     assert_eq!(output.written(), 100_000);
-    assert_eq!(output.into_history().into_vec(), [0, 0]);
+    assert_eq!(
+        output.into_history().into_buffer().unwrap().into_vec(),
+        [0, 0]
+    );
 }
 
 #[test]
@@ -5797,8 +6166,11 @@ fn streaming_match_keeps_its_window_across_flushes() {
             .take(count)
             .collect::<Vec<_>>()
     );
-    assert!(output.history.capacity() <= 3);
-    assert_eq!(output.into_history().into_vec(), b"abc");
+    assert!(output.ring.capacity() <= 3 + STREAM_SLACK);
+    assert_eq!(
+        output.into_history().into_buffer().unwrap().into_vec(),
+        b"abc"
+    );
 }
 
 #[test]
@@ -5867,7 +6239,7 @@ fn streaming_window_zero_fills_match_beyond_declared_dictionary() {
     assert_eq!(decoded, b"\0");
 }
 
-fn literal_only_payload(data: &[u8]) -> Vec<u8> {
+fn literal_only_payload(data: &[u8]) -> (Vec<u8>, usize) {
     let mut lengths = TableLengths {
         main: vec![0; MAIN_TABLE_SIZE],
         distance: vec![0; DISTANCE_TABLE_SIZE_50],
@@ -5888,10 +6260,11 @@ fn literal_only_payload(data: &[u8]) -> Vec<u8> {
             _ => panic!("test helper only encodes A/B"),
         }
     }
-    writer.finish()
+    let bits = writer.bit_pos;
+    (writer.finish(), bits)
 }
 
-fn new_match_payload() -> Vec<u8> {
+fn new_match_payload() -> (Vec<u8>, usize) {
     let mut lengths = TableLengths {
         main: vec![0; MAIN_TABLE_SIZE],
         distance: vec![0; DISTANCE_TABLE_SIZE_50],
@@ -5912,10 +6285,32 @@ fn new_match_payload() -> Vec<u8> {
     writer.write_bits(0b01, 2); // 'B'
     writer.write_bits(0b10, 2); // match length 2
     writer.write_bits(0, 1); // distance slot 1
-    writer.finish()
+    let bits = writer.bit_pos;
+    (writer.finish(), bits)
 }
 
-fn repeat_payload(repeat_symbol: usize) -> Vec<u8> {
+fn match_only_payload() -> (Vec<u8>, usize) {
+    let mut lengths = TableLengths {
+        main: vec![0; MAIN_TABLE_SIZE],
+        distance: vec![0; DISTANCE_TABLE_SIZE_50],
+        align: vec![0; ALIGN_TABLE_SIZE],
+        length: vec![0; LENGTH_TABLE_SIZE],
+    };
+    lengths.main[b'A' as usize] = 1;
+    lengths.main[262] = 1;
+    lengths.distance[1] = 1;
+    let (bytes, bit_pos) = encode_table_lengths_with_bit_count(&lengths, 0).unwrap();
+    let mut writer = BitWriter {
+        bytes: Buffer::from_vec(bytes),
+        bit_pos,
+    };
+    writer.write_bits(1, 1); // match length 2
+    writer.write_bits(0, 1); // distance slot 1
+    let bits = writer.bit_pos;
+    (writer.finish(), bits)
+}
+
+fn repeat_payload(repeat_symbol: usize) -> (Vec<u8>, usize) {
     let mut lengths = TableLengths {
         main: vec![0; MAIN_TABLE_SIZE],
         distance: vec![0; DISTANCE_TABLE_SIZE_50],
@@ -5942,7 +6337,8 @@ fn repeat_payload(repeat_symbol: usize) -> Vec<u8> {
     if repeat_symbol == 258 {
         writer.write_bits(0, 1); // length slot 0
     }
-    writer.finish()
+    let bits = writer.bit_pos;
+    (writer.finish(), bits)
 }
 
 fn control_only_block(symbol: usize) -> Vec<u8> {
@@ -6052,4 +6448,288 @@ fn filter_stage_frees_a_place_in_a_full_queue_once_a_filter_is_applied() {
     stage
         .hold::<std::convert::Infallible>(pending(FilterType::E8, MAX_STREAMED_FILTERS * 16, 8))
         .unwrap();
+}
+
+/// Pricing a member's blocks on other threads while the collector runs ahead
+/// must give the bytes the sequential walk gives, on every path that walks
+/// blocks: a whole member with and without history, a filtered member, and a
+/// streaming job's blocks.
+#[cfg(feature = "parallel")]
+#[test]
+fn pipelined_optimal_parse_matches_the_sequential_walk() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let words = [
+        "archive ",
+        "volume ",
+        "member ",
+        "header ",
+        "block ",
+        "filter ",
+        "window ",
+        "the ",
+        "a ",
+        "of ",
+        "and ",
+        "match ",
+        "length ",
+        "distance ",
+        "\n",
+    ];
+    let mut text = |len: usize| {
+        let mut out = Vec::with_capacity(len + 16);
+        while out.len() < len {
+            out.extend_from_slice(words[(next() % words.len() as u64) as usize].as_bytes());
+        }
+        out.truncate(len);
+        out
+    };
+    // Text, then a run the splitter keeps as one block larger than a batch
+    // may hold, then more text.
+    let mut data = text(160 * 1024);
+    data.resize(data.len() + 700 * 1024, 0);
+    data.extend(text(64 * 1024));
+    let history = text(64 * 1024);
+    let options = EncodeOptions::new(8)
+        .with_optimal_parse(true)
+        .with_parse_passes(2)
+        .with_nice_match_length(64)
+        .with_max_match_distance(4 * 1024 * 1024);
+    let filters = [
+        crate::FilterSpec::range(crate::FilterKind::E8, 0..100 * 1024),
+        crate::FilterSpec::range(
+            crate::FilterKind::Delta { channels: 2 },
+            100 * 1024..200 * 1024,
+        ),
+    ];
+    let mut blocks = Vec::new();
+    let mut end = 0;
+    for size in [64 * 1024, 64 * 1024, 32 * 1024, 700 * 1024] {
+        end += size;
+        blocks.push((end, false));
+    }
+    blocks.push((data.len(), true));
+
+    let encode_all = || {
+        (
+            encode_lz_member_with_options(&data, 0, options).unwrap(),
+            encode_lz_member_with_history_and_options(&data, &history, 0, options).unwrap(),
+            encode_owned_member(
+                &data,
+                0,
+                options,
+                Some(&filters),
+                None,
+                &Allowance::default(),
+            )
+            .unwrap()
+            .into_vec(),
+            encode_lz_streaming_blocks(&data, &history, &blocks, 0, options, None).unwrap(),
+        )
+    };
+    // Private, so another test's window cannot quietly turn the pipelined
+    // run into a second sequential one.
+    let pool = crate::parallel::private_pool(4);
+    let sequential = pool.install(|| {
+        let _one = crate::parallel::ThreadCap::set(Some(1));
+        assert!(!crate::parallel::may_nest());
+        encode_all()
+    });
+    let pipelined = pool.install(|| {
+        assert!(crate::parallel::may_nest());
+        encode_all()
+    });
+    assert!(pipelined.0 == sequential.0, "whole member");
+    assert!(pipelined.1 == sequential.1, "whole member after history");
+    assert!(pipelined.2 == sequential.2, "filtered member");
+    assert!(pipelined.3 == sequential.3, "streaming blocks");
+
+    let decoded = Unpack50Decoder::new()
+        .decode_member(&pipelined.0, 0, data.len(), false, DecodeMode::Lz)
+        .unwrap();
+    assert!(decoded == data);
+}
+
+fn xorshift(len: usize, mut state: u32) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect()
+}
+
+// Noise, call opcodes the x86 filters rewrite, and noise whose deltas are
+// noisier still, at sizes on both sides of a block.
+fn worst_inputs() -> Vec<Vec<u8>> {
+    let mut inputs = Vec::new();
+    for len in [0, 1, 2, 3, 17, 4096, LZ_BLOCK_SIZE + 1] {
+        let noise = xorshift(len, 0x9e37_79b9 ^ len as u32);
+        let calls = noise
+            .iter()
+            .enumerate()
+            .map(|(at, &byte)| if at % 5 == 0 { 0xe8 } else { byte })
+            .collect();
+        let swings = noise
+            .iter()
+            .enumerate()
+            .map(|(at, &byte)| if at % 2 == 0 { byte } else { !byte })
+            .collect();
+        inputs.extend([noise, calls, swings]);
+    }
+    inputs
+}
+
+#[test]
+fn no_member_packs_past_the_most_its_size_allows() {
+    let filters = [
+        None,
+        Some(crate::FilterKind::E8),
+        Some(crate::FilterKind::E8E9),
+        Some(crate::FilterKind::Arm),
+        Some(crate::FilterKind::Delta { channels: 1 }),
+        Some(crate::FilterKind::Delta { channels: 32 }),
+    ];
+    let parses = [
+        EncodeOptions::new(1),
+        EncodeOptions::new(64).with_lazy_matching(true),
+        EncodeOptions::new(256).with_optimal_parse(true),
+    ];
+    for data in worst_inputs() {
+        let most = packed_most(data.len() as u64);
+        for version in [0, 1] {
+            for options in parses {
+                for kind in filters {
+                    let mut encoder = Unpack50Encoder::with_options(options);
+                    let packed = match kind {
+                        Some(kind) if !data.is_empty() => encoder
+                            .encode_member_with_filter(
+                                &data,
+                                version,
+                                crate::FilterSpec::whole(kind),
+                            )
+                            .unwrap(),
+                        _ => encoder.encode_member(&data, version).unwrap(),
+                    };
+                    assert!(
+                        packed.len() as u64 <= most,
+                        "{} bytes {kind:?} packed to {}",
+                        data.len(),
+                        packed.len()
+                    );
+                }
+                for kind in filters.iter().flatten().filter(|_| !data.is_empty()) {
+                    let half = data.len().div_ceil(2);
+                    let allowance = Allowance::default();
+                    let packed = [(0..half, false), (half..data.len(), true)]
+                        .into_iter()
+                        .filter(|(run, last)| !run.is_empty() || *last)
+                        .map(|(run, last)| {
+                            let filters = [crate::FilterSpec::range(*kind, 0..run.len())];
+                            let filters = if run.is_empty() {
+                                &[][..]
+                            } else {
+                                &filters[..]
+                            };
+                            encode_filtered_run(
+                                &data[run.clone()],
+                                filters,
+                                &data[..run.start],
+                                run.start,
+                                last,
+                                version,
+                                options,
+                                None,
+                                &allowance,
+                            )
+                            .unwrap()
+                            .len()
+                        })
+                        .sum::<usize>();
+                    assert!(
+                        packed as u64 <= most,
+                        "{} bytes in {kind:?} runs packed to {packed}",
+                        data.len()
+                    );
+                }
+                for block_size in [1, 2, 7, 4096, LZ_BLOCK_SIZE] {
+                    if data.len() / block_size > 1024 {
+                        continue;
+                    }
+                    let mut packed = Vec::new();
+                    encode_lz_reader_to(
+                        &mut data.as_slice(),
+                        data.len() as u64,
+                        &mut packed,
+                        version,
+                        options,
+                        block_size,
+                        None,
+                    )
+                    .unwrap();
+                    assert!(
+                        packed.len() as u64 <= most,
+                        "{} bytes in {block_size}-byte blocks packed to {}",
+                        data.len(),
+                        packed.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The parse can commit past where the collector committed, through a
+/// remembered distance the collector never sees, and land inside the
+/// collector's match. It must still find that match there rather than code
+/// the rest of it as literals.
+#[test]
+fn a_parse_landing_inside_the_collectors_match_still_takes_it() {
+    let mut data = noise(16 * 1024, 0x618);
+    let x = noise(600, 0x6181);
+    let y = noise(500, 0x6183);
+    // A short phrase copied at 10,000 puts that distance in the parse's
+    // memory and nothing else in it.
+    data.copy_within(0..100, 10_000);
+    // X is 10,000 back from where it is wanted, so the remembered distance
+    // reaches over all of it. A nearer copy of its start shadows the far one
+    // in the tree, so the collector commits only that short copy at 12,000,
+    // and then finds X's tail followed by Y, which runs on past X's end.
+    data[2_000..2_600].copy_from_slice(&x);
+    data[5_000..5_040].copy_from_slice(&x[..40]);
+    data[7_000..7_560].copy_from_slice(&x[40..]);
+    data[7_560..8_060].copy_from_slice(&y);
+    data[12_000..12_600].copy_from_slice(&x);
+    data[12_600..13_100].copy_from_slice(&y);
+
+    let options = EncodeOptions {
+        max_match_distance: 64 * 1024,
+        max_match_candidates: 16,
+        optimal_parse: true,
+        ..EncodeOptions::default()
+    }
+    .with_nice_match_length(32)
+    .with_parse_passes(1);
+    let packed = encode_lz_member_with_options(&data, 0, options).unwrap();
+    // The same with Y's second copy fresh noise, which nothing can match.
+    let mut control = data.clone();
+    control[12_600..13_100].copy_from_slice(&noise(500, 0x6185));
+    let unmatched = encode_lz_member_with_options(&control, 0, options).unwrap();
+    assert!(
+        packed.len() + 400 < unmatched.len(),
+        "Y's copy packed to {} bytes, against {} as noise",
+        packed.len(),
+        unmatched.len()
+    );
+    let decoded = Unpack50Decoder::new()
+        .decode_member(&packed, 0, data.len(), false, DecodeMode::Lz)
+        .unwrap();
+    assert!(decoded == data);
 }

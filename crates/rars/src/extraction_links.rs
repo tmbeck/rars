@@ -28,7 +28,7 @@ impl<'a> ExtractedLink<'a> {
         }
     }
 
-    fn rar50(link: &'a crate::rar50::FileRedirection) -> Result<Self> {
+    pub(crate) fn rar50(link: &'a crate::rar50::FileRedirection) -> Result<Self> {
         let target = link.target_name.as_slice();
         Ok(match link.redirection_type {
             1 | 2 => Self::Symlink {
@@ -58,9 +58,9 @@ impl Archive {
     /// Link targets are not path-checked:
     /// the caller chooses its filesystem confinement and overwrite policies.
     ///
-    /// Independent legacy members may be decoded in parallel; callbacks arrive
-    /// in archive order. Solid archives and total-output-limited operations use
-    /// sequential decoding. RAR5 uses its streaming extraction path. Earlier
+    /// Independent members may be decoded in parallel; callbacks arrive in
+    /// archive order. Solid archives and total-output-limited operations use
+    /// sequential decoding, as does RAR5 with a scratch policy. Earlier
     /// callback side effects are retained on failure; ordinary file writers have
     /// the staging requirements of [`Archive::extract_to`]. Metadata retains raw
     /// archive names, including in errors. Existing byte-oriented APIs continue
@@ -75,6 +75,7 @@ impl Archive {
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
         L: FnMut(&ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
     {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
         match self {
             Self::Rar13(archive) => {
@@ -93,7 +94,7 @@ impl Archive {
                     )
                 }),
             ),
-            Self::Rar50Plus(archive) => archive.extract_to_with_redirections(
+            Self::Rar50Plus(archive) => archive.extract_parallel_with_redirections(
                 options,
                 |meta| open(&crate::rar50_meta(meta)),
                 |meta, redirection| {
@@ -119,6 +120,7 @@ where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     L: FnMut(&ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
 {
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
     let first = archives
         .first()
@@ -154,6 +156,19 @@ where
     }
 }
 
+pub(crate) type ArchiveLink<'a> =
+    dyn FnMut(&ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()> + 'a;
+
+pub(crate) fn emit_rar50_link(
+    meta: &crate::rar50::ExtractedEntryMeta,
+    redirection: &crate::rar50::FileRedirection,
+    link: &mut ArchiveLink<'_>,
+) -> Result<()> {
+    ExtractedLink::rar50(redirection)
+        .and_then(|kind| link(&crate::rar50_meta(meta), kind))
+        .map_err(|error| link_error(error, &meta.name))
+}
+
 pub(crate) type LegacyLink<'a> =
     dyn FnMut(&crate::rar15_40::ExtractedEntryMeta, &[u8]) -> Result<()> + 'a;
 
@@ -173,12 +188,14 @@ pub(crate) fn validate_legacy_target(target: &[u8], name: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const LEGACY_TARGET_LIMIT: u64 = 64 * 1024;
+
 pub(crate) fn check_legacy_size(
     meta: &crate::rar15_40::ExtractedEntryMeta,
     size: u64,
     links: bool,
 ) -> Result<()> {
-    if links && legacy_meta_is_link(meta) && size > 64 * 1024 {
+    if links && legacy_meta_is_link(meta) && size > LEGACY_TARGET_LIMIT {
         return Err(
             Error::InvalidHeader("legacy symbolic link target exceeds 64 KiB")
                 .at_entry(meta.name.clone(), "reading link target"),
@@ -187,7 +204,7 @@ pub(crate) fn check_legacy_size(
     Ok(())
 }
 
-fn legacy_meta_is_link(meta: &crate::rar15_40::ExtractedEntryMeta) -> bool {
+pub(crate) fn legacy_meta_is_link(meta: &crate::rar15_40::ExtractedEntryMeta) -> bool {
     is_legacy_symlink(
         u64::from(meta.host_os),
         u64::from(meta.attr),

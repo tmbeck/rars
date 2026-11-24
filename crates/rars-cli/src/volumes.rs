@@ -1,18 +1,12 @@
 use crate::CliResult;
 use rars::crc32::crc32;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn volume_part_path(first_path: &Path, index: usize) -> CliResult<PathBuf> {
-    if index == 0 {
-        return Ok(first_path.to_path_buf());
-    }
-    // Extension-based RAR volume names are finite: first .rar, then .r00
-    // through .r99. Later RAR families use part-number names instead.
-    if index > 100 {
-        return Err("RAR 1.4 old-style volume names only support .r00 through .r99 here".into());
-    }
-    Ok(first_path.with_extension(format!("r{:02}", index - 1)))
+    Ok(rars::volume_name::old_style(first_path, index)
+        .ok_or("old-style volume names run out after .z99")?)
 }
 
 pub(crate) fn rar50_volume_part_path(
@@ -20,38 +14,24 @@ pub(crate) fn rar50_volume_part_path(
     index: usize,
     total_parts: usize,
 ) -> CliResult<PathBuf> {
-    let parent = first_path.parent().unwrap_or_else(|| Path::new(""));
-    let file_name = rars::filename::native_bytes(
-        first_path
-            .file_name()
-            .ok_or("RAR 5 volume path needs a file name")?,
-    )?;
-    let stem = rar50_volume_stem(file_name);
     let width = total_parts.to_string().len().max(2);
-    // Unix accepts any native bytes; elsewhere removing ASCII suffixes keeps UTF-8 valid.
-    let mut name = rars::filename::native_string(stem)
-        .expect("stem from a native filename remains representable");
-    name.push(format!(".part{:0width$}.rar", index + 1));
-    Ok(parent.join(name))
+    Ok(rars::volume_name::part_style(first_path, index, width)
+        .ok_or("RAR 5 volume path needs a file name")?)
 }
 
-fn rar50_volume_stem(file_name: &[u8]) -> &[u8] {
-    let without_rar =
-        if file_name.len() >= 4 && file_name[file_name.len() - 4..].eq_ignore_ascii_case(b".rar") {
-            &file_name[..file_name.len() - 4]
-        } else {
-            file_name
-        };
-    if let Some(pos) = without_rar
-        .windows(5)
-        .rposition(|s| s.eq_ignore_ascii_case(b".part"))
-    {
-        let digits = &without_rar[pos + 5..];
-        if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
-            return &without_rar[..pos];
-        }
+/// The volume index of an old-style extension, the reverse of `volume_part_path`.
+pub(crate) fn old_style_index(extension: &[u8]) -> Option<usize> {
+    let &[letter, tens, units] = extension else {
+        return None;
+    };
+    let step = letter
+        .to_ascii_lowercase()
+        .checked_sub(b'r')
+        .filter(|&step| step <= b'z' - b'r')?;
+    if !tens.is_ascii_digit() || !units.is_ascii_digit() {
+        return None;
     }
-    without_rar
+    Some(1 + usize::from(step) * 100 + usize::from(tens - b'0') * 10 + usize::from(units - b'0'))
 }
 
 pub(crate) fn sort_volume_paths(paths: &mut [PathBuf]) {
@@ -68,7 +48,7 @@ pub(crate) fn discover_sibling_volumes(first_path: &Path) -> Vec<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let Some(first_key) = volume_name_key(first) else {
+    let Some(first_key) = volume_name_key(first).or_else(|| sfx_volume_name_key(first)) else {
         return vec![first_path.to_path_buf()];
     };
     let Ok(entries) = fs::read_dir(parent) else {
@@ -81,11 +61,80 @@ pub(crate) fn discover_sibling_volumes(first_path: &Path) -> Vec<PathBuf> {
             paths.push(path);
         }
     }
-    if paths.is_empty() {
+    // A self-extracting first volume names the set without matching the scan.
+    if paths.is_empty() || volume_sort_key(first).is_none() {
         paths.push(first_path.to_path_buf());
     }
     sort_volume_paths(&mut paths);
+    // Only a set that reaches .r99 goes on to .s00, so a stray .s01 or a
+    // split zip's .z01 beside a short set is not one of its volumes.
+    let mut previous = None;
+    paths.retain(|path| {
+        let index = path
+            .extension()
+            .and_then(|extension| old_style_index(extension.as_encoded_bytes()));
+        match index {
+            Some(index) if index > 100 && previous != Some(index - 1) => false,
+            Some(index) => {
+                previous = Some(index);
+                true
+            }
+            None => true,
+        }
+    });
     paths
+}
+
+/// Splits sorted volume paths into runs whose names number on without a
+/// break, with the first and last name missing at each break.
+pub(crate) fn split_at_gaps(paths: &[PathBuf]) -> (Vec<Range<usize>>, Vec<(PathBuf, PathBuf)>) {
+    let mut runs = Vec::new();
+    let mut gaps = Vec::new();
+    let mut start = 0;
+    for index in 1..paths.len() {
+        if let Some(gap) = missing_between(&paths[index - 1], &paths[index]) {
+            runs.push(start..index);
+            gaps.push(gap);
+            start = index;
+        }
+    }
+    if !paths.is_empty() {
+        runs.push(start..paths.len());
+    }
+    (runs, gaps)
+}
+
+fn missing_between(before: &Path, after: &Path) -> Option<(PathBuf, PathBuf)> {
+    if volume_name_key(before)? != volume_name_key(after)? {
+        return None;
+    }
+    let first = volume_sort_key(before)?.checked_add(1)?;
+    let last = volume_sort_key(after)?.checked_sub(1)?;
+    if first > last {
+        return None;
+    }
+    let name = |index| match rars::volume_name::part_width(before) {
+        Some(width) => rars::volume_name::part_style(before, index, width),
+        None => rars::volume_name::old_style(before, index),
+    };
+    Some((name(first)?, name(last)?))
+}
+
+/// The set key of a self-extracting first volume: `name.partN.exe` or `name.exe` (or `.sfx`).
+fn sfx_volume_name_key(path: &Path) -> Option<Vec<u8>> {
+    let name = rars::filename::native_bytes(path.file_name()?).ok()?;
+    let (stem, extension) = name.split_at(name.len().checked_sub(4)?);
+    if !rars::volume_name::is_sfx_extension(extension) {
+        return None;
+    }
+    let lower = stem.to_ascii_lowercase();
+    if let Some(pos) = lower.windows(5).rposition(|s| s == b".part") {
+        let digits = &lower[pos + 5..];
+        if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+            return Some([b"part:".as_slice(), &stem[..pos]].concat());
+        }
+    }
+    Some([b"old:".as_slice(), stem].concat())
 }
 
 fn volume_name_key(path: &Path) -> Option<Vec<u8>> {
@@ -101,8 +150,8 @@ fn volume_name_key(path: &Path) -> Option<Vec<u8>> {
     }
     if lower.ends_with(b".rar")
         || (lower.len() >= 4
-            && lower[lower.len() - 4..lower.len() - 2] == *b".r"
-            && lower[lower.len() - 2..].iter().all(u8::is_ascii_digit))
+            && lower[lower.len() - 4] == b'.'
+            && old_style_index(&lower[lower.len() - 3..]).is_some())
     {
         return Some([b"old:".as_slice(), &name[..name.len() - 4]].concat());
     }
@@ -124,11 +173,7 @@ fn volume_sort_key(path: &Path) -> Option<usize> {
     if lower.ends_with(b".rar") {
         return Some(0);
     }
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if ext.len() == 3 && ext.starts_with('r') {
-        return ext[1..].parse::<usize>().ok().map(|index| index + 1);
-    }
-    None
+    old_style_index(path.extension()?.as_encoded_bytes())
 }
 
 pub(crate) fn path_has_extension(path: &Path, extension: &str) -> bool {
@@ -215,10 +260,27 @@ mod tests {
             volume_part_path(first, 100).unwrap(),
             Path::new("dir/set.r99")
         );
-        assert!(volume_part_path(first, 101).is_err());
+        assert_eq!(
+            volume_part_path(first, 101).unwrap(),
+            Path::new("dir/set.s00")
+        );
+        assert!(volume_part_path(first, 901).is_err());
+        // The letter follows the first extension's, as RAR 3.93 -vn names them.
         for (input, expected) in [
-            ("set.RAR", "set.part01.rar"),
-            ("set.PART009.RAR", "set.part01.rar"),
+            ("set.RAR", "set.R00"),
+            ("set.Rar", "set.R00"),
+            ("set.rAR", "set.r00"),
+            ("set", "set.r00"),
+        ] {
+            assert_eq!(
+                volume_part_path(Path::new(input), 1).unwrap(),
+                Path::new(expected)
+            );
+        }
+        for (input, expected) in [
+            ("set.RAR", "set.part01.RAR"),
+            ("set.Rar", "set.part01.Rar"),
+            ("set.PART009.RAR", "set.part01.RAR"),
             ("set.part.rar", "set.part.part01.rar"),
             ("set.partx.rar", "set.partx.part01.rar"),
             ("set", "set.part01.rar"),
@@ -242,6 +304,9 @@ mod tests {
         for (name, expected) in [
             ("set.rar", Some(0)),
             ("set.R99", Some(100)),
+            ("set.s00", Some(101)),
+            ("set.Z99", Some(900)),
+            ("set.q00", None),
             ("set.part2.rar", Some(1)),
             ("set.part0.rar", None),
             ("set.part.rar", None),
@@ -269,6 +334,103 @@ mod tests {
         assert_eq!(
             paths,
             ["set.part1.rar", "set.part2.rar", "set.part10.rar"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn gaps_in_volume_numbers_split_the_set_and_name_the_missing_volumes() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let (runs, gaps) = split_at_gaps(&paths(&["d/data.r02", "d/data.r09"]));
+        assert_eq!(runs, [0..1, 1..2]);
+        assert_eq!(
+            gaps,
+            [(PathBuf::from("d/data.r03"), PathBuf::from("d/data.r08"))]
+        );
+        let (runs, gaps) = split_at_gaps(&paths(&["SET.RAR", "SET.R00", "SET.R02", "SET.R03"]));
+        assert_eq!(runs, [0..2, 2..4]);
+        assert_eq!(gaps, [(PathBuf::from("SET.R01"), PathBuf::from("SET.R01"))]);
+        let (runs, gaps) = split_at_gaps(&paths(&["set.part01.rar", "set.part04.rar"]));
+        assert_eq!(runs, [0..1, 1..2]);
+        assert_eq!(
+            gaps,
+            [(
+                PathBuf::from("set.part02.rar"),
+                PathBuf::from("set.part03.rar")
+            )]
+        );
+        // Unnumbered or unrelated names, and a complete set, stay one run.
+        for names in [
+            &["set.rar", "set.r00", "set.r01"][..],
+            &["a.rar", "b.rar"],
+            &["one.rar", "two.r05"],
+            &["lone.rar"],
+        ] {
+            let (runs, gaps) = split_at_gaps(&paths(names));
+            assert_eq!(runs.len(), 1, "{names:?}");
+            assert_eq!(runs[0], 0..names.len(), "{names:?}");
+            assert_eq!(gaps, [], "{names:?}");
+        }
+        assert_eq!(split_at_gaps(&[]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn discovery_starts_from_a_self_extracting_first_volume() {
+        let dir = crate::scratch::case("volume-discovery-sfx");
+        for name in [
+            "set.part1.sfx",
+            "set.part2.rar",
+            "set.part3.rar",
+            "old.exe",
+            "old.r00",
+            "old.r01",
+            "OLD.EXE",
+            "other.part2.rar",
+        ] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(
+            discover_sibling_volumes(&dir.join("set.part1.sfx")),
+            ["set.part1.sfx", "set.part2.rar", "set.part3.rar"].map(|name| dir.join(name))
+        );
+        assert_eq!(
+            discover_sibling_volumes(&dir.join("old.exe")),
+            ["old.exe", "old.r00", "old.r01"].map(|name| dir.join(name))
+        );
+        let lone = dir.join("lone.exe");
+        assert_eq!(discover_sibling_volumes(&lone), vec![lone]);
+    }
+
+    #[test]
+    fn old_style_indices_read_back_the_names_volume_part_path_gives() {
+        for (extension, expected) in [
+            (&b"r00"[..], Some(1)),
+            (b"R99", Some(100)),
+            (b"s00", Some(101)),
+            (b"z99", Some(900)),
+            (b"q99", None),
+            (b"r1x", None),
+            (b"r100", None),
+            (b"rar", None),
+        ] {
+            assert_eq!(old_style_index(extension), expected, "{extension:?}");
+        }
+    }
+
+    #[test]
+    fn discovery_takes_letters_past_r_only_when_the_set_reaches_them() {
+        let dir = crate::scratch::case("volume-discovery-rolled-letters");
+        let mut long = vec![dir.join("long.rar")];
+        long.extend((1..=102).map(|index| volume_part_path(&dir.join("long.rar"), index).unwrap()));
+        for path in &long {
+            fs::write(path, []).unwrap();
+        }
+        for name in ["short.rar", "short.r00", "short.s01", "short.z01"] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert_eq!(discover_sibling_volumes(&dir.join("long.rar")), long);
+        assert_eq!(
+            discover_sibling_volumes(&dir.join("short.rar")),
+            vec![dir.join("short.rar"), dir.join("short.r00")]
         );
     }
 

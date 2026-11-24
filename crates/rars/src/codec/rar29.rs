@@ -1,9 +1,13 @@
 #[cfg(feature = "write")]
 mod encoder;
+#[cfg(all(test, feature = "write"))]
+pub(crate) use encoder::{encode_member_with_custom_filters, COUNTDOWN_VM_PROGRAM};
 #[cfg(feature = "write")]
 pub(crate) use encoder::{
-    filtered_members, unpack29_encode_literals_with_options_and_progress,
-    unpack29_encode_ppmd_with_progress, MAX_VM_DELTA_FILTER_BLOCK_SIZE,
+    filtered_members, member_encode_workspace, named_filter_segments, order0_entropy,
+    ppmd_search_workspace, unpack29_encode_literals_with_options_and_progress,
+    unpack29_encode_ppmd_with_progress, PpmdModelSize, MAX_VM_DELTA_FILTER_BLOCK_SIZE,
+    OPTIMAL_PARSE_WORKSPACE, PPMD_MODEL_BYTES,
 };
 #[cfg(feature = "write")]
 pub use encoder::{
@@ -23,10 +27,12 @@ use standard_filters::{apply_standard_filter_with_allowance, identify_standard_f
 use super::filters::DeltaErrorMessages;
 #[cfg(all(test, feature = "write"))]
 use super::filters::MAX_DELTA_CHANNELS;
-use super::ppmd::{PpmdByteReader, PpmdState};
+use super::packed_window::DRAINED;
+use super::ppmd::{Ppmd7, PpmdByteReader};
 use super::rarvm;
 use super::workspace::{Allowance, Budget, Buffer};
-use super::{Error, Result};
+use super::{Error, Result, RAR29_ENDED_EARLY};
+use crate::read_control::Rar3VmPrograms;
 use std::io::{Read, Write};
 
 const MAIN_COUNT: usize = 299;
@@ -36,9 +42,15 @@ const LENGTH_COUNT: usize = 28;
 const LEVEL_COUNT: usize = 20;
 const TABLE_COUNT: usize = MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT + LENGTH_COUNT;
 const MAX_HISTORY: usize = 4 * 1024 * 1024;
-// Matches up to this long are copied byte by byte (see `copy_match`).
+// Matches up to this long are copied without a call to `memcpy` (see
+// `copy_match`).
 const SHORT_MATCH: usize = 64;
+// Matches at least this far back are copied in blocks of this width.
+const COPY_WIDTH: usize = 16;
 const STREAM_CHUNK: usize = 1024 * 1024;
+// The most history a streamed member holds: the window, up to a quarter
+// window not yet trimmed, and the chunk being decoded.
+const STREAM_HISTORY: usize = MAX_HISTORY + MAX_HISTORY / 4 + STREAM_CHUNK;
 // RARVM's standard AUDIO filter reserves an eight-bit-ish compatibility
 // range wider than WinRAR's usual 1..=4 channel choices. UnRAR accepts up to
 // 128; keep this distinct from DELTA's 1024-channel ceiling.
@@ -47,8 +59,11 @@ const MAX_VM_GLOBAL_DATA: usize = 0x2000;
 const VM_SYSTEM_GLOBAL_SIZE: usize = 64;
 const MAX_VM_USER_GLOBAL_DATA: usize = MAX_VM_GLOBAL_DATA - VM_SYSTEM_GLOBAL_SIZE;
 const MAX_VM_CODE_SIZE: usize = 64 * 1024;
-const MAX_VM_PROGRAMS: usize = 8192;
-const MAX_VM_FILTERS: usize = 8192;
+// As many as unrar takes: it refuses the 8,194th program or queued filter.
+const MAX_VM_PROGRAMS: usize = 8193;
+const MAX_VM_FILTERS: usize = 8193;
+// A filter holds output until its block is decoded; a block larger than RARVM memory cannot be filtered.
+const MAX_VM_BLOCK_SIZE: usize = rarvm::MEMORY_SIZE;
 
 const LENGTH_BASES: [usize; LENGTH_COUNT] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128,
@@ -115,7 +130,6 @@ fn rar29_delta_messages() -> DeltaErrorMessages {
     DeltaErrorMessages {
         invalid_channels: "RAR 2.9 DELTA filter channel count is invalid",
         zero_channels: "RAR 2.9 DELTA filter has zero channels",
-        truncated_source: "RAR 2.9 DELTA filter source is truncated",
     }
 }
 
@@ -143,6 +157,15 @@ impl Unpack29 {
     }
     pub fn reset_non_solid(&mut self) {
         self.state.reset_non_solid();
+    }
+    /// Run filter programs other than the six standard ones. Off by default;
+    /// see [`crate::ArchiveReadOptions::allow_rar3_vm_programs`].
+    pub fn allow_vm_programs(&mut self, allow: bool) {
+        self.read_control.set_rar3_vm_programs(if allow {
+            Rar3VmPrograms::Run
+        } else {
+            Rar3VmPrograms::Refuse
+        });
     }
     pub fn decode_member(&mut self, input: &[u8], output_size: usize) -> Result<Vec<u8>> {
         self.state.read_control = self.read_control.clone();
@@ -213,7 +236,7 @@ pub(crate) struct Reader29State<B: Budget> {
     pending_match: Option<(usize, usize, bool)>,
     in_lz_block: bool,
     block_mode: BlockMode,
-    ppmd: PpmdState<B>,
+    ppmd: Ppmd7<B>,
     ppmd_esc: u8,
     filters: Buffer<VmFilter<B>, B>,
     programs: Buffer<VmProgram<B>, B>,
@@ -221,6 +244,13 @@ pub(crate) struct Reader29State<B: Budget> {
     base_offset: usize,
     output: Buffer<u8, B>,
     last_block_end: Option<LzBlockEnd>,
+    // Set when the last member's stream went on past its declared size.
+    ran_past: bool,
+    /// What custom filter programs may still run in this member.
+    vm_work: rarvm::VmWork,
+    /// Under salvage, why a custom filter program was skipped in this
+    /// member: the member fails with it once it has decoded the rest.
+    vm_skipped: Option<Error>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +266,47 @@ enum LzBlockEnd {
     NewFileNewTables,
 }
 
+/// Grants custom programs their allowance for `bytes` more filtered bytes,
+/// in this member and in the whole operation, and returns how many
+/// instructions the next run may execute. They are taken from the
+/// operation's budget at once, so members decoding on other threads cannot
+/// spend them too; [`vm_work_spent`] returns what the run did not use.
+fn vm_work_limit(
+    member: &mut rarvm::VmWork,
+    control: &crate::read_control::ReadControl,
+    bytes: usize,
+) -> usize {
+    member.grant(bytes);
+    let member_limit = usize::try_from(member.available())
+        .unwrap_or(usize::MAX)
+        .min(rarvm::MAX_INSTRUCTIONS);
+    control
+        .with_vm_work(|work| {
+            work.grant(bytes);
+            let limit = usize::try_from(work.available())
+                .unwrap_or(usize::MAX)
+                .min(member_limit);
+            work.spend(limit);
+            limit
+        })
+        .unwrap_or(member_limit)
+}
+
+/// Charges a run that was allowed `limit` instructions and executed `used`.
+fn vm_work_spent(
+    member: &mut rarvm::VmWork,
+    control: &crate::read_control::ReadControl,
+    limit: usize,
+    used: usize,
+) {
+    member.spend(used);
+    control.with_vm_work(|work| work.refund(limit - used));
+}
+
+/// A member whose stream goes on past its declared size.
+const LZ_TRAILING: Error = Error::InvalidData("RAR 2.9 LZ member has trailing data");
+const PPMD_TRAILING: Error = Error::InvalidData("RAR 2.9 PPMd member has trailing data");
+
 fn require_ppmd_symbol(symbol: Option<u8>) -> Result<u8> {
     symbol.ok_or(Error::InvalidData("RAR 2.9 PPMd model is corrupt"))
 }
@@ -247,6 +318,13 @@ struct VmFilter<B: Budget = Allowance> {
     size: usize,
     regs: [u32; 7],
     global_data: Buffer<u8, B>,
+}
+
+impl<B: Budget> VmFilter<B> {
+    /// Saturates so a block near the top of a 32-bit address space never wraps into range.
+    fn end(&self) -> usize {
+        self.start.saturating_add(self.size)
+    }
 }
 
 #[derive(Debug)]
@@ -294,7 +372,7 @@ impl<B: Budget> Reader29State<B> {
             pending_match: None,
             in_lz_block: false,
             block_mode: BlockMode::Lz,
-            ppmd: PpmdState::with_allowance(allowance),
+            ppmd: Ppmd7::with_allowance(allowance),
             ppmd_esc: 2,
             filters: Buffer::new(allowance),
             programs: Buffer::new(allowance),
@@ -302,6 +380,9 @@ impl<B: Budget> Reader29State<B> {
             base_offset: 0,
             output: Buffer::new(allowance),
             last_block_end: None,
+            ran_past: false,
+            vm_work: rarvm::VmWork::with_floor(rarvm::VM_WORK_MEMBER_FLOOR),
+            vm_skipped: None,
         }
     }
 
@@ -357,6 +438,9 @@ impl<B: Budget> Reader29State<B> {
             base_offset: self.base_offset,
             output: Buffer::copied(&self.output, &allowance)?,
             last_block_end: self.last_block_end,
+            ran_past: self.ran_past,
+            vm_work: self.vm_work,
+            vm_skipped: self.vm_skipped.clone(),
         })
     }
     pub fn reset_non_solid(&mut self) {
@@ -392,6 +476,7 @@ impl<B: Budget> Reader29State<B> {
         output_size: usize,
         out: &mut impl Write,
     ) -> Result<()> {
+        self.ran_past = false;
         self.read_control.check_codec()?;
         let control = self.read_control.clone();
         let input = &mut control.reader(input);
@@ -424,12 +509,12 @@ impl<B: Budget> Reader29State<B> {
         output_size: usize,
         out: &mut impl Write,
     ) -> Result<()> {
+        self.ran_past = false;
         self.read_control.check_codec()?;
         let control = self.read_control.clone();
         let input = &mut control.reader(input);
-        self.bits = BitReader::with_allowance(&self.output.allowance());
-        self.bits.input.read_to_end(input)?;
-        self.decode_bits_member_to(output_size, out)
+        self.bits = BitReader::streaming(&self.output.allowance());
+        self.decode_bits_member_to(output_size, out, input)
     }
 
     /// Decodes one complete packed member while retaining solid dictionary,
@@ -440,15 +525,28 @@ impl<B: Budget> Reader29State<B> {
         output_size: usize,
         out: &mut impl Write,
     ) -> Result<()> {
+        self.ran_past = false;
         self.read_control.check_codec()?;
         self.bits = BitReader::from_bytes_with_allowance(packed, &self.output.allowance())?;
-        self.decode_bits_member_to(output_size, out)
+        self.decode_bits_member_to(output_size, out, &mut std::io::empty())
     }
-    fn decode_bits_member_to(&mut self, output_size: usize, out: &mut impl Write) -> Result<()> {
+    fn decode_bits_member_to(
+        &mut self,
+        output_size: usize,
+        out: &mut impl Write,
+        src: &mut dyn Read,
+    ) -> Result<()> {
         // `last_block_end` describes control flow within one member. A solid
         // follower legitimately starts after the previous member's new-file
         // marker, so do not mistake that marker for an early end in this one.
         self.last_block_end = None;
+        // Filters never span members, even in a solid stream: one still
+        // pending from the previous member, such as a record written after
+        // its last byte for a range past its end, is dropped here. Programs
+        // stay, because a later record may refer to them by index.
+        self.filters.clear();
+        self.vm_work = rarvm::VmWork::with_floor(rarvm::VM_WORK_MEMBER_FLOOR);
+        self.vm_skipped = None;
         let start = self.current_pos();
         let final_target = start
             .checked_add(output_size)
@@ -460,6 +558,7 @@ impl<B: Budget> Reader29State<B> {
         // flush). When output_size is zero, decode_until skips its loop body
         // and never reads tables, so do the init here so finish_member can
         // observe the block end.
+        self.bits.top_up(src)?;
         if final_target == start && !self.in_lz_block && !self.bits.input.is_empty() {
             self.read_tables().map_err(|error| match error {
                 Error::NeedMoreInput => Error::InvalidData("RAR 2.9 bitstream is truncated"),
@@ -469,10 +568,42 @@ impl<B: Budget> Reader29State<B> {
         }
 
         while flushed < final_target {
-            self.decode_until(target).map_err(|error| match error {
-                Error::NeedMoreInput => Error::InvalidData("RAR 2.9 bitstream is truncated"),
-                error => error,
-            })?;
+            // A member that will fill the window gets its steady size at once,
+            // rather than growing through copies that briefly hold both.
+            let len = self.output.len();
+            let next = target.saturating_sub(self.current_pos());
+            let rest = final_target.saturating_sub(self.current_pos());
+            let total = (len + rest).min(STREAM_HISTORY).max(len + next);
+            self.output.reserve_up_to(total, STREAM_HISTORY)?;
+            if let Err(error) = self.decode_until(target, src) {
+                if error == RAR29_ENDED_EARLY {
+                    // The stream holds no more of this member. Write what it
+                    // did hold, for its CRC to say whether that is the whole
+                    // file and only the declared size is wrong.
+                    let end = self.current_pos();
+                    let safe_end = self.safe_flush_end(flushed, end, final_target)?;
+                    if safe_end > flushed {
+                        self.write_range(flushed, safe_end, start, out)?;
+                    }
+                    // A skipped filter says more than the checksum will.
+                    if let Some(skipped) = self.vm_skipped.take() {
+                        return Err(skipped);
+                    }
+                } else if self.read_control.salvage() {
+                    // Salvage delivers what decoded before the failure,
+                    // short of a filter's block that never completed.
+                    let end = self.current_pos().min(final_target);
+                    if let Ok(safe_end) = self.safe_flush_end(flushed, end, final_target) {
+                        if safe_end > flushed {
+                            self.write_range(flushed, safe_end, start, out)?;
+                        }
+                    }
+                }
+                return Err(match error {
+                    Error::NeedMoreInput => Error::InvalidData("RAR 2.9 bitstream is truncated"),
+                    error => error,
+                });
+            }
 
             let safe_end = self.safe_flush_end(flushed, target, final_target)?;
             if safe_end <= flushed {
@@ -483,8 +614,7 @@ impl<B: Budget> Reader29State<B> {
                 continue;
             }
 
-            let decoded = self.filtered_range_owned(flushed, safe_end, start)?;
-            out.write_all(&decoded).map_err(Error::from)?;
+            self.write_range(flushed, safe_end, start, out)?;
             flushed = safe_end;
             self.trim_history(flushed, self.current_pos());
             target = self
@@ -492,15 +622,79 @@ impl<B: Budget> Reader29State<B> {
                 .saturating_add(STREAM_CHUNK)
                 .min(final_target);
         }
-        self.pending_match = None;
-        self.finish_member().map_err(|error| match error {
-            Error::NeedMoreInput => Error::InvalidData("RAR 2.9 bitstream is truncated"),
-            error => error,
-        })?;
-        Ok(())
+        // A final match's bytes past the declared size go to the window only.
+        self.drain_pending_match(usize::MAX)?;
+        if let Err(error) = self.finish_member(src) {
+            // The stream goes on past the declared size, as it does when
+            // damage earlier in the member made it decode to more bytes than
+            // were packed. The member has failed, but a solid successor
+            // starts from the tables, PPMd model and window at this member's
+            // end marker, so decode on to it.
+            self.ran_past = error == LZ_TRAILING || error == PPMD_TRAILING;
+            self.run_on_to_member_end(src);
+            return Err(match error {
+                Error::NeedMoreInput => Error::InvalidData("RAR 2.9 bitstream is truncated"),
+                error => error,
+            });
+        }
+        self.vm_skipped.take().map_or(Ok(()), Err)
     }
 
-    fn decode_until(&mut self, target: usize) -> Result<()> {
+    /// Whether the last member's stream went on past its declared size: its
+    /// end marker didn't follow its last byte.
+    pub(crate) fn ran_past(&self) -> bool {
+        self.ran_past
+    }
+
+    /// Writes decoded positions `start..end` to `out`, applying the filters
+    /// that lie within them.
+    fn write_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        member_start: usize,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        // Unfiltered output is written straight from the history, without
+        // a copy that would double the chunk's memory.
+        if self
+            .filters
+            .iter()
+            .any(|filter| filter.start >= start && filter.end() <= end)
+        {
+            let decoded = self.filtered_range_owned(start, end, member_start)?;
+            out.write_all(&decoded).map_err(Error::from)
+        } else {
+            out.write_all(self.raw_range(start, end)?)
+                .map_err(Error::from)
+        }
+    }
+
+    /// Decodes into the window only, until the member's end marker or the
+    /// first error. Whatever stops it is not reported: the member has
+    /// already failed.
+    fn run_on_to_member_end(&mut self, src: &mut dyn Read) {
+        loop {
+            let pos = self.current_pos();
+            let target = pos.saturating_add(STREAM_CHUNK);
+            if self
+                .output
+                .reserve_up_to(self.output.len() + STREAM_CHUNK, STREAM_HISTORY)
+                .is_err()
+            {
+                break;
+            }
+            let decoded = self.decode_until(target, src);
+            self.trim_history(self.current_pos(), self.current_pos());
+            if decoded.is_err() || self.current_pos() == pos {
+                break;
+            }
+        }
+        // Nothing of this member may reach the next one's output.
+        let _ = self.drain_pending_match(usize::MAX);
+    }
+
+    fn decode_until(&mut self, target: usize, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
         while self.current_pos() < target {
             poller.check_codec(self.current_pos())?;
@@ -508,21 +702,22 @@ impl<B: Budget> Reader29State<B> {
             if self.current_pos() >= target {
                 break;
             }
+            // Past a new-file marker the bits are padding, or the next
+            // member's, whether or not the marker keeps the tables.
+            if matches!(
+                self.last_block_end,
+                Some(LzBlockEnd::NewFileKeepTables | LzBlockEnd::NewFileNewTables)
+            ) {
+                return Err(RAR29_ENDED_EARLY);
+            }
             if !self.in_lz_block {
-                if matches!(
-                    self.last_block_end,
-                    Some(LzBlockEnd::NewFileKeepTables | LzBlockEnd::NewFileNewTables)
-                ) {
-                    return Err(Error::InvalidData(
-                        "RAR 2.9 member ended before its declared size",
-                    ));
-                }
+                self.bits.top_up(src)?;
                 self.read_tables()?;
                 self.in_lz_block = true;
             }
             match self.block_mode {
-                BlockMode::Lz => self.decode_lz(target)?,
-                BlockMode::Ppmd => self.decode_ppmd(target)?,
+                BlockMode::Lz => self.decode_lz(target, src)?,
+                BlockMode::Ppmd => self.decode_ppmd(target, src)?,
             }
         }
         Ok(())
@@ -627,10 +822,11 @@ impl<B: Budget> Reader29State<B> {
         Ok(lengths)
     }
 
-    fn decode_lz(&mut self, output_size: usize) -> Result<()> {
+    fn decode_lz(&mut self, output_size: usize, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
         while self.current_pos() < output_size {
             poller.check_codec(self.current_pos())?;
+            self.bits.top_up(src)?;
             let symbol = self.main.decode(&mut self.bits)?;
             match symbol {
                 0..=255 => self.output.try_push(symbol as u8)?,
@@ -691,10 +887,11 @@ impl<B: Budget> Reader29State<B> {
         Ok(())
     }
 
-    fn decode_ppmd(&mut self, output_size: usize) -> Result<()> {
+    fn decode_ppmd(&mut self, output_size: usize, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
         while self.current_pos() < output_size {
             poller.check_codec(self.current_pos())?;
+            self.bits.top_up(src)?;
             let symbol = require_ppmd_symbol(self.ppmd.decode_symbol(&mut self.bits)?)?;
             if symbol != self.ppmd_esc {
                 self.output.try_push(symbol)?;
@@ -709,20 +906,16 @@ impl<B: Budget> Reader29State<B> {
                 }
                 1 => self.output.try_push(self.ppmd_esc)?,
                 2 => {
-                    return Err(Error::InvalidData(
-                        "RAR 2.9 member ended before its declared size",
-                    ));
+                    // As at a member's end: the next one starts with a block
+                    // header.
+                    self.in_lz_block = false;
+                    return Err(RAR29_ENDED_EARLY);
                 }
                 3 => {
-                    self.read_vm_code_ppmd()?;
+                    self.read_vm_code_ppmd(src)?;
                 }
                 4 => {
-                    let mut offset = 0usize;
-                    for _ in 0..3 {
-                        offset = (offset << 8) | self.read_ppmd_required_byte()? as usize;
-                    }
-                    offset += 2;
-                    let length = self.read_ppmd_required_byte()? as usize + 32;
+                    let (length, offset) = self.read_ppmd_match()?;
                     self.copy_match(length, offset, output_size)?;
                 }
                 5 => {
@@ -741,13 +934,42 @@ impl<B: Budget> Reader29State<B> {
         require_ppmd_symbol(self.ppmd.decode_symbol(&mut self.bits)?)
     }
 
-    fn finish_ppmd_member(&mut self) -> Result<bool> {
+    /// The length and offset of a PPMd block's long match (escape code 4).
+    fn read_ppmd_match(&mut self) -> Result<(usize, usize)> {
+        let mut offset = 0usize;
+        for _ in 0..3 {
+            offset = (offset << 8) | self.read_ppmd_required_byte()? as usize;
+        }
+        let length = self.read_ppmd_required_byte()? as usize + 32;
+        Ok((length, offset + 2))
+    }
+
+    fn finish_ppmd_member(&mut self, src: &mut dyn Read) -> Result<bool> {
+        // Output past the declared size goes to the window only, so that
+        // the decoder stays in step with the stream (see
+        // `run_on_to_member_end`).
+        const TRAILING: Error = PPMD_TRAILING;
         let symbol = require_ppmd_symbol(self.ppmd.decode_symbol(&mut self.bits)?)?;
         if symbol != self.ppmd_esc {
-            return Err(Error::InvalidData("RAR 2.9 PPMd member has trailing data"));
+            self.output.try_push(symbol)?;
+            return Err(TRAILING);
         }
         let next = require_ppmd_symbol(self.ppmd.decode_symbol(&mut self.bits)?)?;
         match next {
+            1 => {
+                self.output.try_push(self.ppmd_esc)?;
+                Err(TRAILING)
+            }
+            4 => {
+                let (length, offset) = self.read_ppmd_match()?;
+                self.copy_match(length, offset, usize::MAX)?;
+                Err(TRAILING)
+            }
+            5 => {
+                let length = self.read_ppmd_required_byte()? as usize + 4;
+                self.copy_match(length, 1, usize::MAX)?;
+                Err(TRAILING)
+            }
             2 => {
                 self.in_lz_block = false;
                 Ok(true)
@@ -758,15 +980,21 @@ impl<B: Budget> Reader29State<B> {
                 self.in_lz_block = true;
                 Ok(false)
             }
-            _ => Err(Error::InvalidData("RAR 2.9 PPMd member has trailing data")),
+            // As in LZ, a filter record may follow the last byte of output.
+            3 => {
+                self.read_vm_code_ppmd(src)?;
+                Ok(false)
+            }
+            _ => Err(TRAILING),
         }
     }
 
-    fn finish_member(&mut self) -> Result<()> {
+    fn finish_member(&mut self, src: &mut dyn Read) -> Result<()> {
         loop {
+            self.bits.top_up(src)?;
             let finished = match self.block_mode {
-                BlockMode::Lz => self.finish_lz_member()?,
-                BlockMode::Ppmd => self.finish_ppmd_member()?,
+                BlockMode::Lz => self.finish_lz_member(src)?,
+                BlockMode::Ppmd => self.finish_ppmd_member(src)?,
             };
             if finished {
                 return Ok(());
@@ -774,13 +1002,27 @@ impl<B: Budget> Reader29State<B> {
         }
     }
 
-    fn finish_lz_member(&mut self) -> Result<bool> {
-        if !self.in_lz_block {
+    fn finish_lz_member(&mut self, src: &mut dyn Read) -> Result<bool> {
+        // Zero padding is not a symbol: with the output complete, the member
+        // may end in it without an end of block. Writers pad the last byte,
+        // and some add whole zero bytes. They add nothing the CRC would miss.
+        if !self.in_lz_block || self.bits.rest_is_zero_padding(src)? {
             return Ok(true);
         }
+        let symbol_start = self.bits.bit_pos;
         let symbol = self.main.decode(&mut self.bits)?;
+        if symbol == 257 {
+            // A filter record after the last byte of output is legal: it
+            // registers its program, which later members may reuse, and its
+            // filter waits for bytes this member never produces. The member
+            // boundary drops it (see `decode_bits_member_to`).
+            self.read_vm_code()?;
+            return Ok(false);
+        }
         if symbol != 256 {
-            return Err(Error::InvalidData("RAR 2.9 LZ member has trailing data"));
+            // Left unread, for `run_on_to_member_end`.
+            self.bits.bit_pos = symbol_start;
+            return Err(LZ_TRAILING);
         }
         match self.read_end_of_block()? {
             LzBlockEnd::SameFileNewTable => {
@@ -859,7 +1101,7 @@ impl<B: Budget> Reader29State<B> {
         self.parse_vm_code_owned(first_byte, data)
     }
 
-    fn read_vm_code_ppmd(&mut self) -> Result<()> {
+    fn read_vm_code_ppmd(&mut self, src: &mut dyn Read) -> Result<()> {
         let mut poller = self.read_control.poller();
         let first_byte = u32::from(self.read_ppmd_required_byte()?);
         let mut len = (first_byte & 7) + 1;
@@ -870,8 +1112,10 @@ impl<B: Budget> Reader29State<B> {
                 | u32::from(self.read_ppmd_required_byte()?);
         }
         let mut data = Buffer::with_capacity(len as usize, &self.output.allowance())?;
+        // PPMd may spend several packed bytes on each of up to 64 KiB code bytes.
         for _ in 0..len {
             poller.check_codec(data.len())?;
+            self.bits.top_up(src)?;
             data.push_admitted(self.read_ppmd_required_byte()?);
         }
 
@@ -882,6 +1126,7 @@ impl<B: Budget> Reader29State<B> {
         let mut vm = BitReader {
             input: data,
             bit_pos: 0,
+            refill_at: DRAINED,
         };
         let program_index = if first_byte & 0x80 != 0 {
             let value = vm.read_encoded_u32()?;
@@ -904,7 +1149,9 @@ impl<B: Budget> Reader29State<B> {
 
         let mut block_start = vm.read_encoded_u32()? as usize;
         if first_byte & 0x40 != 0 {
-            block_start += 258;
+            block_start = block_start
+                .checked_add(258)
+                .ok_or(Error::InvalidData("RAR 2.9 VM block start overflows"))?;
         }
         block_start = self
             .current_pos()
@@ -918,6 +1165,9 @@ impl<B: Budget> Reader29State<B> {
             .unwrap_or(0);
         if first_byte & 0x20 != 0 {
             block_size = vm.read_encoded_u32()? as usize;
+        }
+        if block_size > MAX_VM_BLOCK_SIZE {
+            return Err(Error::InvalidData("RAR 2.9 VM filter block is too large"));
         }
 
         let mut regs = [0u32; 7];
@@ -950,15 +1200,16 @@ impl<B: Budget> Reader29State<B> {
             for _ in 0..code_size {
                 code.push_admitted(vm.read_bits(8)? as u8);
             }
-            let kind = identify_standard_filter(&code)
-                .map(VmProgramKind::Standard)
-                .map_or_else(
-                    || {
-                        rarvm::OwnedProgram::parse(&code, &self.output.allowance())
-                            .map(VmProgramKind::Generic)
-                    },
-                    Ok,
-                )?;
+            let kind = match identify_standard_filter(&code) {
+                Some(filter) => VmProgramKind::Standard(filter),
+                None if self.read_control.rar3_vm_programs() == Rar3VmPrograms::Run => {
+                    VmProgramKind::Generic(rarvm::OwnedProgram::parse(
+                        &code,
+                        &self.output.allowance(),
+                    )?)
+                }
+                None => return Err(Error::Rar3VmProgramRefused),
+            };
             self.programs.try_push(VmProgram {
                 kind,
                 block_size,
@@ -1013,7 +1264,7 @@ impl<B: Budget> Reader29State<B> {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, filter)| {
-                    (filter.start >= start && filter.start + filter.size <= end).then_some(index)
+                    (filter.start >= start && filter.end() <= end).then_some(index)
                 }),
             &self.output.allowance(),
         )?;
@@ -1025,20 +1276,23 @@ impl<B: Budget> Reader29State<B> {
                 .get(filters[index])
                 .ok_or(Error::InvalidData("RAR 2.9 VM filter is missing"))?;
             let filter_start = first.start;
-            let filter_size = first.size;
+            let filter_end = first.end();
             if filter_start < pos {
                 return Err(Error::InvalidData("RAR 2.9 VM filters partially overlap"));
             }
             out.extend_from_slice(self.raw_range(pos, filter_start)?)
                 .map_err(Into::into)?;
             let mut block = Buffer::copied(
-                self.raw_range(filter_start, filter_start + filter_size)?,
+                self.raw_range(filter_start, filter_end)?,
                 &self.output.allowance(),
             )?;
             let file_offset = filter_start
                 .checked_sub(member_start)
                 .ok_or(Error::InvalidData("RAR 2.9 VM filter starts before file"))?
                 as u32;
+            // Custom programs earn their budget from the bytes a chain of
+            // filters covers, once: a chain may restate its range many times.
+            let mut chain_granted = false;
             loop {
                 let (program_index, regs, global_data) = {
                     let filter = self
@@ -1060,23 +1314,63 @@ impl<B: Budget> Reader29State<B> {
                         &self.read_control,
                     )?,
                     VmProgramKind::Generic(generic) => {
+                        let granted = if chain_granted {
+                            0
+                        } else {
+                            filter_end - filter_start
+                        };
+                        chain_granted = true;
+                        let limit = vm_work_limit(&mut self.vm_work, &self.read_control, granted);
                         let globals = if global_data.is_empty() {
                             &program.globals[..]
                         } else {
                             &global_data[..]
                         };
-                        let result = generic.execute_with_control(
-                            rarvm::Invocation {
-                                input: &block,
-                                regs,
-                                global_data: globals,
-                                file_offset: file_offset as u64,
-                                exec_count: program.exec_count,
-                            },
-                            &self.read_control,
-                        )?;
-                        program.globals = result.globals;
-                        block = result.output;
+                        let result = if limit == 0 {
+                            Err(Error::Rar3VmWorkLimitExceeded)
+                        } else {
+                            generic.execute_with_control(
+                                rarvm::Invocation {
+                                    input: &block,
+                                    regs,
+                                    global_data: globals,
+                                    file_offset: file_offset as u64,
+                                    exec_count: program.exec_count,
+                                },
+                                &self.read_control,
+                                limit,
+                            )
+                        };
+                        let used = match &result {
+                            Ok(result) => result.instructions,
+                            Err(error) if *error == rarvm::INSTRUCTION_LIMIT_EXCEEDED => limit,
+                            Err(_) => 0,
+                        };
+                        vm_work_spent(&mut self.vm_work, &self.read_control, limit, used);
+                        match result {
+                            Ok(result) => {
+                                program.globals = result.globals;
+                                block = result.output;
+                            }
+                            Err(error) => {
+                                let error = if error == rarvm::INSTRUCTION_LIMIT_EXCEEDED
+                                    && limit < rarvm::MAX_INSTRUCTIONS
+                                {
+                                    Error::Rar3VmWorkLimitExceeded
+                                } else {
+                                    error
+                                };
+                                let over_limit = error == Error::Rar3VmWorkLimitExceeded
+                                    || error == rarvm::INSTRUCTION_LIMIT_EXCEEDED;
+                                if !(over_limit && self.read_control.salvage()) {
+                                    return Err(error);
+                                }
+                                // Salvage leaves the block as the filter
+                                // found it and decodes on, so the rest of
+                                // the member costs no more than its data.
+                                self.vm_skipped.get_or_insert(error);
+                            }
+                        }
                     }
                 }
                 applied[filters[index]] = true;
@@ -1089,7 +1383,7 @@ impl<B: Budget> Reader29State<B> {
                 }
             }
             out.extend_from_slice(&block).map_err(Into::into)?;
-            pos = filter_start + filter_size;
+            pos = filter_end;
         }
         out.extend_from_slice(self.raw_range(pos, end)?)
             .map_err(Into::into)?;
@@ -1106,10 +1400,7 @@ impl<B: Budget> Reader29State<B> {
         let current = self.current_pos();
         let mut safe_end = end;
         for filter in &self.filters {
-            let filter_end = filter
-                .start
-                .checked_add(filter.size)
-                .ok_or(Error::InvalidData("RAR 2.9 VM filter size overflows"))?;
+            let filter_end = filter.end();
             if filter.start >= safe_end || filter_end <= start {
                 continue;
             }
@@ -1161,11 +1452,31 @@ impl<B: Budget> Reader29State<B> {
                 let start = (self.current_pos() - offset)
                     .checked_sub(self.base_offset)
                     .ok_or(out_of_range)?;
-                if now <= SHORT_MATCH {
+                let at = self.output.len();
+                if offset >= COPY_WIDTH
+                    && now <= SHORT_MATCH
+                    && self.output.capacity() - at >= now.next_multiple_of(COPY_WIDTH)
+                {
+                    // Fixed-width copies into spare capacity, cut back to the
+                    // match: cheaper than a loop or a variable-length memcpy.
+                    // Each reads bytes at least `COPY_WIDTH` back, already
+                    // in place.
+                    let mut from = start;
+                    while self.output.len() < at + now {
+                        let bytes: [u8; COPY_WIDTH] = self.output[from..from + COPY_WIDTH]
+                            .try_into()
+                            .expect("fixed-width slice");
+                        self.output.extend_from_slice(&bytes).map_err(Into::into)?;
+                        from += COPY_WIDTH;
+                    }
+                    self.output.truncate(at + now);
+                } else if offset == 1 {
+                    let byte = self.output[start];
+                    self.output.resize(at + now, byte)?;
+                } else if now <= SHORT_MATCH {
                     // Most matches are a few bytes: room once, then a plain
                     // loop, which also repeats an overlapping run correctly.
                     // A call to `memmove` per match cost more than the copy.
-                    let at = self.output.len();
                     self.output.resize(at + now, 0)?;
                     for i in 0..now {
                         self.output[at + i] = self.output[start + i];
@@ -1215,6 +1526,12 @@ impl<B: Budget> Reader29State<B> {
         self.base_offset + self.output.len()
     }
 
+    /// The most output a member decoded next may declare: what the solid
+    /// stream before it leaves of the position range.
+    pub(crate) fn output_room(&self) -> usize {
+        usize::MAX - self.current_pos()
+    }
+
     fn raw_range(&self, start: usize, end: usize) -> Result<&[u8]> {
         if start < self.base_offset || end < start {
             return Err(Error::InvalidData(
@@ -1247,7 +1564,7 @@ impl<B: Budget> Reader29State<B> {
         self.output.discard_prefix(drain);
         self.base_offset = keep_from;
         self.filters
-            .retain(|filter| filter.start + filter.size > self.base_offset);
+            .retain(|filter| filter.end() > self.base_offset);
     }
 }
 
@@ -1319,6 +1636,8 @@ impl<B: Budget> Huffman<B> {
     }
     /// Decodes from a 15-bit peek, with the results of reading bit by bit;
     /// see the RAR 5 decoder's `HuffmanState::decode`.
+    // Always inlined: it runs once per symbol, and as a call it cost 7%.
+    #[inline(always)]
     fn decode(&self, bits: &mut BitReader<B>) -> Result<usize> {
         let (peek, available) = bits.peek15();
         let (symbol, len) = self.state.decode_peeked_checked(
@@ -1347,6 +1666,8 @@ fn validate_huffman_counts(count: &[u16; 16]) -> Result<()> {
 struct BitReader<B: Budget = Allowance> {
     input: Buffer<u8, B>,
     bit_pos: usize,
+    // Bit position to refill the window at; `usize::MAX` once the source is drained.
+    refill_at: usize,
 }
 
 impl<B: Budget> BitReader<B> {
@@ -1354,6 +1675,14 @@ impl<B: Budget> BitReader<B> {
         Self {
             input: Buffer::new(allowance),
             bit_pos: 0,
+            refill_at: DRAINED,
+        }
+    }
+
+    fn streaming(allowance: &B) -> Self {
+        Self {
+            refill_at: 0,
+            ..Self::with_allowance(allowance)
         }
     }
 
@@ -1361,13 +1690,29 @@ impl<B: Budget> BitReader<B> {
         Ok(Self {
             input: Buffer::copied(input, allowance)?,
             bit_pos: 0,
+            refill_at: DRAINED,
         })
     }
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             input: Buffer::copied(&self.input, &self.input.allowance())?,
             bit_pos: self.bit_pos,
+            refill_at: self.refill_at,
         })
+    }
+
+    #[inline]
+    fn top_up(&mut self, src: &mut dyn Read) -> Result<()> {
+        if self.bit_pos < self.refill_at {
+            return Ok(());
+        }
+        self.refill(src)
+    }
+
+    #[cold]
+    fn refill(&mut self, src: &mut dyn Read) -> Result<()> {
+        self.refill_at = super::packed_window::refill(&mut self.input, &mut self.bit_pos, src)?;
+        Ok(())
     }
 
     #[cfg(all(test, feature = "write"))]
@@ -1389,6 +1734,28 @@ impl<B: Budget> BitReader<B> {
         self.bit_pos -= bytes * 8;
     }
 
+    /// Whether all that is left of the packed data is zero bits. Reads on
+    /// through the source only while the window holds nothing but zeros. A
+    /// `false` after a refill has consumed those zeros (at least the 128 KiB
+    /// low-water mark of them, longer than any symbol), so what follows is
+    /// trailing data either way and the member CRC still decides.
+    fn rest_is_zero_padding(&mut self, src: &mut dyn Read) -> Result<bool> {
+        loop {
+            let rest = self.input.get(self.bit_pos / 8..).unwrap_or_default();
+            if let Some((&first, tail)) = rest.split_first() {
+                // The bits of the current byte not yet read.
+                if first << (self.bit_pos % 8) != 0 || tail.iter().any(|&byte| byte != 0) {
+                    return Ok(false);
+                }
+            }
+            if self.refill_at == DRAINED {
+                return Ok(true);
+            }
+            self.bit_pos = self.input.len() * 8;
+            self.refill(src)?;
+        }
+    }
+
     fn align_byte(&mut self) {
         self.bit_pos = (self.bit_pos + 7) & !7;
     }
@@ -1401,12 +1768,14 @@ impl<B: Budget> BitReader<B> {
         self.read_bits(1).map(|value| value as u8)
     }
 
+    #[inline]
     fn read_bits(&mut self, count: u8) -> Result<u32> {
         let value = self.peek_bits(count)?;
         self.bit_pos += count as usize;
         Ok(value)
     }
 
+    #[inline]
     fn peek_bits(&self, count: u8) -> Result<u32> {
         if count > 24 {
             return Err(Error::InvalidData("RAR 2.9 bit read is too wide"));
@@ -1414,10 +1783,14 @@ impl<B: Budget> BitReader<B> {
         if count == 0 {
             return Ok(0);
         }
-        // The at most four bytes the bits span, read at once and shifted
-        // into place.
         let byte_pos = self.bit_pos / 8;
         let bit_offset = self.bit_pos % 8;
+        // At most 24 bits from a bit offset below 8 lie in one 32-bit word.
+        if let Some(bytes) = self.word_at(byte_pos) {
+            return Ok((u32::from_be_bytes(bytes) << bit_offset) >> (32 - u32::from(count)));
+        }
+        // Near the end of the input: the at most four bytes the bits span,
+        // read at once and shifted into place.
         let needed = (bit_offset + usize::from(count)).div_ceil(8);
         let bytes = self
             .input
@@ -1430,10 +1803,26 @@ impl<B: Budget> BitReader<B> {
 
     /// The next 15 bits, most significant first, with zeros past the end of
     /// the input, and how many of them are real (at most 15).
-    #[inline]
+    #[inline(always)]
     fn peek15(&self) -> (u32, usize) {
         let byte_pos = self.bit_pos / 8;
         let bit_offset = self.bit_pos % 8;
+        if let Some(bytes) = self.word_at(byte_pos) {
+            return ((u32::from_be_bytes(bytes) << bit_offset) >> 17, 15);
+        }
+        self.peek15_near_end(byte_pos, bit_offset)
+    }
+
+    #[inline(always)]
+    fn word_at(&self, byte_pos: usize) -> Option<[u8; 4]> {
+        self.input
+            .get(byte_pos..)
+            .and_then(|rest| rest.first_chunk::<4>())
+            .copied()
+    }
+
+    #[cold]
+    fn peek15_near_end(&self, byte_pos: usize, bit_offset: usize) -> (u32, usize) {
         let rest = self.input.get(byte_pos..).unwrap_or_default();
         let word = match rest {
             [a, b, c, ..] => u32::from_be_bytes([0, *a, *b, *c]),

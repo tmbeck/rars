@@ -117,12 +117,16 @@ impl WriteProgress for Stop {
     }
 }
 
+/// The payload is just over the 64 KiB a stored member is copied in, so a
+/// stored write still reports progress, and can be cancelled, with part of
+/// the member done. Anything larger only gives the compressors more to do
+/// before the same cancellation points.
 fn builder(format: ArchiveVersion, store: bool) -> Builder {
     let mut builder = Builder::new(format).store(store);
     builder
         .add_bytes(
             b"payload".to_vec(),
-            b"legacy cancellation\n".repeat(8000),
+            b"legacy cancellation\n".repeat(3300),
             None,
             None,
         )
@@ -210,7 +214,7 @@ fn cancellation_after_a_volume_does_not_return_a_partial_set() {
         for store in [false, true] {
             let stop = StopVolume(AtomicBool::new(false));
             let result = builder(format, store)
-                .volume_size(Some(64))
+                .volume_size(Some(512))
                 .build_volumes(Some(&stop));
             assert_eq!(
                 result.unwrap_err().kind(),
@@ -269,12 +273,12 @@ fn compressed_legacy_volume_can_cancel_at_final_progress() {
     impl WriteProgress for StopAfterLastVolume {
         fn report(&self, event: WriteProgressEvent<'_>) {
             if let WriteProgressEvent::VolumeFinished {
-                volume_number,
+                volume_index,
                 total_volumes: Some(total_volumes),
                 ..
             } = event
             {
-                if volume_number == total_volumes {
+                if volume_index + 1 == total_volumes {
                     self.final_volume.store(true, Ordering::Relaxed);
                 }
             }

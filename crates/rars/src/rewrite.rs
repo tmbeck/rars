@@ -7,9 +7,34 @@ impl Archive {
     /// Decodes comments in member order with one metadata traversal. Like
     /// `member_comment_at`, this does not retain resource limits from parsing.
     pub fn member_comments(&self, password: Option<&[u8]>) -> crate::Result<Vec<Option<Vec<u8>>>> {
+        self.member_comments_with_options(crate::ArchiveReadOptions::with_optional_password(
+            password,
+        ))
+    }
+
+    /// [`Self::member_comments`] under per-comment output limits, decoder limits and cancellation.
+    pub fn member_comments_with_options(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> crate::Result<Vec<Option<Vec<u8>>>> {
+        options.check_cancelled()?;
         match self {
-            Archive::Rar13(a) => a.entries.iter().map(|entry| entry.file_comment()).collect(),
-            Archive::Rar15To40(a) => a.files().map(|file| file.file_comment()).collect(),
+            Archive::Rar13(a) => a
+                .entries
+                .iter()
+                .map(|entry| {
+                    let comment = entry.file_comment()?;
+                    if let Some(comment) = &comment {
+                        crate::output_limit::OutputBudget::new(options)
+                            .check(comment.len() as u64, b"CMT")?;
+                    }
+                    Ok(comment)
+                })
+                .collect(),
+            Archive::Rar15To40(a) => a
+                .files()
+                .map(|file| file.file_comment_with_options(options))
+                .collect(),
             Archive::Rar50Plus(a) => {
                 let mut comments: Vec<Option<&crate::rar50::FileHeader>> = Vec::new();
                 for block in &a.blocks {
@@ -30,11 +55,14 @@ impl Archive {
                 comments
                     .into_iter()
                     .map(|comment| {
+                        options.check_cancelled()?;
                         comment
                             .map(|service| {
-                                let mut data = Vec::new();
-                                service.write_to(a, password, &mut data)?;
-                                Ok(data)
+                                service.decoded_comment_with_options(
+                                    a,
+                                    options,
+                                    crate::rar50::CommentChecksum::Verify,
+                                )
                             })
                             .transpose()
                     })
@@ -52,17 +80,37 @@ impl Archive {
         index: usize,
         password: Option<&[u8]>,
     ) -> crate::Result<Option<Vec<u8>>> {
+        self.member_comment_at_with_options(
+            index,
+            crate::ArchiveReadOptions::with_optional_password(password),
+        )
+    }
+
+    /// [`Self::member_comment_at`] under per-call output limits, decoder limits and cancellation.
+    pub fn member_comment_at_with_options(
+        &self,
+        index: usize,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        options.check_cancelled()?;
         match self {
-            Archive::Rar13(a) => a
-                .entries
-                .get(index)
-                .ok_or(crate::Error::EntryNotFound)?
-                .file_comment(),
+            Archive::Rar13(a) => {
+                let comment = a
+                    .entries
+                    .get(index)
+                    .ok_or(crate::Error::EntryNotFound)?
+                    .file_comment()?;
+                if let Some(comment) = &comment {
+                    crate::output_limit::OutputBudget::new(options)
+                        .check(comment.len() as u64, b"CMT")?;
+                }
+                Ok(comment)
+            }
             Archive::Rar15To40(a) => a
                 .files()
                 .nth(index)
                 .ok_or(crate::Error::EntryNotFound)?
-                .file_comment(),
+                .file_comment_with_options(options),
             Archive::Rar50Plus(a) => {
                 let mut current = None;
                 let mut next = 0;
@@ -96,9 +144,11 @@ impl Archive {
                 }
                 comment
                     .map(|service| {
-                        let mut data = Vec::new();
-                        service.write_to(a, password, &mut data)?;
-                        Ok(data)
+                        service.decoded_comment_with_options(
+                            a,
+                            options,
+                            crate::rar50::CommentChecksum::Verify,
+                        )
                     })
                     .transpose()
             }
@@ -112,6 +162,19 @@ impl Archive {
         index: usize,
         password: Option<&[u8]>,
     ) -> crate::Result<Option<Vec<u8>>> {
+        self.legacy_symlink_target_at_with_options(
+            index,
+            crate::ArchiveReadOptions::with_optional_password(password),
+        )
+    }
+
+    /// [`Self::legacy_symlink_target_at`] under per-call output limits, decoder limits and cancellation.
+    pub fn legacy_symlink_target_at_with_options(
+        &self,
+        index: usize,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> crate::Result<Option<Vec<u8>>> {
+        options.check_cancelled()?;
         let member = self
             .members()
             .nth(index)
@@ -120,7 +183,7 @@ impl Archive {
             return Ok(None);
         }
         let target = self
-            .read_member_at(index, password)?
+            .read_member_at_with_options(index, options)?
             .ok_or(crate::Error::EntryNotFound)?;
         crate::extraction_links::validate_legacy_target(&target, &member.meta.name)?;
         Ok(Some(target))
@@ -140,7 +203,17 @@ impl Archive {
         &self,
         password: Option<&[u8]>,
     ) -> crate::Result<Vec<Option<Vec<u8>>>> {
-        use crate::{ArchiveReadOptions, Error, ExtractionDecision, SharedBuffer};
+        self.legacy_symlink_targets_with_options(crate::ArchiveReadOptions::with_optional_password(
+            password,
+        ))
+    }
+
+    /// [`Self::legacy_symlink_targets`] under per-call output limits, decoder limits and cancellation.
+    pub fn legacy_symlink_targets_with_options(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+    ) -> crate::Result<Vec<Option<Vec<u8>>>> {
+        use crate::{Error, ExtractionDecision, SharedBuffer};
         use std::sync::{Arc, Mutex};
 
         let Archive::Rar15To40(legacy) = self else {
@@ -156,27 +229,24 @@ impl Archive {
         let mut targets: Vec<Option<SharedBuffer>> = (0..members.len()).map(|_| None).collect();
         let solid = legacy.main.is_solid();
         let mut index = 0;
-        self.extract_with_control(
-            ArchiveReadOptions::with_optional_password(password),
-            |member| {
-                let current = index;
-                index += 1;
-                if current > last {
-                    return Ok(ExtractionDecision::Stop);
-                }
-                // Finding a legacy link above confines this traversal to
-                // RAR1.5–4, whose member metadata has no redirection flag.
-                if member.is_legacy_unix_symlink() {
-                    let bytes = Arc::new(Mutex::new(Some(Vec::new())));
-                    targets[current] = Some(SharedBuffer(bytes.clone()));
-                    Ok(ExtractionDecision::Extract(Box::new(SharedBuffer(bytes))))
-                } else if solid && !member.meta.is_directory {
-                    Ok(ExtractionDecision::Extract(Box::new(std::io::sink())))
-                } else {
-                    Ok(ExtractionDecision::Skip)
-                }
-            },
-        )?;
+        self.extract_with_control(options, |member| {
+            let current = index;
+            index += 1;
+            if current > last {
+                return Ok(ExtractionDecision::Stop);
+            }
+            // Finding a legacy link above confines this traversal to
+            // RAR1.5–4, whose member metadata has no redirection flag.
+            if member.is_legacy_unix_symlink() {
+                let bytes = Arc::new(Mutex::new(Some(Vec::new())));
+                targets[current] = Some(SharedBuffer(bytes.clone()));
+                Ok(ExtractionDecision::Extract(Box::new(SharedBuffer(bytes))))
+            } else if solid && !member.meta.is_directory {
+                Ok(ExtractionDecision::Extract(Box::new(std::io::sink())))
+            } else {
+                Ok(ExtractionDecision::Skip)
+            }
+        })?;
         targets
             .into_iter()
             .zip(members)
@@ -246,12 +316,12 @@ impl Archive {
                     )
                     .solid(archive.main.is_solid())
                     // Preflight accepts one producer and at most one CMT record.
+                    // Rar29 encrypts its comment with the headers rather than by a password of its own.
                     .archive_comment_password(
-                        archive
-                            .new_subs()
-                            .any(|sub| sub.file.is_encrypted())
-                            .then(|| password.clone())
-                            .flatten(),
+                        (version != crate::ArchiveVersion::Rar29
+                            && archive.new_subs().any(|sub| sub.file.is_encrypted()))
+                        .then(|| password.clone())
+                        .flatten(),
                     )
                     .password(password)
                     .header_encryption(archive.main.has_encrypted_headers())
@@ -318,10 +388,13 @@ impl Archive {
                     }
                     _ => None,
                 });
+                // Keep the checksum the members were written with.
+                let blake2sp = archive.files().any(|file| file.hash.is_some());
                 crate::Builder::new(version)
                     .compression_level(Some(3))
                     .rar50_dictionary_size(rar7_dictionary_size)
                     .solid(archive.main.is_solid())
+                    .blake2sp(blake2sp)
                     .password(password.clone())
                     .header_encryption(archive.main.encrypted_headers)
                     .archive_comment_password(if archive_comment_encrypted {
@@ -592,17 +665,6 @@ impl crate::ArchiveMember {
             && self.meta.attr_source() == AttrSource::Unix
             && self.meta.file_attr & !0o7777 == 0o120000
             && !self.meta.is_directory
-    }
-
-    /// Complete supported file times. Legacy DOS fields use the established local-zone policy.
-    pub fn file_times(&self) -> crate::Result<Option<crate::FileTimes>> {
-        match &self.detail {
-            crate::ArchiveMemberDetail::Rar50Plus { file_times, .. } => Ok(*file_times),
-            crate::ArchiveMemberDetail::Rar15To40 { extended_times, .. } => {
-                crate::FileTimes::legacy(extended_times, self.meta.file_time)
-            }
-            _ => Ok(None),
-        }
     }
 
     /// A redirection whose known kind and header metadata can be retained.

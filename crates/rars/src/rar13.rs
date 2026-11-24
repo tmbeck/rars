@@ -2,20 +2,24 @@
 
 #[cfg(feature = "write")]
 mod producer;
+mod volumes;
 #[cfg(feature = "write")]
 pub(crate) mod write;
 #[cfg(feature = "write")]
+pub use crate::volume_sink::{CollectedVolumes, VolumeOutput, VolumeSink};
+#[cfg(feature = "write")]
 pub(crate) use write::{
-    write_archive_with_sources, write_stored_volumes_with_progress, BorrowedFileEntry,
+    seekable_output, stream_output, write_archive_with_sources, write_volumes_with_source_to,
+    BorrowedFileEntry,
 };
 #[cfg(feature = "write")]
 pub use write::{
     write_compressed_archive, write_compressed_archive_with_comment,
     write_compressed_archive_with_comment_and_progress, write_compressed_volumes,
-    write_compressed_volumes_with_progress, write_stored_archive,
+    write_compressed_volumes_with_progress, write_seekable_archive_to, write_stored_archive,
     write_stored_archive_with_comment, write_stored_volumes, write_streaming_archive_to,
-    EntrySource, FileEntry, MemberCoding, StoredEntry, StreamingEntry, WriterOptions,
-    WriterResources,
+    write_volumes_to, EntrySource, FileEntry, MemberCoding, StoredEntry, StreamingEntry,
+    WriterOptions, WriterResources,
 };
 
 use crate::codec::rar13::Reader15State;
@@ -25,8 +29,9 @@ use crate::detect::{find_archive_start, ArchiveSignature, RAR13_SIGNATURE, SFX_S
 use crate::error::{Error, Result};
 use crate::io_util::{read_exact_at, read_u16, read_u32};
 pub(crate) use crate::source::ArchiveSource;
+use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
-use crate::volume_extract::ChainedReader;
+use crate::volume_extract::VolumeFeed;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::Range;
@@ -43,7 +48,6 @@ const MHD_AV: u8 = 0x20;
 #[cfg(feature = "write")]
 const MHD_ALWAYS_SET: u8 = 0x80;
 const RAR13_AV_PREFIX: &[u8; 6] = b"\x1ai\x6d\x02\xda\xae";
-const COPY_BUFFER_SIZE: usize = 64 * 1024;
 const LHD_SPLIT_BEFORE: u8 = 0x01;
 const LHD_SPLIT_AFTER: u8 = 0x02;
 const LHD_PASSWORD: u8 = 0x04;
@@ -85,6 +89,8 @@ pub struct Entry {
     pub name: Vec<u8>,
     pub extra: Vec<u8>,
     pub packed_range: Range<usize>,
+    /// Set by a salvaging parse on a member the file ends partway through.
+    pub(crate) cut_short: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +100,7 @@ pub struct Archive {
     pub main: MainHeader,
     pub entries: Vec<Entry>,
     source: ArchiveSource,
+    truncation: Option<Truncation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +219,31 @@ fn admit_header(
     budget.admit(size, offset)
 }
 
+/// The member whose header or data the end of the file cuts through, from
+/// the bytes left at its header, `rest`, which starts at file offset `offset`.
+fn cut_member(rest: &[u8], offset: usize) -> Truncation {
+    let name = rest
+        .get(19)
+        .and_then(|&size| rest.get(FILE_HEAD_BASE_SIZE..FILE_HEAD_BASE_SIZE + usize::from(size)))
+        .unwrap_or_default();
+    Truncation::new(
+        offset,
+        TruncatedBlock::Member(c_string(name).to_vec()),
+        true,
+    )
+}
+
+/// Whether a salvaging parse keeps a member the file ends partway through,
+/// to decode as far as it goes: one that isn't split across volumes.
+fn salvages_cut_member(options: &crate::ArchiveReadOptions<'_>, entry: &Entry) -> bool {
+    options.salvage && !entry.is_split_before() && !entry.is_split_after()
+}
+
+/// The bytes before the first NUL.
+fn c_string(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&byte| byte == 0).next().unwrap_or_default()
+}
+
 impl FileHeader {
     fn parse(input: &[u8]) -> Result<(Self, Vec<u8>, Vec<u8>, usize)> {
         if input.len() < FILE_HEAD_BASE_SIZE {
@@ -239,7 +271,8 @@ impl FileHeader {
             return Err(Error::TooShort);
         }
 
-        let name = input[FILE_HEAD_BASE_SIZE..FILE_HEAD_BASE_SIZE + name_size].to_vec();
+        // A C string, as UnRAR reads it: the name ends at its first NUL.
+        let name = c_string(&input[FILE_HEAD_BASE_SIZE..minimum_size]).to_vec();
         let extra = input[minimum_size..head_size as usize].to_vec();
         Ok((
             Self {
@@ -283,6 +316,7 @@ impl<B: Budget> Decoder15<B> {
         input: &mut impl Read,
         output_size: usize,
         solid: bool,
+        input_cut: bool,
         out: &mut impl Write,
     ) -> crate::codec::Result<()> {
         self.read_control.check_codec()?;
@@ -291,6 +325,7 @@ impl<B: Budget> Decoder15<B> {
         }
         let state = self.state.as_mut().expect("decoder initialized above");
         state.read_control = self.read_control.clone();
+        state.input_cut = input_cut;
         state.decode_member_from_reader(input, output_size, solid, out)
     }
 }
@@ -335,8 +370,8 @@ impl Archive {
         options: crate::ArchiveReadOptions<'_>,
     ) -> Result<Self> {
         options.check_cancelled()?;
-        let path = Arc::new(path.as_ref().to_path_buf());
-        let mut file = File::open(path.as_ref())?;
+        let path = path.as_ref();
+        let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         let scan_len = len.min(SFX_SCAN_LIMIT as u64) as usize;
         let mut scan = vec![0; scan_len];
@@ -346,7 +381,7 @@ impl Archive {
         if sig.family != ArchiveFamily::Rar13 {
             return Err(Error::UnsupportedSignature);
         }
-        Self::parse_seekable(file, len, sig.offset, ArchiveSource::File(path), options)
+        Self::parse_seekable(file, len, sig.offset, ArchiveSource::file(path), options)
     }
 
     pub fn parse_path_with_signature(
@@ -369,14 +404,14 @@ impl Archive {
         if signature.family != ArchiveFamily::Rar13 {
             return Err(Error::UnsupportedSignature);
         }
-        let path = Arc::new(path.as_ref().to_path_buf());
-        let file = File::open(path.as_ref())?;
+        let path = path.as_ref();
+        let file = File::open(path)?;
         let len = file.metadata()?.len();
         Self::parse_seekable(
             file,
             len,
             signature.offset,
-            ArchiveSource::File(path),
+            ArchiveSource::file(path),
             options,
         )
     }
@@ -394,20 +429,28 @@ impl Archive {
         let main = MainHeader::parse(archive)?;
         let mut pos = main.head_size as usize;
         let mut entries = Vec::new();
+        let mut truncation = None;
 
         while pos < archive.len() {
             if archive.len() - pos < FILE_HEAD_BASE_SIZE {
                 break;
             }
 
-            admit_header(
+            let parsed = admit_header(
                 &archive[pos..],
                 (archive.len() - pos) as u64,
                 false,
                 &mut budget,
                 pos,
-            )?;
-            let (header, name, extra, consumed) = FileHeader::parse(&archive[pos..])?;
+            )
+            .and_then(|()| FileHeader::parse(&archive[pos..]));
+            let (header, name, extra, consumed) = match parsed {
+                Err(Error::TooShort) if options.salvages() => {
+                    truncation = Some(cut_member(&archive[pos..], sig.offset + pos));
+                    break;
+                }
+                parsed => parsed?,
+            };
             let data_start = pos + consumed;
             let data_end =
                 data_start
@@ -416,6 +459,20 @@ impl Archive {
                         "RAR 1.3 file data size overflows usize",
                     ))?;
             if data_end > archive.len() {
+                if options.salvages() {
+                    truncation = Some(cut_member(&archive[pos..], sig.offset + pos));
+                    let entry = Entry {
+                        header,
+                        name,
+                        extra,
+                        packed_range: sig.offset + data_start..sig.offset + archive.len(),
+                        cut_short: true,
+                    };
+                    if salvages_cut_member(&options, &entry) {
+                        entries.push(entry);
+                    }
+                    break;
+                }
                 return Err(Error::TooShort);
             }
 
@@ -424,6 +481,7 @@ impl Archive {
                 name,
                 extra,
                 packed_range: sig.offset + data_start..sig.offset + data_end,
+                cut_short: false,
             });
             pos = data_end;
         }
@@ -434,6 +492,7 @@ impl Archive {
             main,
             entries,
             source: ArchiveSource::Memory(input),
+            truncation,
         })
     }
 
@@ -462,19 +521,21 @@ impl Archive {
         let main = MainHeader::parse(&main_bytes)?;
         let mut pos = main.head_size as usize;
         let mut entries = Vec::new();
+        let mut truncation = None;
 
         while (sfx_offset + pos) as u64 + FILE_HEAD_BASE_SIZE as u64 <= file_len {
             let header_prefix = read_exact_at(&mut file, sfx_offset + pos, FILE_HEAD_BASE_SIZE)?;
             let head_size = read_u16(&header_prefix, 10)? as usize;
-            admit_header(
-                &header_prefix,
-                file_len
-                    .checked_sub((sfx_offset + pos) as u64)
-                    .ok_or(Error::TooShort)?,
-                false,
-                &mut budget,
-                pos,
-            )?;
+            let remaining = file_len
+                .checked_sub((sfx_offset + pos) as u64)
+                .ok_or(Error::TooShort)?;
+            if options.salvages() && head_size as u64 > remaining {
+                // HEAD_SIZE is a u16, so what is left of the header is too.
+                let rest = read_exact_at(&mut file, sfx_offset + pos, remaining as usize)?;
+                truncation = Some(cut_member(&rest, sfx_offset + pos));
+                break;
+            }
+            admit_header(&header_prefix, remaining, false, &mut budget, pos)?;
             let header_bytes = read_exact_at(&mut file, sfx_offset + pos, head_size)?;
             let (header, name, extra, consumed) = FileHeader::parse(&header_bytes)?;
             let data_start = pos + consumed;
@@ -485,6 +546,22 @@ impl Archive {
                         "RAR 1.3 file data size overflows usize",
                     ))?;
             if (sfx_offset + data_end) as u64 > file_len {
+                if options.salvages() {
+                    truncation = Some(cut_member(&header_bytes, sfx_offset + pos));
+                    let file_end = usize::try_from(file_len)
+                        .map_err(|_| Error::InvalidHeader("RAR 1.3 file size overflows usize"))?;
+                    let entry = Entry {
+                        header,
+                        name,
+                        extra,
+                        packed_range: sfx_offset + data_start..file_end,
+                        cut_short: true,
+                    };
+                    if salvages_cut_member(&options, &entry) {
+                        entries.push(entry);
+                    }
+                    break;
+                }
                 return Err(Error::TooShort);
             }
             entries.push(Entry {
@@ -492,6 +569,7 @@ impl Archive {
                 name,
                 extra,
                 packed_range: sfx_offset + data_start..sfx_offset + data_end,
+                cut_short: false,
             });
             pos = data_end;
         }
@@ -502,7 +580,14 @@ impl Archive {
             main,
             entries,
             source,
+            truncation,
         })
+    }
+
+    /// Where the file is cut short through a member, when it was parsed with
+    /// a member error handler. See [`crate::Archive::truncation`].
+    pub fn truncation(&self) -> Option<&Truncation> {
+        self.truncation.as_ref()
     }
 
     fn copy_range_to(&self, range: Range<usize>, out: &mut impl Write) -> Result<()> {
@@ -511,41 +596,6 @@ impl Archive {
 
     fn range_reader(&self, range: Range<usize>) -> Result<crate::source::RangeReader<'_>> {
         self.source.range_reader(range)
-    }
-
-    fn copy_decrypted_range_to(
-        &self,
-        range: Range<usize>,
-        mut cipher: Rar13Cipher,
-        out: &mut impl Write,
-    ) -> Result<()> {
-        let mut buffer = [0u8; COPY_BUFFER_SIZE];
-        match &self.source {
-            ArchiveSource::Memory(data) => {
-                let data = data.get(range).ok_or(Error::TooShort)?;
-                for chunk in data.chunks(COPY_BUFFER_SIZE) {
-                    buffer[..chunk.len()].copy_from_slice(chunk);
-                    for byte in &mut buffer[..chunk.len()] {
-                        *byte = cipher.decrypt_byte(*byte);
-                    }
-                    out.write_all(&buffer[..chunk.len()])?;
-                }
-            }
-            ArchiveSource::File(_) | ArchiveSource::Reader(_) | ArchiveSource::Overlay { .. } => {
-                let mut file = self.source.range_reader(range.clone())?;
-                let mut remaining = range.len();
-                while remaining > 0 {
-                    let to_read = remaining.min(buffer.len());
-                    file.read_exact(&mut buffer[..to_read])?;
-                    for byte in &mut buffer[..to_read] {
-                        *byte = cipher.decrypt_byte(*byte);
-                    }
-                    out.write_all(&buffer[..to_read])?;
-                    remaining -= to_read;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Streams extracted entries to caller-provided writers.
@@ -645,6 +695,7 @@ impl Archive {
             let selected = crate::extraction_control::select(
                 &mut selector,
                 options,
+                &mut budget,
                 || crate::rar13_member(entry),
                 solid,
             )?;
@@ -683,18 +734,21 @@ impl Archive {
                 options.check_cancelled()?;
                 budget.run(&meta.name, &mut writer, |mut writer| {
                     if entry.is_stored() && !entry.is_encrypted() {
+                        let result =
+                            entry.write_stored_to(self, password, &mut writer, &unpack15.allowance);
                         entry
-                            .write_stored_to(self, password, &mut writer)
+                            .cut_short_result(result)
                             .map_err(|error| entry.entry_error("extracting", error))?;
                     } else {
+                        let result = entry.write_compressed_to(
+                            self,
+                            password,
+                            &mut unpack15,
+                            self.main.is_solid() && extracted_count != 0,
+                            &mut writer,
+                        );
                         entry
-                            .write_compressed_to(
-                                self,
-                                password,
-                                &mut unpack15,
-                                self.main.is_solid() && extracted_count != 0,
-                                &mut writer,
-                            )
+                            .cut_short_result(result)
                             .map_err(|error| entry.entry_error("extracting", error))?;
                     }
                     Ok(())
@@ -702,15 +756,20 @@ impl Archive {
                 extracted_count += 1;
                 Ok(())
             })();
-            if crate::extraction_control::finish_member(
+            match crate::extraction_control::finish_member(
                 &mut on_error,
                 options,
                 || crate::rar13_member(entry),
                 solid,
                 result,
             )? {
-                unpack15.reset();
-                unpack15.read_control = budget.control.clone();
+                Some(crate::extraction_control::Resume::Fresh) => {
+                    unpack15.reset();
+                    unpack15.read_control = budget.control.clone();
+                    extracted_count = 0;
+                }
+                Some(crate::extraction_control::Resume::Solid) => extracted_count += 1,
+                None => {}
             }
         }
         options.check_cancelled()?;
@@ -810,7 +869,13 @@ impl Archive {
             decoder.read_control = budget.control.clone();
             let mut data = Vec::new();
             budget.run(b"CMT", &mut data, |writer| {
-                decoder.decode_member_from_reader(&mut packed, unpacked_len, false, writer)?;
+                decoder.decode_member_from_reader(
+                    &mut packed,
+                    unpacked_len,
+                    false,
+                    false,
+                    writer,
+                )?;
                 Ok(())
             })?;
             return Ok(Some(data));
@@ -891,6 +956,16 @@ impl Entry {
         self.header.flags & LHD_PASSWORD != 0
     }
 
+    /// An encrypted member with nothing in it: no data and the checksum of
+    /// no data. Every key decrypts it to the same nothing, so without a
+    /// password it still passes.
+    fn is_empty_without_key(&self, password: Option<&[u8]>) -> bool {
+        password.is_none()
+            && self.is_encrypted()
+            && self.header.unp_size == 0
+            && self.header.file_crc == Rar13Checksum::new().finish()
+    }
+
     pub fn is_split_before(&self) -> bool {
         self.header.flags & LHD_SPLIT_BEFORE != 0
     }
@@ -964,42 +1039,36 @@ impl Entry {
         }
     }
 
-    fn write_stored_to(
+    fn write_stored_to<B: Budget>(
         &self,
         archive: &Archive,
         password: Option<&[u8]>,
         out: &mut impl Write,
+        allowance: &B,
     ) -> Result<()> {
-        if self.is_encrypted() {
+        if self.is_empty_without_key(password) {
+            return Ok(());
+        }
+        let source = archive.range_reader(self.packed_range.clone())?;
+        let mut reader = if self.is_encrypted() {
             crate::crypto::require_encryption()?;
             let password = password.ok_or(Error::NeedPassword)?;
-            let mut checksum = Rar13Checksum::new();
-            let mut checksum_writer = Rar13ChecksumWriter {
-                inner: out,
-                checksum: &mut checksum,
-            };
-            archive.copy_decrypted_range_to(
-                self.packed_range.clone(),
+            PackedReader::Encrypted(Rar13DecryptReader::new(
+                source,
                 Rar13Cipher::for_password(password)?,
-                &mut checksum_writer,
-            )?;
-            checksum.verify_stored_length(self.header.unp_size)?;
-            let actual = checksum.finish();
-            return if actual == self.header.file_crc {
-                Ok(())
-            } else {
-                Err(Error::CrcMismatch {
-                    expected: self.header.file_crc,
-                    actual,
-                })
-            };
-        }
-        let mut checksum = Rar13Checksum::new();
-        let mut checksum_writer = Rar13ChecksumWriter {
-            inner: out,
-            checksum: &mut checksum,
+            ))
+        } else {
+            PackedReader::Plain(source)
         };
-        self.write_packed_data(archive, &mut checksum_writer)?;
+        let mut checksum = Rar13Checksum::new();
+        crate::stored_copy::copy(
+            &mut reader,
+            u64::from(self.header.unp_size),
+            false,
+            &mut |chunk: &[u8]| checksum.update(chunk),
+            out,
+            allowance,
+        )?;
         checksum.verify_stored_length(self.header.unp_size)?;
         let actual = checksum.finish();
         if actual == self.header.file_crc {
@@ -1020,8 +1089,8 @@ impl Entry {
         solid: bool,
         out: &mut impl Write,
     ) -> Result<()> {
-        if self.is_stored() {
-            return self.write_stored_to(archive, password, out);
+        if self.is_stored() || self.is_empty_without_key(password) {
+            return self.write_stored_to(archive, password, out, &unpack15.allowance);
         }
         let mut checksum = Rar13Checksum::new();
         let mut checksum_writer = Rar13ChecksumWriter {
@@ -1037,6 +1106,7 @@ impl Entry {
                 &mut packed,
                 self.header.unp_size as usize,
                 solid,
+                self.cut_short,
                 &mut checksum_writer,
             )?;
         } else {
@@ -1045,6 +1115,7 @@ impl Entry {
                 &mut packed,
                 self.header.unp_size as usize,
                 solid,
+                self.cut_short,
                 &mut checksum_writer,
             )?;
         }
@@ -1066,6 +1137,20 @@ impl Entry {
         out: &mut impl Write,
     ) -> Result<()> {
         self.write_compressed_to(archive, password, &mut Decoder15::new(), false, out)
+    }
+
+    /// Under salvage, a member the file ends partway through fails as that,
+    /// whatever else stopped it, once what decoded is delivered.
+    fn cut_short_result(&self, result: Result<()>) -> Result<()> {
+        match result {
+            Err(error) if self.cut_short && error.kind() != crate::ErrorKind::Cancelled => {
+                Err(Error::MemberCutShort {
+                    packed: u64::from(self.header.pack_size),
+                    present: self.packed_range.len() as u64,
+                })
+            }
+            result => result,
+        }
     }
 
     fn entry_error(&self, operation: &'static str, error: Error) -> Error {
@@ -1127,106 +1212,29 @@ where
 fn extract_volumes_with_allowance<F, B: Budget>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
+    open: F,
     allowance: &B,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    options.check_cancelled()?;
-    let password = options.password;
-    let mut budget = crate::output_limit::OutputBudget::new(options);
-    let mut pending: Option<PendingSplitRefs<B>> = None;
-    let mut unpack15 = Decoder15::with_allowance(allowance);
-    unpack15.read_control = budget.control.clone();
-    let mut extracted_count = 0usize;
+    let mut volumes = volumes.iter().cloned().map(Ok);
+    let mut feed = VolumeFeed::complete(&mut volumes, options);
+    volumes::extract(&mut feed, options, open, allowance)
+}
 
-    for (volume_index, archive) in volumes.iter().enumerate() {
-        for (entry_index, entry) in archive.entries.iter().enumerate() {
-            options.check_cancelled()?;
-            if !entry.is_split_before() && !entry.is_split_after() {
-                if pending.is_some() {
-                    return Err(Error::InvalidHeader(
-                        "RAR 1.3 split entry is interrupted by a regular entry",
-                    ));
-                }
-                let meta = entry.metadata();
-                if meta.is_directory {
-                    options.check_cancelled()?;
-                    let _ = open(&meta)?;
-                    options.check_cancelled()?;
-                    extracted_count += 1;
-                    continue;
-                }
-                budget.check(u64::from(entry.header.unp_size), &meta.name)?;
-                options.check_cancelled()?;
-                let mut writer = open(&meta)?;
-                options.check_cancelled()?;
-                budget.run(&meta.name, &mut writer, |mut writer| {
-                    entry
-                        .write_compressed_to(
-                            archive,
-                            password,
-                            &mut unpack15,
-                            archive.main.is_solid() && extracted_count != 0,
-                            &mut writer,
-                        )
-                        .map_err(|error| entry.entry_error("extracting", error))?;
-                    options.check_cancelled()?;
-                    Ok(())
-                })?;
-                extracted_count += 1;
-                continue;
-            }
-
-            match (
-                &mut pending,
-                entry.is_split_before(),
-                entry.is_split_after(),
-            ) {
-                (None, false, true) => {
-                    pending = Some(PendingSplitRefs::with_allowance(
-                        entry,
-                        volume_index,
-                        entry_index,
-                        allowance,
-                    )?);
-                }
-                (Some(current), true, true) => {
-                    current.append(entry, volume_index, entry_index)?;
-                }
-                (Some(current), true, false) => {
-                    current.append(entry, volume_index, entry_index)?;
-                    let completed = pending.take().expect("pending split");
-                    let solid = archive.main.is_solid() && extracted_count != 0;
-                    completed
-                        .write_to(
-                            volumes,
-                            entry,
-                            options,
-                            &mut budget,
-                            &mut unpack15,
-                            solid,
-                            &mut open,
-                        )
-                        .map_err(|error| entry.entry_error("extracting", error))?;
-                    extracted_count += 1;
-                }
-                _ => {
-                    return Err(Error::InvalidHeader(
-                        "RAR 1.3 split entry flags are inconsistent",
-                    ));
-                }
-            }
-        }
+pub(crate) fn extract_from_feed<F>(
+    feed: &mut VolumeFeed<'_, '_, Archive>,
+    options: crate::ArchiveReadOptions<'_>,
+    open: F,
+) -> Result<()>
+where
+    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+{
+    if let Some(limit) = options.max_reader_workspace_bytes {
+        return volumes::extract(feed, options, open, &Allowance::limited(limit));
     }
-
-    if pending.is_some() {
-        return Err(Error::InvalidHeader("RAR 1.3 split entry is incomplete"));
-    }
-
-    options.check_cancelled()?;
-    Ok(())
+    volumes::extract(feed, options, open, &Allowance::default())
 }
 
 struct Rar13ChecksumWriter<'a, W: Write + ?Sized> {
@@ -1277,149 +1285,6 @@ impl Rar13Checksum {
 
     fn finish(self) -> u16 {
         self.value
-    }
-}
-
-struct PendingSplitRefs<B: Budget = Allowance> {
-    name: Vec<u8>,
-    fragments: Buffer<(usize, usize), B>,
-    file_time: u32,
-    file_attr: u8,
-    method: u8,
-    unp_ver: u8,
-    was_encrypted: bool,
-}
-
-impl<B: Budget> PendingSplitRefs<B> {
-    fn with_allowance(
-        entry: &Entry,
-        volume_index: usize,
-        entry_index: usize,
-        allowance: &B,
-    ) -> Result<Self> {
-        Ok(Self {
-            name: entry.name.clone(),
-            fragments: Buffer::copied(&[(volume_index, entry_index)], allowance)?,
-            file_time: entry.header.file_time,
-            file_attr: entry.header.file_attr,
-            method: entry.header.method,
-            unp_ver: entry.header.unp_ver,
-            was_encrypted: entry.is_encrypted(),
-        })
-    }
-
-    fn append(&mut self, entry: &Entry, volume_index: usize, entry_index: usize) -> Result<()> {
-        if entry.name != self.name {
-            return Err(Error::InvalidHeader("RAR 1.3 split entry name changed"));
-        }
-        if entry.header.method != self.method {
-            return Err(Error::InvalidHeader(
-                "RAR 1.3 split entry compression method changed",
-            ));
-        }
-        if entry.header.unp_ver != self.unp_ver {
-            return Err(Error::InvalidHeader(
-                "RAR 1.3 split entry unpack version changed",
-            ));
-        }
-        if entry.is_encrypted() != self.was_encrypted {
-            return Err(Error::InvalidHeader(
-                "RAR 1.3 split entry encryption flag changed",
-            ));
-        }
-        self.fragments.try_push((volume_index, entry_index))?;
-        Ok(())
-    }
-
-    // Split decoding needs format state, policy accounting and the output callback.
-    #[allow(clippy::too_many_arguments)]
-    fn write_to<F>(
-        self,
-        volumes: &[Archive],
-        final_entry: &Entry,
-        options: crate::ArchiveReadOptions<'_>,
-        budget: &mut crate::output_limit::OutputBudget,
-        unpack15: &mut Decoder15<B>,
-        solid: bool,
-        open: &mut F,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        options.check_cancelled()?;
-        let password = options.password;
-        budget.check(u64::from(final_entry.header.unp_size), &self.name)?;
-        let mut reader =
-            self.fragment_reader_with_allowance(volumes, password, &unpack15.allowance)?;
-        let meta = ExtractedEntryMeta {
-            name: self.name,
-            file_time: self.file_time,
-            file_attr: self.file_attr,
-            is_directory: false,
-        };
-        options.check_cancelled()?;
-        let mut writer = open(&meta)?;
-        options.check_cancelled()?;
-        budget.run(&meta.name, &mut writer, |mut writer| {
-            let mut checksum = Rar13Checksum::new();
-            let mut checksum_writer = Rar13ChecksumWriter {
-                inner: &mut writer,
-                checksum: &mut checksum,
-            };
-            if self.method == METHOD_STORE {
-                std::io::copy(&mut reader, &mut checksum_writer)?;
-                checksum.verify_stored_length(final_entry.header.unp_size)?;
-            } else {
-                unpack15.decode_member_from_reader(
-                    &mut reader,
-                    final_entry.header.unp_size as usize,
-                    solid,
-                    &mut checksum_writer,
-                )?;
-            }
-            let actual = checksum.finish();
-            if actual == final_entry.header.file_crc {
-                options.check_cancelled()?;
-                Ok(())
-            } else {
-                Err(Error::CrcMismatch {
-                    expected: final_entry.header.file_crc,
-                    actual,
-                })
-            }
-        })
-    }
-
-    fn fragment_reader_with_allowance<'a>(
-        &self,
-        volumes: &'a [Archive],
-        password: Option<&'a [u8]>,
-        allowance: &B,
-    ) -> Result<PackedReader<ChainedReader<crate::source::RangeReader<'a>, B>>> {
-        let mut readers = Buffer::with_capacity(self.fragments.len(), allowance)?;
-        for &(volume_index, entry_index) in &self.fragments {
-            let archive = volumes
-                .get(volume_index)
-                .ok_or(Error::InvalidHeader("RAR 1.3 split volume is missing"))?;
-            let entry = archive
-                .entries
-                .get(entry_index)
-                .ok_or(Error::InvalidHeader("RAR 1.3 split entry is missing"))?;
-            readers.push_admitted(archive.range_reader(entry.packed_range.clone())?);
-        }
-        let chained = ChainedReader::with_readers(readers);
-        if self.was_encrypted {
-            crate::crypto::require_encryption()?;
-            let password = password.ok_or(Error::NeedPassword)?;
-            // RAR 1.402 encrypts the logical packed stream continuously across
-            // split volumes; restarting the cipher at each part corrupts it.
-            Ok(PackedReader::Encrypted(Rar13DecryptReader::new(
-                chained,
-                Rar13Cipher::for_password(password)?,
-            )))
-        } else {
-            Ok(PackedReader::Plain(chained))
-        }
     }
 }
 

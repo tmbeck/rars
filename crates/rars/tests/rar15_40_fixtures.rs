@@ -1,28 +1,35 @@
-#![cfg(feature = "write")]
-
 #[path = "support/scratch.rs"]
 mod scratch;
+#[path = "support/volume_size.rs"]
+mod volume_size;
 
 use rars::crc32::crc32;
+use rars::rar15_40::{extract_volumes_to, Archive, Block, NewSubKind};
+#[cfg(feature = "recovery")]
+use rars::rar15_40::{repair_rev3_volumes_to, ProtectHeader};
+#[cfg(feature = "write")]
 use rars::rar15_40::{
-    extract_volumes_to, repair_rev3_volumes_to, write_compressed_archive,
-    write_compressed_archive_with_comment, write_compressed_volumes,
+    write_compressed_archive, write_compressed_archive_with_comment, write_compressed_volumes,
     write_rar29_compressed_archive_with_filter_policy, write_stored_archive,
-    write_stored_archive_with_comment, write_stored_volumes, Archive, Block, FileEntry, FilterKind,
-    FilterPolicy, FilterSpec, NewSubKind, ProtectHeader, Rar29Method, StoredEntry, WriterOptions,
+    write_stored_archive_with_comment, write_stored_volumes, FileEntry, FilterKind, FilterPolicy,
+    FilterSpec, Rar29Method, StoredEntry, WriterOptions,
 };
-use rars::{
-    detect_archive_family, ArchiveFamily, ArchiveReadOptions, ArchiveVersion, Error, FeatureSet,
-};
+#[cfg(any(feature = "write", feature = "recovery"))]
+use rars::ArchiveVersion;
+#[cfg(feature = "write")]
+use rars::FeatureSet;
+use rars::{detect_archive_family, ArchiveFamily, ArchiveReadOptions, Error};
 use std::cell::RefCell;
 use std::io::{Result as IoResult, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "write")]
 use std::process::Command;
 use std::rc::Rc;
 
 /// What the writer declares for RAR 2.9, and so the distance limit PPMd has to
 /// encode within. Passing anything else here compares the codec against an
 /// archive the writer would not have written.
+#[cfg(feature = "write")]
 const RAR29_DICTIONARY: usize = 1024 * 1024;
 
 fn fixture(name: &str) -> PathBuf {
@@ -34,6 +41,7 @@ fn fixture(name: &str) -> PathBuf {
 const RARS_GENERATED_PAYLOAD: &[u8] = b"rar15 oracle payload\n";
 const RARS_GENERATED_SECOND: &[u8] = b"rar15 oracle second file\n";
 
+#[cfg(feature = "write")]
 fn level_sensitive_payload() -> Vec<u8> {
     let pattern: Vec<u8> = (0..=255).collect();
     let mut data = Vec::new();
@@ -52,7 +60,7 @@ fn level_sensitive_payload() -> Vec<u8> {
 }
 
 const RARS_GENERATED_FIXTURE_BYTES: &[(&str, usize, u32)] = &[
-    ("comments.rar", 133, 0x5694_01c1),
+    ("comments.rar", 134, 0x611f_64b3),
     ("compressed.rar", 87, 0x13ca_0571),
     ("encrypted.rar", 87, 0x04af_0eb7),
     ("solid.rar", 153, 0x8deb_98d1),
@@ -98,7 +106,7 @@ impl Write for CollectWriter {
 /// The RAR 4.20 fixture exercises the whole path: present, odd second, and the
 /// full three sub-second bytes. RAR 7.12 restores it as
 /// 2026-04-27 06:54:43.704088300 UTC, which is the DOS 06:54:42 plus both
-/// parts, and rars now agrees to the nanosecond.
+/// parts, and rars agrees to the nanosecond.
 #[test]
 fn decodes_the_extended_modification_time() {
     let bytes = std::fs::read(fixture("rar420/ext_time_rar420.rar")).unwrap();
@@ -278,11 +286,13 @@ fn read_options(password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(feature = "write")]
 struct ReferenceUnrar {
     wineprefix: String,
     unrar: String,
 }
 
+#[cfg(feature = "write")]
 fn reference_unrar(prefix_env: &str, unrar_env: &str) -> Option<ReferenceUnrar> {
     let wineprefix = match std::env::var(prefix_env) {
         Ok(value) => value,
@@ -300,14 +310,17 @@ fn reference_unrar(prefix_env: &str, unrar_env: &str) -> Option<ReferenceUnrar> 
     Some(ReferenceUnrar { wineprefix, unrar })
 }
 
+#[cfg(feature = "write")]
 fn reference_unrar300() -> Option<ReferenceUnrar> {
     reference_unrar("RARS_WINRAR300_PREFIX", "RARS_UNRAR300")
 }
 
+#[cfg(feature = "write")]
 fn reference_unrar420() -> Option<ReferenceUnrar> {
     reference_unrar("RARS_WINRAR420_PREFIX", "RARS_UNRAR420")
 }
 
+#[cfg(feature = "write")]
 fn run_reference_unrar(reference: &ReferenceUnrar, archive_path: &Path) -> std::process::Output {
     let wine_archive = format!("Z:{}", archive_path.to_string_lossy().replace('/', "\\"));
     Command::new("env")
@@ -321,6 +334,7 @@ fn run_reference_unrar(reference: &ReferenceUnrar, archive_path: &Path) -> std::
         .unwrap()
 }
 
+#[cfg(feature = "recovery")]
 fn repair_rev3_volumes(
     data_volumes: &[Option<&[u8]>],
     recovery_count: usize,
@@ -339,10 +353,12 @@ fn repair_rev3_volumes(
     Ok(repaired)
 }
 
+#[cfg(feature = "write")]
 fn write_rar29_auto(entries: &[FileEntry<'_>], options: WriterOptions) -> Vec<u8> {
     write_rar29_compressed_archive_with_filter_policy(entries, options, FilterPolicy::Auto).unwrap()
 }
 
+#[cfg(feature = "write")]
 fn write_rar29_filter(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -356,6 +372,7 @@ fn write_rar29_filter(
     .unwrap()
 }
 
+#[cfg(feature = "write")]
 fn write_rar29_filter_range(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -381,6 +398,7 @@ fn detects_rar15_40_signature_family() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_e8_filtered_archive_round_trips() {
     let payload = b"\xe8\0\0\0\0rar29 e8 filter payload\n".repeat(16);
     let entries = [FileEntry {
@@ -410,6 +428,7 @@ fn generated_rar29_e8_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn forced_rar29_lz_round_trips_with_each_filter_policy() {
     let payload = b"\xe8\0\0\0\0forced LZ and filter policy\n".repeat(32);
     let entries = [FileEntry {
@@ -436,6 +455,7 @@ fn forced_rar29_lz_round_trips_with_each_filter_policy() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn forced_rar29_lz_stores_unprofitable_and_empty_members() {
     let data = b"short";
     for payload in [data.as_slice(), b"".as_slice()] {
@@ -464,6 +484,7 @@ fn forced_rar29_lz_stores_unprofitable_and_empty_members() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_level_zero_stores_even_with_a_filter_policy() {
     let payload = b"\xe8\0\0\0\0level zero does not filter".repeat(16);
     let entries = [FileEntry {
@@ -493,6 +514,7 @@ fn rar29_level_zero_stores_even_with_a_filter_policy() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn solid_rar29_writer_respects_forced_lz_and_ppmd_engines() {
     let mut features = FeatureSet::store_only();
     features.solid = true;
@@ -536,6 +558,7 @@ fn solid_rar29_writer_respects_forced_lz_and_ppmd_engines() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_auto_filtered_archive_round_trips() {
     let payload = b"\xe8\0\0\0\0rar29 auto filtered payload\n".repeat(16);
     let entries = [FileEntry {
@@ -570,6 +593,7 @@ fn generated_rar29_auto_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_auto_filtered_archive_considers_delta_candidates() {
     let payload: Vec<u8> = (0..768).map(|index| (index / 3) as u8).collect();
     let entries = [FileEntry {
@@ -597,6 +621,7 @@ fn generated_rar29_auto_filtered_archive_considers_delta_candidates() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_auto_filtered_archive_considers_audio_candidates() {
     let payload: Vec<u8> = (0..512)
         .map(|index| (128 + ((index * 9) % 73) - ((index * 5) % 41)) as u8)
@@ -626,6 +651,7 @@ fn generated_rar29_auto_filtered_archive_considers_audio_candidates() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_auto_filtered_archive_considers_rgb_candidates() {
     let width = 24;
     let mut payload = Vec::new();
@@ -663,6 +689,7 @@ fn generated_rar29_auto_filtered_archive_considers_rgb_candidates() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_auto_filtered_archive_considers_itanium_candidates() {
     let payload = bytearray_like_itanium_payload(512);
     let entries = [FileEntry {
@@ -689,6 +716,7 @@ fn generated_rar29_auto_filtered_archive_considers_itanium_candidates() {
     assert_eq!(extracted[0].data, payload);
 }
 
+#[cfg(feature = "write")]
 fn bytearray_like_itanium_payload(len: usize) -> Vec<u8> {
     let mut payload = vec![0u8; len];
     for (index, byte) in payload.iter_mut().enumerate() {
@@ -704,12 +732,14 @@ fn bytearray_like_itanium_payload(len: usize) -> Vec<u8> {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_segmented_e8_filtered_archive_round_trips() {
     let mut payload = b"unfiltered prefix before x86 segment ".to_vec();
     let filter_start = payload.len();
     payload.extend_from_slice(b"\xe8\0\0\0\0rar29 segmented e8 filter payload\n");
     let filter_end = payload.len();
-    payload.extend_from_slice(b"unfiltered suffix after x86 segment\n");
+    // Repeated so the member packs smaller than itself and is not stored.
+    payload.extend_from_slice(&b"unfiltered suffix after x86 segment\n".repeat(16));
     let entries = [FileEntry {
         name: b"rar29-segmented-e8-filtered.bin",
         data: &payload,
@@ -737,6 +767,7 @@ fn generated_rar29_segmented_e8_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_solid_e8_filtered_archive_round_trips() {
     let first = b"\xe8\0\0\0\0rar29 solid e8 filtered first payload\n".repeat(12);
     let second = b"\xe8\0\0\0\0rar29 solid e8 filtered second payload\n".repeat(12);
@@ -782,6 +813,7 @@ fn generated_rar29_solid_e8_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn generated_rar29_encrypted_e8_filtered_archive_round_trips() {
     let payload = b"\xe8\0\0\0\0rar29 encrypted e8 filtered payload\n".repeat(12);
     let entries = [FileEntry {
@@ -815,6 +847,7 @@ fn generated_rar29_encrypted_e8_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn generated_rar30_header_encrypted_e8_filtered_archive_round_trips() {
     let payload = b"\xe8\0\0\0\0rar30 header encrypted e8 filtered payload\n".repeat(12);
     let entries = [FileEntry {
@@ -847,6 +880,7 @@ fn generated_rar30_header_encrypted_e8_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 3.00 and 4.20 Wine prefixes"]
 fn reference_unrar_accepts_rar29_solid_e8_filter_record() {
     let Some(unrar300) = reference_unrar300() else {
@@ -903,6 +937,7 @@ fn reference_unrar_accepts_rar29_solid_e8_filter_record() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_e8_filter_record() {
     let Some(reference) = reference_unrar420() else {
@@ -944,6 +979,7 @@ fn reference_unrar_accepts_rar29_segmented_e8_filter_record() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_e8e9_filter_record() {
     let Some(reference) = reference_unrar420() else {
@@ -985,6 +1021,7 @@ fn reference_unrar_accepts_rar29_segmented_e8e9_filter_record() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_e8e9_filtered_archive_round_trips() {
     let payload = b"\xe9\0\0\0\0rar29 e8e9 filter payload\n".repeat(16);
     let entries = [FileEntry {
@@ -1014,6 +1051,7 @@ fn generated_rar29_e8e9_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_delta_filtered_archive_round_trips() {
     let payload: Vec<u8> = (0..384).map(|index| (index * 17 + 3) as u8).collect();
     let entries = [FileEntry {
@@ -1042,6 +1080,7 @@ fn generated_rar29_delta_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_segmented_delta_filtered_archive_round_trips() {
     let mut payload = b"unfiltered prefix before delta segment ".to_vec();
     let filter_start = payload.len();
@@ -1075,6 +1114,7 @@ fn generated_rar29_segmented_delta_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_delta_filter_record() {
     let Some(reference) = reference_unrar420() else {
@@ -1116,11 +1156,14 @@ fn reference_unrar_accepts_rar29_segmented_delta_filter_record() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_itanium_filtered_archive_round_trips() {
     let mut payload = vec![0u8; 48];
     payload[16] = 22;
     payload[21] = 20;
     payload.extend_from_slice(b"rar29 itanium format payload\n");
+    // Repeated so it packs smaller than itself and is not stored instead.
+    let payload = payload.repeat(16);
     let entries = [FileEntry {
         name: b"rar29-itanium-filtered.bin",
         data: &payload,
@@ -1147,6 +1190,7 @@ fn generated_rar29_itanium_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_segmented_itanium_filtered_archive_round_trips() {
     let mut payload = b"unfiltered prefix before itanium segment ".to_vec();
     let filter_start = payload.len();
@@ -1155,7 +1199,8 @@ fn generated_rar29_segmented_itanium_filtered_archive_round_trips() {
     payload[filter_start + 21] = 20;
     payload.extend_from_slice(b"rar29 segmented itanium format payload\n");
     let filter_end = payload.len();
-    payload.extend_from_slice(b"unfiltered suffix after itanium segment\n");
+    // Repeated so the member packs smaller than itself and is not stored.
+    payload.extend_from_slice(&b"unfiltered suffix after itanium segment\n".repeat(16));
     let entries = [FileEntry {
         name: b"rar29-segmented-itanium-filtered.bin",
         data: &payload,
@@ -1183,6 +1228,7 @@ fn generated_rar29_segmented_itanium_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_itanium_filter_record() {
     let Some(reference) = reference_unrar420() else {
@@ -1227,9 +1273,11 @@ fn reference_unrar_accepts_rar29_segmented_itanium_filter_record() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_rgb_filtered_archive_round_trips() {
     let width = 12;
-    let payload: Vec<u8> = (0..96).map(|index| (index * 31 + 13) as u8).collect();
+    // Repeated so it packs smaller than itself and is not stored instead.
+    let payload: Vec<u8> = (0..96 * 16).map(|index| (index * 31 + 13) as u8).collect();
     let entries = [FileEntry {
         name: b"rar29-rgb-filtered.bin",
         data: &payload,
@@ -1256,13 +1304,15 @@ fn generated_rar29_rgb_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_segmented_rgb_filtered_archive_round_trips() {
     let width = 12;
     let mut payload = b"unfiltered prefix before rgb segment ".to_vec();
     let filter_start = payload.len();
     payload.extend((0..96).map(|index| (index * 31 + 13) as u8));
     let filter_end = payload.len();
-    payload.extend_from_slice(b"unfiltered suffix after rgb segment\n");
+    // Repeated so the member packs smaller than itself and is not stored.
+    payload.extend_from_slice(&b"unfiltered suffix after rgb segment\n".repeat(16));
     let entries = [FileEntry {
         name: b"rar29-segmented-rgb-filtered.bin",
         data: &payload,
@@ -1290,6 +1340,7 @@ fn generated_rar29_segmented_rgb_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_rgb_filter_record() {
     let Some(reference) = reference_unrar420() else {
@@ -1332,10 +1383,13 @@ fn reference_unrar_accepts_rar29_segmented_rgb_filter_record() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_audio_filtered_archive_round_trips() {
+    // Repeated so it packs smaller than itself and is not stored instead.
     let payload: Vec<u8> = (0..160)
         .map(|index| (index * 9 + index / 5) as u8)
-        .collect();
+        .collect::<Vec<u8>>()
+        .repeat(16);
     let entries = [FileEntry {
         name: b"rar29-audio-filtered.bin",
         data: &payload,
@@ -1362,12 +1416,14 @@ fn generated_rar29_audio_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_segmented_audio_filtered_archive_round_trips() {
     let mut payload = b"unfiltered prefix before audio segment ".to_vec();
     let filter_start = payload.len();
     payload.extend((0..160).map(|index| (index * 9 + index / 5) as u8));
     let filter_end = payload.len();
-    payload.extend_from_slice(b"unfiltered suffix after audio segment\n");
+    // Repeated so the member packs smaller than itself and is not stored.
+    payload.extend_from_slice(&b"unfiltered suffix after audio segment\n".repeat(16));
     let entries = [FileEntry {
         name: b"rar29-segmented-audio-filtered.bin",
         data: &payload,
@@ -1395,6 +1451,7 @@ fn generated_rar29_segmented_audio_filtered_archive_round_trips() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_large_delta_filter_uses_multiple_vm_records() {
     let payload: Vec<u8> = (0..240_064)
         .map(|index| (index * 11 + index / 5 + index / 251) as u8)
@@ -1424,6 +1481,7 @@ fn generated_rar29_large_delta_filter_uses_multiple_vm_records() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn generated_rar29_large_audio_filter_uses_multiple_redeclared_vm_records() {
     let payload: Vec<u8> = (0..240_064)
         .map(|index| (index * 7 + index / 3 + index / 257) as u8)
@@ -1453,6 +1511,7 @@ fn generated_rar29_large_audio_filter_uses_multiple_redeclared_vm_records() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 3.00 Wine prefix"]
 fn reference_unrar300_accepts_rar29_segmented_filter_records() {
     let Some(reference) = reference_unrar300() else {
@@ -1608,10 +1667,12 @@ fn reference_unrar300_accepts_rar29_segmented_filter_records() {
     }
 }
 
+#[cfg(feature = "write")]
 fn reference_rar29_options() -> WriterOptions {
     WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
 }
 
+#[cfg(feature = "write")]
 fn write_reference_segmented_archive(
     archive_path: &Path,
     name: &'static [u8],
@@ -1632,6 +1693,7 @@ fn write_reference_segmented_archive(
 }
 
 #[test]
+#[cfg(feature = "write")]
 #[ignore = "requires WinRAR/UnRAR 4.20 Wine prefix"]
 fn reference_unrar_accepts_rar29_segmented_audio_filter_record() {
     let Some(reference) = reference_unrar420() else {
@@ -1709,6 +1771,7 @@ fn extract_to_reports_rar15_entry_context_on_write_failure() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn extracts_file_data_when_a_nested_legacy_comment_header_is_malformed() {
     let entry = StoredEntry {
         name: b"file",
@@ -1738,9 +1801,13 @@ fn extracts_file_data_when_a_nested_legacy_comment_header_is_malformed() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn extracts_stored_newsub_comments_with_and_without_encryption() {
     let plain = b"stored service comment";
     for password in [None, Some(b"secret".as_slice())] {
+        if password.is_some() && !cfg!(feature = "encryption") {
+            continue;
+        }
         let entry = StoredEntry {
             name: b"CMT",
             data: plain,
@@ -1805,6 +1872,7 @@ fn extracts_stored_newsub_comments_with_and_without_encryption() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn extracts_compressed_legacy_comment_blocks_with_rar15_and_rar20_coding() {
     let plain = b"compressed old comment compressed old comment\n";
     for (version, comment_version) in [
@@ -1884,6 +1952,7 @@ fn extracts_compressed_legacy_comment_blocks_with_rar15_and_rar20_coding() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn extracts_stored_solid_flagged_member_via_parallel_entry_point() {
     let entry = StoredEntry {
         name: b"file",
@@ -1920,6 +1989,7 @@ fn extracts_stored_solid_flagged_member_via_parallel_entry_point() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn rejects_unsupported_stored_split_cipher_without_decoding_or_diagnostics() {
     let entry = StoredEntry {
         name: b"file",
@@ -1930,7 +2000,10 @@ fn rejects_unsupported_stored_split_cipher_without_decoding_or_diagnostics() {
         password: Some(b"secret"),
         file_comment: None,
     };
-    let parts = write_stored_volumes(entry, WriterOptions::default(), 64).unwrap();
+    let parts = volume_size::sized_for_payload(64, |volume_size| {
+        write_stored_volumes(entry, WriterOptions::default(), volume_size)
+    })
+    .unwrap();
     assert!(parts.len() > 1);
     let mut archives: Vec<_> = parts
         .iter()
@@ -1959,6 +2032,7 @@ fn rejects_unsupported_stored_split_cipher_without_decoding_or_diagnostics() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn extracts_stored_members_through_public_member_writer_for_each_cipher() {
     for version in [
         ArchiveVersion::Rar15,
@@ -2027,6 +2101,7 @@ fn extracts_stored_members_through_public_member_writer_for_each_cipher() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_store_only_rar15_archive_that_reader_extracts() {
     let entries = [
         StoredEntry {
@@ -2066,6 +2141,7 @@ fn writes_store_only_rar15_archive_that_reader_extracts() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_stored_rar15_archive_comment_that_reader_decodes() {
     let features = FeatureSet::store_only();
     let entries = [StoredEntry {
@@ -2095,6 +2171,7 @@ fn writes_stored_rar15_archive_comment_that_reader_decodes() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_rar15_file_comments_that_reader_decodes() {
     let features = FeatureSet::store_only();
 
@@ -2149,6 +2226,7 @@ fn writes_rar15_file_comments_that_reader_decodes() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_rar20_old_style_comments_that_reader_decodes() {
     let archive_features = FeatureSet::store_only();
     let stored = [StoredEntry {
@@ -2205,7 +2283,8 @@ fn writes_rar20_old_style_comments_that_reader_decodes() {
 }
 
 #[test]
-fn writes_rar29_old_style_comments_that_reader_decodes() {
+#[cfg(feature = "write")]
+fn writes_rar29_comments_that_reader_decodes() {
     let archive_features = FeatureSet::store_only();
     let stored = [StoredEntry {
         name: b"rar29-commented.txt",
@@ -2223,7 +2302,7 @@ fn writes_rar29_old_style_comments_that_reader_decodes() {
     )
     .unwrap();
     let archive = Archive::parse(&archive_bytes).unwrap();
-    assert!(archive.main.has_archive_comment());
+    assert!(!archive.main.has_archive_comment());
     assert_eq!(
         archive.archive_comment().unwrap().as_deref(),
         Some(b"rar29 archive note\r\n".as_slice())
@@ -2261,6 +2340,7 @@ fn writes_rar29_old_style_comments_that_reader_decodes() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_rar29_archive_comment_with_empty_auto_members() {
     let features = FeatureSet::store_only();
     let entries = [
@@ -2305,6 +2385,7 @@ fn writes_rar29_archive_comment_with_empty_auto_members() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_rar3_newsub_archive_comment_that_reader_decodes() {
     for target in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
         let features = FeatureSet::store_only();
@@ -2344,6 +2425,7 @@ fn writes_rar3_newsub_archive_comment_that_reader_decodes() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar15_writer_downgrades_unix_metadata_for_unrar_compatibility() {
     let unix_regular_file = 0o100664;
     let entries = [StoredEntry {
@@ -2384,6 +2466,7 @@ fn rar15_writer_downgrades_unix_metadata_for_unrar_compatibility() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_compressed_rar15_archive_that_reader_extracts() {
     let entries = [
         FileEntry {
@@ -2423,6 +2506,7 @@ fn writes_compressed_rar15_archive_that_reader_extracts() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar15_writer_levels_control_unpack15_encoder_policy() {
     let mut data: Vec<_> = (0..5000).map(|index| (index * 73 + 19) as u8).collect();
     data.extend_from_within(..256);
@@ -2454,6 +2538,7 @@ fn rar15_writer_levels_control_unpack15_encoder_policy() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar15_solid_level_zero_stores_each_member_without_a_solid_dependency() {
     let entries = [
         FileEntry {
@@ -2490,6 +2575,7 @@ fn rar15_solid_level_zero_stores_each_member_without_a_solid_dependency() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn stored_writer_refuses_solid_option_before_emitting_members() {
     let entries = [
         StoredEntry {
@@ -2530,6 +2616,7 @@ fn stored_writer_refuses_solid_option_before_emitting_members() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn later_legacy_solid_level_zero_stores_each_member() {
     let entries = [
         FileEntry {
@@ -2576,6 +2663,7 @@ fn later_legacy_solid_level_zero_stores_each_member() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_literal_compressed_rar20_archive_that_reader_extracts() {
     let entries = [
         FileEntry {
@@ -2646,6 +2734,7 @@ fn writes_literal_compressed_rar20_archive_that_reader_extracts() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar20_writer_uses_audio_block_for_pcm_like_payload_when_smaller() {
     let mut payload = Vec::new();
     for sample in 0..8192i16 {
@@ -2680,14 +2769,15 @@ fn rar20_writer_uses_audio_block_for_pcm_like_payload_when_smaller() {
 }
 
 #[test]
-fn rar20_writer_uses_audio_block_for_boat_modern_english_fixture() {
+#[cfg(feature = "write")]
+fn rar20_writer_uses_audio_block_for_synthetic_speech_fixture() {
     let source = std::fs::read(fixture("rar250/unpack20_audio_text.rar")).unwrap();
     let source_archive = Archive::parse(&source).unwrap();
     let source_entries = collect_extract(&source_archive).unwrap();
     let payload = &source_entries[0].data;
     let lz_packed = rars::codec::rar20::unpack20_encode_literals(payload).unwrap();
     let entries = [FileEntry {
-        name: b"BoatModernEnglish.wav",
+        name: b"SyntheticSpeech.wav",
         data: payload,
         file_time: 0x5a21_0000,
         file_attr: 0x20,
@@ -2712,6 +2802,7 @@ fn rar20_writer_uses_audio_block_for_boat_modern_english_fixture() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar20_writer_uses_repeat_last_for_regular_pcm_fixture() {
     let source = std::fs::read(fixture("rar250/AUDIO.RAR")).unwrap();
     let source_archive = Archive::parse(&source).unwrap();
@@ -2744,6 +2835,7 @@ fn rar20_writer_uses_repeat_last_for_regular_pcm_fixture() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar20_writer_stamps_requested_method_levels() {
     let payload = b"rar20 level method payload alpha beta gamma\n".repeat(64);
     let entries = [FileEntry {
@@ -2773,6 +2865,7 @@ fn rar20_writer_stamps_requested_method_levels() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar20_writer_stores_member_when_lz_payload_would_grow() {
     let payload = (0..41u16)
         .map(|index| {
@@ -2805,6 +2898,7 @@ fn rar20_writer_stores_member_when_lz_payload_would_grow() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_encrypted_rar20_archives_that_reader_extracts_with_password() {
     let features = FeatureSet::store_only();
     let options = WriterOptions::new(ArchiveVersion::Rar20, features);
@@ -2863,6 +2957,7 @@ fn writes_encrypted_rar20_archives_that_reader_extracts_with_password() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_encrypted_rar29_archives_that_reader_extracts_with_password() {
     let features = FeatureSet::store_only();
     let options = WriterOptions::new(ArchiveVersion::Rar29, features);
@@ -2923,6 +3018,7 @@ fn writes_encrypted_rar29_archives_that_reader_extracts_with_password() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_literal_compressed_rar29_archive_that_reader_extracts() {
     let entries = [
         FileEntry {
@@ -2992,6 +3088,7 @@ fn writes_literal_compressed_rar29_archive_that_reader_extracts() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_solid_compressed_rar29_rar30_and_rar40_archives_that_reader_extracts() {
     for target in [
         ArchiveVersion::Rar29,
@@ -3040,6 +3137,7 @@ fn writes_solid_compressed_rar29_rar30_and_rar40_archives_that_reader_extracts()
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_solid_compressed_rar20_archive_that_reader_extracts() {
     let shared = b"RAR 2.0 solid writer shared dictionary phrase alpha beta gamma.\n";
     let first_data = shared.repeat(64);
@@ -3090,6 +3188,7 @@ fn writes_solid_compressed_rar20_archive_that_reader_extracts() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_solid_rar20_archive_across_table_boundary_and_multiple_history_members() {
     let first_data: Vec<_> = (0u8..=255).cycle().take(4096).collect();
     let phrase = b"RAR 2.0 solid table boundary phrase alpha beta gamma.\n";
@@ -3160,6 +3259,7 @@ fn writes_solid_rar20_archive_across_table_boundary_and_multiple_history_members
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn compressed_rar29_writer_stores_incompressible_member_when_smaller() {
     let mut state = 0x1234_5678u32;
     let data: Vec<_> = (0..8192)
@@ -3194,6 +3294,7 @@ fn compressed_rar29_writer_stores_incompressible_member_when_smaller() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn solid_rar29_writer_stores_incompressible_member_and_resets_solid_run() {
     let first_data = b"solid reset phrase alpha beta gamma ".repeat(96);
     let mut state = 0x2468_ace0u32;
@@ -3261,6 +3362,7 @@ fn solid_rar29_writer_stores_incompressible_member_and_resets_solid_run() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn solid_rar29_explicit_filter_codes_members_into_one_chain() {
     let first_data = b"solid filtered phrase alpha beta gamma ".repeat(96);
     let mut state = 0x1357_9bdfu32;
@@ -3331,11 +3433,9 @@ fn solid_rar29_explicit_filter_codes_members_into_one_chain() {
     assert_eq!(extracted[2].data, second_data);
 }
 
-/// `--no-filter` reaches the writer as a filter policy, and only an explicit
-/// filter was routed through the solid chain, so asking for no filter used to
-/// cost the whole benefit of `--solid` while the members still claimed to
-/// continue a chain that was never built.
+/// `--no-filter` reaches the writer as a filter policy.
 #[test]
+#[cfg(feature = "write")]
 fn a_solid_chain_survives_asking_for_no_filter() {
     let mut state = 0x51ed_2701u32;
     let payload: Vec<u8> = (0..900)
@@ -3380,9 +3480,9 @@ fn a_solid_chain_survives_asking_for_no_filter() {
 }
 
 /// An explicit filter over a zero-byte member asks for a 0..0 range, which the
-/// codec refuses. One empty file in a directory used to compress every other
-/// member and then fail at the last step, writing no archive at all.
+/// codec refuses.
 #[test]
+#[cfg(feature = "write")]
 fn an_empty_member_is_written_under_every_explicit_filter() {
     let payload = b"filter me \xe8\x00\x00\x00\x00 and me too\n".repeat(64);
     for kind in [
@@ -3433,6 +3533,7 @@ fn an_empty_member_is_written_under_every_explicit_filter() {
 /// place, so the member after it decodes against a dictionary its own flags
 /// told the reader to discard.
 #[test]
+#[cfg(feature = "write")]
 fn an_empty_member_keeps_a_filtered_solid_chain_intact() {
     // Low internal repetition, so the first member packs large and a repeat of
     // it can only be small if the chain is genuinely reaching back.
@@ -3507,9 +3608,8 @@ fn an_empty_member_keeps_a_filtered_solid_chain_intact() {
     assert_eq!(extracted[2].data, payload);
 }
 
-/// A filtered member used to be coded on its own whatever the archive said,
-/// while its header still claimed to continue the chain.
 #[test]
+#[cfg(feature = "write")]
 fn a_solid_rar29_chain_survives_a_filter_and_stays_solid() {
     let member = |seed: u32, len: usize| -> Vec<u8> {
         let mut state = seed;
@@ -3585,6 +3685,7 @@ fn a_solid_rar29_chain_survives_a_filter_and_stays_solid() {
 /// leaves three values the match finder eats. Filler in between keeps the
 /// member from being one long repeat and differs per seed, so the second
 /// member of the chain is not simply a copy of the first.
+#[cfg(feature = "write")]
 fn call_heavy_x86(seed: u32, calls: usize) -> Vec<u8> {
     const TARGETS: [u32; 3] = [0x1000, 0x2400, 0x3800];
     let mut data = Vec::with_capacity(calls * 16);
@@ -3604,6 +3705,7 @@ fn call_heavy_x86(seed: u32, calls: usize) -> Vec<u8> {
     data
 }
 
+#[cfg(feature = "write")]
 fn solid_rar29_entries<'a>(first: &'a [u8], second: &'a [u8]) -> [FileEntry<'a>; 2] {
     [
         FileEntry {
@@ -3627,10 +3729,10 @@ fn solid_rar29_entries<'a>(first: &'a [u8], second: &'a [u8]) -> [FileEntry<'a>;
     ]
 }
 
-/// A solid archive used to refuse the search outright, on the grounds that a
-/// candidate can only be measured against the history behind it. It can be:
-/// the chain codes each one for real and keeps the smallest.
+/// A candidate can only be measured against the history behind it, so the
+/// chain codes each one for real and keeps the smallest.
 #[test]
+#[cfg(feature = "write")]
 fn a_solid_rar29_chain_searches_for_a_filter() {
     let first = call_heavy_x86(0x1234_5678, 400);
     let second = call_heavy_x86(0x2bad_c0de, 400);
@@ -3666,6 +3768,7 @@ fn a_solid_rar29_chain_searches_for_a_filter() {
 /// The unfiltered member is one of the candidates, so the search cannot make a
 /// member larger however unpromising its bytes are.
 #[test]
+#[cfg(feature = "write")]
 fn a_solid_rar29_search_never_loses_to_leaving_the_bytes_alone() {
     let mut state = 0x8765_4321u32;
     let noise: Vec<u8> = (0..40_000)
@@ -3701,6 +3804,7 @@ fn a_solid_rar29_search_never_loses_to_leaving_the_bytes_alone() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn auto_filtered_rar29_writer_stores_incompressible_member_when_smaller() {
     let mut state = 0x8765_4321u32;
     let data: Vec<_> = (0..8192)
@@ -3736,6 +3840,7 @@ fn auto_filtered_rar29_writer_stores_incompressible_member_when_smaller() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn auto_filtered_rar29_writer_chooses_ppmd_for_text_when_smaller() {
     let mut payload = Vec::new();
     for index in 0..512 {
@@ -3779,6 +3884,7 @@ fn auto_filtered_rar29_writer_chooses_ppmd_for_text_when_smaller() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn default_rar29_writer_uses_auto_policy_for_text() {
     let payload = b"rar29 default auto text alpha beta gamma alpha beta gamma\n".repeat(512);
     let entries = [FileEntry {
@@ -3809,6 +3915,7 @@ fn default_rar29_writer_uses_auto_policy_for_text() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn auto_filtered_rar29_writer_improves_x86_relative_calls() {
     let mut payload = Vec::new();
     payload.extend((0..2048).map(|index| (index * 37 + 11) as u8));
@@ -3853,6 +3960,7 @@ fn auto_filtered_rar29_writer_improves_x86_relative_calls() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn default_rar29_writer_uses_auto_policy_for_x86() {
     let mut payload = Vec::new();
     payload.extend((0..2048).map(|index| (index * 37 + 11) as u8));
@@ -3892,6 +4000,7 @@ fn default_rar29_writer_uses_auto_policy_for_x86() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_writer_levels_increase_lz_match_effort() {
     let payload = level_sensitive_payload();
     let entries = [FileEntry {
@@ -3946,10 +4055,11 @@ fn rar29_family_writer_levels_increase_lz_match_effort() {
 /// floored at what the target's decoders expect. The pairs below are what
 /// WinRAR declares for members of that size in our own fixtures.
 ///
-/// A fixed default was wrong in both directions. 128K lost half the ratio on
-/// content whose repeats sit further apart than that, and RAR 2.9's old 1M
-/// default made a reader allocate a megabyte to unpack thirty bytes.
+/// A fixed default is wrong in both directions: 128K loses half the ratio on
+/// content whose repeats sit further apart, and 1M makes a reader allocate a
+/// megabyte to unpack thirty bytes.
 #[test]
+#[cfg(feature = "write")]
 fn the_writer_fits_the_dictionary_to_the_member() {
     for (content, expected) in [
         (26usize, 128 * 1024usize),
@@ -3995,6 +4105,7 @@ fn the_writer_fits_the_dictionary_to_the_member() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_writer_stamps_requested_dictionary_size() {
     let entries = [FileEntry {
         name: b"dictionary.txt",
@@ -4022,6 +4133,7 @@ fn rar29_family_writer_stamps_requested_dictionary_size() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_compressed_writer_level_zero_stores_member() {
     let payload = b"level zero should store even through compressed writer\n".repeat(8);
     let entries = [FileEntry {
@@ -4054,6 +4166,7 @@ fn rar29_family_compressed_writer_level_zero_stores_member() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_writer_stamps_requested_lz_method_levels() {
     let payload = b"level method stamp payload alpha beta gamma delta\n".repeat(128);
     let entries = [FileEntry {
@@ -4087,6 +4200,7 @@ fn rar29_family_writer_stamps_requested_lz_method_levels() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_writer_stores_small_incompressible_member_when_smaller() {
     let data: Vec<_> = (0..41u8)
         .map(|index| index.wrapping_mul(37).wrapping_add(11))
@@ -4116,6 +4230,7 @@ fn rar29_family_writer_stores_small_incompressible_member_when_smaller() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_writer_level_three_uses_lz_and_level_five_uses_auto_policy() {
     let payload = b"fn alpha() { beta(gamma); }\nlet words = alpha beta gamma delta;\n".repeat(512);
     let entries = [FileEntry {
@@ -4156,6 +4271,7 @@ fn rar29_family_writer_level_three_uses_lz_and_level_five_uses_auto_policy() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_writer_middle_levels_use_lz_filter_policy_without_ppmd() {
     let mut payload = Vec::new();
     payload.extend((0..2048).map(|index| (index * 37 + 11) as u8));
@@ -4207,6 +4323,7 @@ fn rar29_family_writer_middle_levels_use_lz_filter_policy_without_ppmd() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn rar29_family_level_four_stamps_method_and_round_trips_lazy_payload() {
     let payload = b"abcdXbcdYYYYYYYYYYYYabcdYYYYYYYYYYYY".repeat(64);
     let entries = [FileEntry {
@@ -4249,6 +4366,7 @@ fn rar29_family_level_four_stamps_method_and_round_trips_lazy_payload() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn default_rar29_writer_uses_auto_policy_for_audio_shaped_data() {
     let mut payload = Vec::new();
     for sample in 0..16_384i16 {
@@ -4295,6 +4413,7 @@ fn default_rar29_writer_uses_auto_policy_for_audio_shaped_data() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn auto_filtered_rar29_writer_spans_separated_x86_call_clusters() {
     let mut payload = Vec::new();
     payload.extend((0..12_000).map(|index| (index * 37 + 11) as u8));
@@ -4354,11 +4473,11 @@ fn auto_filtered_rar29_writer_spans_separated_x86_call_clusters() {
     assert_eq!(collect_extract(&auto).unwrap()[0].data, payload);
 }
 
-/// The method byte names the level, not the engine. It used to be stamped 0x35
-/// for every PPMd payload, which was only ever right at level 5: WinRAR 3.00
-/// writes 0x34 on the PPMd archive it produces at -m4, and RAR 2.9 signals the
-/// engine inside the stream, which is why our decoder takes no method byte.
+/// The method byte names the level, not the engine: WinRAR 3.00 writes 0x34
+/// on the PPMd archive it produces at -m4, and RAR 2.9 signals the engine
+/// inside the stream, which is why our decoder takes no method byte.
 #[test]
+#[cfg(feature = "write")]
 fn ppmd_rar29_writer_stamps_the_level_and_still_reads_back_as_ppmd() {
     let mut payload = b"rar29 ppmd writer text alpha beta gamma delta\n".repeat(128);
     payload.extend_from_slice(&[2, 2, 2, b'p', b'p', b'm', b'd']);
@@ -4403,6 +4522,7 @@ fn ppmd_rar29_writer_stamps_the_level_and_still_reads_back_as_ppmd() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn ppmd_rar29_writer_uses_period_compatible_lz_escapes_for_repeated_data() {
     let phrase = b"rar29 ppmd writer repeated distance phrase ";
     let mut payload = b"seed "
@@ -4442,6 +4562,7 @@ fn ppmd_rar29_writer_uses_period_compatible_lz_escapes_for_repeated_data() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn ppmd_rar29_writer_embeds_vm_filter_record() {
     let payload = b"\xe8\0\0\0\0rar29 ppmd embedded e8 filter payload\n".repeat(16);
     let entries = [FileEntry {
@@ -4469,6 +4590,7 @@ fn ppmd_rar29_writer_embeds_vm_filter_record() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn solid_rar29_forced_ppmd_keeps_explicit_filters_self_contained() {
     let first = b"\xe8\0\0\0\0first filtered ppmd payload\n".repeat(16);
     let second = b"\xe8\0\0\0\0second filtered ppmd payload\n".repeat(16);
@@ -4508,6 +4630,7 @@ fn solid_rar29_forced_ppmd_keeps_explicit_filters_self_contained() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_solid_compressed_rar15_archive_that_reader_extracts() {
     let entries = [
         FileEntry {
@@ -4551,6 +4674,7 @@ fn writes_solid_compressed_rar15_archive_that_reader_extracts() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_encrypted_rar15_archives_that_reader_extracts_with_password() {
     let features = FeatureSet::store_only();
 
@@ -4601,6 +4725,7 @@ fn writes_encrypted_rar15_archives_that_reader_extracts_with_password() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_aes_encrypted_rar3_and_rar4_archives_that_reader_extracts_with_password() {
     let features = FeatureSet::store_only();
 
@@ -4666,6 +4791,7 @@ fn writes_aes_encrypted_rar3_and_rar4_archives_that_reader_extracts_with_passwor
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_header_encrypted_rar3_and_rar4_archives_that_reader_extracts_with_password() {
     for target in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
         let mut features = FeatureSet::store_only();
@@ -4704,6 +4830,7 @@ fn writes_header_encrypted_rar3_and_rar4_archives_that_reader_extracts_with_pass
 /// looks, which is why every header-encrypted archive we wrote was unreadable in
 /// 7-Zip and nothing said so.
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn a_header_encrypted_archive_ends_with_an_end_of_archive_block() {
     for target in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
         let mut features = FeatureSet::store_only();
@@ -4729,6 +4856,7 @@ fn a_header_encrypted_archive_ends_with_an_end_of_archive_block() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_solid_header_encrypted_rar3_and_rar4_archives_that_reader_extracts_with_password() {
     for target in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
         let mut features = FeatureSet::store_only();
@@ -4774,6 +4902,7 @@ fn writes_solid_header_encrypted_rar3_and_rar4_archives_that_reader_extracts_wit
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn rar3_and_rar4_aes_writer_uses_fresh_salts() {
     let features = FeatureSet::store_only();
     let entry = [FileEntry {
@@ -4810,6 +4939,7 @@ fn rar3_and_rar4_aes_writer_uses_fresh_salts() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_stored_rar15_volume_set_that_reader_reassembles() {
     let entry = StoredEntry {
         name: b"split-store.bin",
@@ -4821,7 +4951,10 @@ fn writes_stored_rar15_volume_set_that_reader_reassembles() {
         file_comment: None,
     };
 
-    let parts = write_stored_volumes(entry, WriterOptions::default(), 10).unwrap();
+    let parts = volume_size::sized_for_payload(10, |volume_size| {
+        write_stored_volumes(entry, WriterOptions::default(), volume_size)
+    })
+    .unwrap();
     assert_eq!(parts.len(), 4);
 
     let archives: Vec<_> = parts
@@ -4842,10 +4975,10 @@ fn writes_stored_rar15_volume_set_that_reader_reassembles() {
     assert_eq!(extracted[0].data, entry.data);
 }
 
-/// Compressing well enough to need only one volume used to be an error, so a
-/// script with a fixed `--volume-size` could start failing because compression
-/// improved. RAR 5 always wrote the single volume; the legacy writers refused.
+/// A script with a fixed `--volume-size` must not start failing because
+/// compression improved.
 #[test]
+#[cfg(feature = "write")]
 fn a_volume_set_that_fits_in_one_volume_is_written_not_refused() {
     let entry = StoredEntry {
         name: b"fits-in-one.bin",
@@ -4878,6 +5011,7 @@ fn a_volume_set_that_fits_in_one_volume_is_written_not_refused() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_compressed_rar15_volume_set_that_reader_reassembles() {
     let entry = FileEntry {
         name: b"split-compressed.txt",
@@ -4889,7 +5023,10 @@ fn writes_compressed_rar15_volume_set_that_reader_reassembles() {
         file_comment: None,
     };
 
-    let parts = write_compressed_volumes(entry, WriterOptions::default(), 8).unwrap();
+    let parts = volume_size::sized_for_payload(8, |volume_size| {
+        write_compressed_volumes(entry, WriterOptions::default(), volume_size)
+    })
+    .unwrap();
     assert!(parts.len() >= 2);
 
     let archives: Vec<_> = parts
@@ -4907,13 +5044,18 @@ fn writes_compressed_rar15_volume_set_that_reader_reassembles() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn solid_compressed_volume_sets_keep_the_solid_main_flag() {
     let data = b"solid split payload solid split payload ".repeat(32);
     for (target, encrypted_headers) in [
         (ArchiveVersion::Rar20, false),
         (ArchiveVersion::Rar29, false),
         (ArchiveVersion::Rar30, true),
-    ] {
+    ]
+    .into_iter()
+    // Encrypted rows need the encryption feature.
+    .filter(|&(_, encrypted)| cfg!(feature = "encryption") || !encrypted)
+    {
         let mut features = FeatureSet::store_only();
         features.solid = true;
         features.header_encryption = encrypted_headers;
@@ -4926,8 +5068,19 @@ fn solid_compressed_volume_sets_keep_the_solid_main_flag() {
             password: encrypted_headers.then_some(b"password".as_slice()),
             file_comment: None,
         };
-        let parts =
-            write_compressed_volumes(entry, WriterOptions::new(target, features), 24).unwrap();
+        let options = WriterOptions::new(target, features);
+        let parts = volume_size::sized_for_payload_probed(
+            24,
+            |volume_size| {
+                let probe = FileEntry {
+                    data: &entry.data[..1],
+                    ..entry
+                };
+                write_compressed_volumes(probe, options, volume_size)
+            },
+            |volume_size| write_compressed_volumes(entry, options, volume_size),
+        )
+        .unwrap();
         assert!(parts.len() > 1, "{target:?}");
         let archives: Vec<_> = parts
             .iter()
@@ -4943,6 +5096,7 @@ fn solid_compressed_volume_sets_keep_the_solid_main_flag() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn compressed_rar29_volumes_keep_requested_dictionary_size() {
     let data = b"dictionary override across split volumes ".repeat(16);
     let entry = FileEntry {
@@ -4956,7 +5110,10 @@ fn compressed_rar29_volumes_keep_requested_dictionary_size() {
     };
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only())
         .with_dictionary_size(2 * 1024 * 1024);
-    let parts = write_compressed_volumes(entry, options, 24).unwrap();
+    let parts = volume_size::sized_for_payload(24, |volume_size| {
+        write_compressed_volumes(entry, options, volume_size)
+    })
+    .unwrap();
     assert!(parts.len() > 1);
     let archives: Vec<_> = parts
         .iter()
@@ -4969,6 +5126,7 @@ fn compressed_rar29_volumes_keep_requested_dictionary_size() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_compressed_rar20_volume_set_that_reader_reassembles() {
     let entry = FileEntry {
         name: b"split-rar20-compressed.txt",
@@ -4981,7 +5139,10 @@ fn writes_compressed_rar20_volume_set_that_reader_reassembles() {
     };
     let options = WriterOptions::new(ArchiveVersion::Rar20, FeatureSet::store_only());
 
-    let parts = write_compressed_volumes(entry, options, 8).unwrap();
+    let parts = volume_size::sized_for_payload(8, |volume_size| {
+        write_compressed_volumes(entry, options, volume_size)
+    })
+    .unwrap();
     assert!(parts.len() >= 2);
 
     let archives: Vec<_> = parts
@@ -5001,6 +5162,7 @@ fn writes_compressed_rar20_volume_set_that_reader_reassembles() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn writes_compressed_rar29_volume_set_that_reader_reassembles() {
     let entry = FileEntry {
         name: b"split-rar29-compressed.txt",
@@ -5013,7 +5175,10 @@ fn writes_compressed_rar29_volume_set_that_reader_reassembles() {
     };
     let options = WriterOptions::new(ArchiveVersion::Rar29, FeatureSet::store_only());
 
-    let parts = write_compressed_volumes(entry, options, 8).unwrap();
+    let parts = volume_size::sized_for_payload(8, |volume_size| {
+        write_compressed_volumes(entry, options, volume_size)
+    })
+    .unwrap();
     assert!(parts.len() >= 2);
 
     let archives: Vec<_> = parts
@@ -5033,6 +5198,7 @@ fn writes_compressed_rar29_volume_set_that_reader_reassembles() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_encrypted_rar15_volume_sets_that_reader_reassembles_with_password() {
     let features = FeatureSet::store_only();
     let options = WriterOptions::new(ArchiveVersion::Rar15, features);
@@ -5046,7 +5212,10 @@ fn writes_encrypted_rar15_volume_sets_that_reader_reassembles_with_password() {
         password: Some(b"password"),
         file_comment: None,
     };
-    let stored_parts = write_stored_volumes(stored, options, 24).unwrap();
+    let stored_parts = volume_size::sized_for_payload(24, |volume_size| {
+        write_stored_volumes(stored, options, volume_size)
+    })
+    .unwrap();
     let stored_archives: Vec<_> = stored_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5069,7 +5238,10 @@ fn writes_encrypted_rar15_volume_sets_that_reader_reassembles_with_password() {
         password: Some(b"password"),
         file_comment: None,
     };
-    let compressed_parts = write_compressed_volumes(compressed, options, 24).unwrap();
+    let compressed_parts = volume_size::sized_for_payload(24, |volume_size| {
+        write_compressed_volumes(compressed, options, volume_size)
+    })
+    .unwrap();
     let compressed_archives: Vec<_> = compressed_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5089,6 +5261,7 @@ fn writes_encrypted_rar15_volume_sets_that_reader_reassembles_with_password() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_encrypted_rar20_volume_sets_that_reader_reassembles_with_password() {
     let features = FeatureSet::store_only();
     let options = WriterOptions::new(ArchiveVersion::Rar20, features);
@@ -5102,7 +5275,10 @@ fn writes_encrypted_rar20_volume_sets_that_reader_reassembles_with_password() {
         password: Some(b"password"),
         file_comment: None,
     };
-    let stored_parts = write_stored_volumes(stored, options, 24).unwrap();
+    let stored_parts = volume_size::sized_for_payload(24, |volume_size| {
+        write_stored_volumes(stored, options, volume_size)
+    })
+    .unwrap();
     let stored_archives: Vec<_> = stored_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5131,7 +5307,10 @@ fn writes_encrypted_rar20_volume_sets_that_reader_reassembles_with_password() {
         password: Some(b"password"),
         file_comment: None,
     };
-    let compressed_parts = write_compressed_volumes(compressed, options, 24).unwrap();
+    let compressed_parts = volume_size::sized_for_payload(24, |volume_size| {
+        write_compressed_volumes(compressed, options, volume_size)
+    })
+    .unwrap();
     let compressed_archives: Vec<_> = compressed_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5149,6 +5328,7 @@ fn writes_encrypted_rar20_volume_sets_that_reader_reassembles_with_password() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_encrypted_rar29_volume_sets_that_reader_reassembles_with_password() {
     let features = FeatureSet::store_only();
     let options = WriterOptions::new(ArchiveVersion::Rar29, features);
@@ -5162,7 +5342,10 @@ fn writes_encrypted_rar29_volume_sets_that_reader_reassembles_with_password() {
         password: Some(b"password"),
         file_comment: None,
     };
-    let stored_parts = write_stored_volumes(stored, options, 24).unwrap();
+    let stored_parts = volume_size::sized_for_payload(24, |volume_size| {
+        write_stored_volumes(stored, options, volume_size)
+    })
+    .unwrap();
     let stored_archives: Vec<_> = stored_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5195,7 +5378,10 @@ fn writes_encrypted_rar29_volume_sets_that_reader_reassembles_with_password() {
         password: Some(b"password"),
         file_comment: None,
     };
-    let compressed_parts = write_compressed_volumes(compressed, options, 24).unwrap();
+    let compressed_parts = volume_size::sized_for_payload(24, |volume_size| {
+        write_compressed_volumes(compressed, options, volume_size)
+    })
+    .unwrap();
     let compressed_archives: Vec<_> = compressed_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5217,6 +5403,7 @@ fn writes_encrypted_rar29_volume_sets_that_reader_reassembles_with_password() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_encrypted_rar3_and_rar4_volume_sets_that_reader_reassembles_with_password() {
     for target in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
         assert_encrypted_rar3_volume_sets_round_trip(target);
@@ -5224,12 +5411,14 @@ fn writes_encrypted_rar3_and_rar4_volume_sets_that_reader_reassembles_with_passw
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn writes_header_encrypted_rar3_and_rar4_volume_sets_that_reader_reassembles_with_password() {
     for target in [ArchiveVersion::Rar30, ArchiveVersion::Rar40] {
         assert_header_encrypted_rar3_volume_sets_round_trip(target);
     }
 }
 
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn assert_encrypted_rar3_volume_sets_round_trip(target: ArchiveVersion) {
     let features = FeatureSet::store_only();
     let options = WriterOptions::new(target, features);
@@ -5243,7 +5432,10 @@ fn assert_encrypted_rar3_volume_sets_round_trip(target: ArchiveVersion) {
         password: Some(b"password"),
         file_comment: None,
     };
-    let stored_parts = write_stored_volumes(stored, options, 10).unwrap();
+    let stored_parts = volume_size::sized_for_payload(10, |volume_size| {
+        write_stored_volumes(stored, options, volume_size)
+    })
+    .unwrap();
     let stored_archives: Vec<_> = stored_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5279,7 +5471,10 @@ fn assert_encrypted_rar3_volume_sets_round_trip(target: ArchiveVersion) {
         password: Some(b"password"),
         file_comment: None,
     };
-    let compressed_parts = write_compressed_volumes(compressed, options, 8).unwrap();
+    let compressed_parts = volume_size::sized_for_payload(8, |volume_size| {
+        write_compressed_volumes(compressed, options, volume_size)
+    })
+    .unwrap();
     let compressed_archives: Vec<_> = compressed_parts
         .iter()
         .map(|part| Archive::parse(part).unwrap())
@@ -5307,6 +5502,7 @@ fn assert_encrypted_rar3_volume_sets_round_trip(target: ArchiveVersion) {
     assert_eq!(extracted[0].data, compressed.data);
 }
 
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn assert_header_encrypted_rar3_volume_sets_round_trip(target: ArchiveVersion) {
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
@@ -5321,7 +5517,18 @@ fn assert_header_encrypted_rar3_volume_sets_round_trip(target: ArchiveVersion) {
         password: Some(b"password"),
         file_comment: None,
     };
-    let stored_parts = write_stored_volumes(stored, options, 24).unwrap();
+    let stored_parts = volume_size::sized_for_payload_probed(
+        24,
+        |volume_size| {
+            let probe = StoredEntry {
+                data: &stored.data[..1],
+                ..stored
+            };
+            write_stored_volumes(probe, options, volume_size)
+        },
+        |volume_size| write_stored_volumes(stored, options, volume_size),
+    )
+    .unwrap();
     assert!(matches!(
         Archive::parse(&stored_parts[0]),
         Err(Error::NeedPassword)
@@ -5349,7 +5556,18 @@ fn assert_header_encrypted_rar3_volume_sets_round_trip(target: ArchiveVersion) {
         password: Some(b"password"),
         file_comment: None,
     };
-    let compressed_parts = write_compressed_volumes(compressed, options, 24).unwrap();
+    let compressed_parts = volume_size::sized_for_payload_probed(
+        24,
+        |volume_size| {
+            let probe = FileEntry {
+                data: &compressed.data[..1],
+                ..compressed
+            };
+            write_compressed_volumes(probe, options, volume_size)
+        },
+        |volume_size| write_compressed_volumes(compressed, options, volume_size),
+    )
+    .unwrap();
     assert!(matches!(
         Archive::parse(&compressed_parts[0]),
         Err(Error::NeedPassword)
@@ -5408,6 +5626,7 @@ fn extracts_rars_generated_rar15_writer_oracles() {
 /// The other oracles in that directory are pinned by size and CRC alone. This
 /// one is pinned byte for byte, because the file comment inside it is the one
 /// piece of the RAR 1.5 header layout the writer got wrong for six releases.
+#[cfg(feature = "write")]
 fn rars_generated_comments_archive() -> Vec<u8> {
     let entries = [FileEntry {
         name: b"payload.txt",
@@ -5424,7 +5643,7 @@ fn rars_generated_comments_archive() -> Vec<u8> {
 }
 
 #[test]
-fn extracts_rars_generated_rar15_comments_and_encryption_oracles() {
+fn extracts_rars_generated_rar15_comment_oracle() {
     let comment_bytes = std::fs::read(fixture("rars_generated/comments.rar")).unwrap();
     let comment_archive = Archive::parse(&comment_bytes).unwrap();
     assert_eq!(
@@ -5440,6 +5659,12 @@ fn extracts_rars_generated_rar15_comments_and_encryption_oracles() {
         collect_extract(&comment_archive).unwrap()[0].data,
         RARS_GENERATED_PAYLOAD
     );
+}
+
+#[test]
+#[cfg(feature = "write")]
+fn writer_matches_rars_generated_rar15_comment_oracle() {
+    let comment_bytes = std::fs::read(fixture("rars_generated/comments.rar")).unwrap();
     let mut generated = rars_generated_comments_archive();
     let generated_archive = Archive::parse(&generated).unwrap();
     let producer = generated_archive.new_subs().next().unwrap();
@@ -5449,7 +5674,11 @@ fn extracts_rars_generated_rar15_comments_and_encryption_oracles() {
     // producer record, the archive and file comment bytes must stay identical.
     generated.drain(producer.file.block.offset..producer.file.packed_range.end);
     assert_eq!(comment_bytes, generated);
+}
 
+#[test]
+#[cfg(feature = "encryption")]
+fn extracts_rars_generated_rar15_encryption_oracle() {
     let encrypted_bytes = std::fs::read(fixture("rars_generated/encrypted.rar")).unwrap();
     let encrypted_archive = Archive::parse(&encrypted_bytes).unwrap();
     assert!(matches!(
@@ -5463,7 +5692,7 @@ fn extracts_rars_generated_rar15_comments_and_encryption_oracles() {
 }
 
 #[test]
-fn extracts_rars_generated_rar15_writer_volume_oracles() {
+fn extracts_rars_generated_rar15_stored_volume_oracle() {
     let stored_archives: Vec<_> = [
         "rars_generated/split-store.rar",
         "rars_generated/split-store.r00",
@@ -5475,7 +5704,11 @@ fn extracts_rars_generated_rar15_writer_volume_oracles() {
     let stored = collect_extract_volumes(&stored_archives).unwrap();
     assert_eq!(stored[0].name, b"payload.txt");
     assert_eq!(stored[0].data, RARS_GENERATED_PAYLOAD);
+}
 
+#[test]
+#[cfg(feature = "encryption")]
+fn extracts_rars_generated_rar15_encrypted_volume_oracle() {
     let encrypted_archives: Vec<_> = [
         "rars_generated/split-encrypted.rar",
         "rars_generated/split-encrypted.r00",
@@ -5494,9 +5727,9 @@ fn extracts_rars_generated_rar15_writer_volume_oracles() {
     assert_eq!(encrypted[0].data, RARS_GENERATED_PAYLOAD);
 }
 
-/// RAR 1.5 has no header encryption, and used to be told so only by a message
-/// naming neither the option nor a format that does support it.
+/// RAR 1.5 has no header encryption, and the error says so by name.
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn rar15_writer_rejects_header_encryption_by_name() {
     let mut features = FeatureSet::store_only();
     features.header_encryption = true;
@@ -5522,6 +5755,7 @@ fn rar15_writer_rejects_header_encryption_by_name() {
             rars::PlanShape::new(),
         ),
         vec![
+            ArchiveVersion::Rar29,
             ArchiveVersion::Rar30,
             ArchiveVersion::Rar40,
             ArchiveVersion::Rar50,
@@ -5643,6 +5877,7 @@ fn decodes_rar15_compressed_old_style_archive_comment() {
 }
 
 #[test]
+#[cfg(feature = "write")]
 fn a_written_file_comment_matches_the_block_winrar_writes() {
     let winrar = std::fs::read(fixture("rar202/comment_nopsw.rar")).unwrap();
     let entries = [StoredEntry {
@@ -5669,6 +5904,7 @@ fn a_written_file_comment_matches_the_block_winrar_writes() {
 }
 
 #[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
 fn an_encrypted_member_with_a_comment_keeps_its_header_checksum() {
     // The comment sits outside the header CRC, the salt inside it. Reading the
     // salt as part of the comment cost eight bytes of coverage and left an
@@ -5702,6 +5938,7 @@ fn an_encrypted_member_with_a_comment_keeps_its_header_checksum() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_rar202_encrypted_files_with_rar20_cipher() {
     let bytes = std::fs::read(fixture("rar202/comment_psw.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -5725,6 +5962,7 @@ fn extracts_rar202_encrypted_files_with_rar20_cipher() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar20_encrypted_file_as_password_error() {
     let bytes = std::fs::read(fixture("rar202/comment_psw.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -5736,6 +5974,7 @@ fn rejects_wrong_password_for_rar20_encrypted_file_as_password_error() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn header_encrypted_rar3_archive_requires_password_to_parse() {
     let bytes = std::fs::read(fixture("encrypted/header_enc_1234.rar")).unwrap();
 
@@ -5743,6 +5982,7 @@ fn header_encrypted_rar3_archive_requires_password_to_parse() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn header_encrypted_rar3_rejects_non_utf8_password_before_decryption() {
     let bytes = std::fs::read(fixture("encrypted/header_enc_1234.rar")).unwrap();
     let expected = |result: Result<Archive, Error>| {
@@ -5762,6 +6002,7 @@ fn header_encrypted_rar3_rejects_non_utf8_password_before_decryption() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_rar300_header_encrypted_archive_with_password() {
     let bytes = std::fs::read(fixture("encrypted/header_rar300_password.rar")).unwrap();
     let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
@@ -5779,6 +6020,7 @@ fn extracts_rar300_header_encrypted_archive_with_password() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn parses_rar300_header_encrypted_archive_from_path_with_password() {
     let archive = Archive::parse_path_with_password(
         fixture("encrypted/header_rar300_password.rar"),
@@ -5794,6 +6036,48 @@ fn parses_rar300_header_encrypted_archive_from_path_with_password() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
+fn header_encrypted_archives_reject_a_wrong_password_at_open() {
+    for name in [
+        "encrypted/header_rar300_password.rar",
+        "encrypted/header_rar420_password.rar",
+    ] {
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        let memory = Archive::parse_with_password(&bytes, Some(b"wrong-password"));
+        let path = Archive::parse_path_with_password(fixture(name), Some(b"wrong-password"));
+
+        for result in [memory, path] {
+            let error = result.err().unwrap();
+            assert_eq!(error, Error::WrongPasswordOrCorruptData, "{name}");
+            assert_eq!(error.kind(), rars::ErrorKind::BadPassword, "{name}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn header_encrypted_archive_with_a_damaged_second_header_is_not_a_wrong_password() {
+    let mut bytes = std::fs::read(fixture("encrypted/header_rar300_password.rar")).unwrap();
+    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
+    let second_header = archive.files().next().unwrap().packed_range.end;
+    // Past the eight-byte salt, inside the header's first AES block.
+    bytes[second_header + 8] ^= 0x01;
+    let root = scratch::case("damaged-second-encrypted-header");
+    let path = root.join("damaged.rar");
+    std::fs::write(&path, &bytes).unwrap();
+
+    for result in [
+        Archive::parse_with_password(&bytes, Some(b"password")),
+        Archive::parse_path_with_password(&path, Some(b"password")),
+    ] {
+        let error = result.err().unwrap();
+        assert_ne!(error.kind(), rars::ErrorKind::BadPassword, "{error:?}");
+        assert_ne!(error, Error::WrongPasswordOrCorruptData);
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
 fn extracts_rar420_header_encrypted_archive_with_password() {
     let bytes = std::fs::read(fixture("encrypted/header_rar420_password.rar")).unwrap();
     let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
@@ -5811,6 +6095,7 @@ fn extracts_rar420_header_encrypted_archive_with_password() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn parses_rar420_header_encrypted_archive_from_path_with_password() {
     let archive = Archive::parse_path_with_password(
         fixture("encrypted/header_rar420_password.rar"),
@@ -5826,6 +6111,7 @@ fn parses_rar420_header_encrypted_archive_from_path_with_password() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_rar300_aes_encrypted_file_with_password() {
     let bytes = std::fs::read(fixture("encrypted/per_file_rar300_password.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -5852,6 +6138,7 @@ fn extracts_rar300_aes_encrypted_file_with_password() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar3_encrypted_file_as_password_error() {
     let bytes = std::fs::read(fixture("encrypted/per_file_rar300_password.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -5863,6 +6150,7 @@ fn rejects_wrong_password_for_rar3_encrypted_file_as_password_error() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_rar4_aes_encrypted_compressed_member() {
     let bytes = std::fs::read(fixture("encrypted/per_file_rar4_libarchive_mixed.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -5882,8 +6170,9 @@ fn extracts_rar4_aes_encrypted_compressed_member() {
 }
 
 #[test]
-fn extracts_rar4_junrar_encrypted_member_with_correct_password() {
-    let bytes = std::fs::read(fixture("encrypted/rar4_junrar_password.rar")).unwrap();
+#[cfg(feature = "encryption")]
+fn extracts_rar4_encrypted_member_with_correct_password() {
+    let bytes = std::fs::read(fixture("encrypted/rar4_password.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     let file = archive.files().next().unwrap();
 
@@ -5896,7 +6185,7 @@ fn extracts_rar4_junrar_encrypted_member_with_correct_password() {
         Err(Error::NeedPassword)
     ));
 
-    let extracted = collect_extract_with_password(&archive, Some(b"junrar")).unwrap();
+    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"file1.txt");
     assert_eq!(extracted[0].data, b"file1\n");
@@ -5904,8 +6193,9 @@ fn extracts_rar4_junrar_encrypted_member_with_correct_password() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar4_encrypted_file_as_password_error() {
-    let bytes = std::fs::read(fixture("encrypted/rar4_junrar_password.rar")).unwrap();
+    let bytes = std::fs::read(fixture("encrypted/rar4_password.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(
@@ -5915,14 +6205,15 @@ fn rejects_wrong_password_for_rar4_encrypted_file_as_password_error() {
 }
 
 #[test]
-fn extracts_rar4_junrar_header_encrypted_member_with_correct_password() {
-    let bytes = std::fs::read(fixture("encrypted/rar4_junrar_header_encrypted.rar")).unwrap();
+#[cfg(feature = "encryption")]
+fn extracts_rar4_header_encrypted_member_with_correct_password() {
+    let bytes = std::fs::read(fixture("encrypted/rar4_header_encrypted.rar")).unwrap();
 
     assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"junrar")).unwrap();
+    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
     assert!(archive.main.has_encrypted_headers());
 
-    let extracted = collect_extract_with_password(&archive, Some(b"junrar")).unwrap();
+    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"file1.txt");
     assert_eq!(extracted[0].data, b"file1\n");
@@ -5930,11 +6221,9 @@ fn extracts_rar4_junrar_header_encrypted_member_with_correct_password() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn decodes_rar4_compact_unicode_name_before_extraction() {
-    let bytes = std::fs::read(fixture(
-        "encrypted/rar4_junrar_file_content_encrypted_unicode.rar",
-    ))
-    .unwrap();
+    let bytes = std::fs::read(fixture("encrypted/rar4_unicode_name_encrypted.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     let file = archive.files().next().unwrap();
 
@@ -5949,8 +6238,9 @@ fn decodes_rar4_compact_unicode_name_before_extraction() {
 }
 
 #[test]
-fn extracts_rar4_sharpcompress_encrypted_files_only_archive() {
-    let bytes = std::fs::read(fixture("encrypted/rar4_sharpcompress_files_only.rar")).unwrap();
+#[cfg(feature = "encryption")]
+fn extracts_rar4_encrypted_files_and_directories_archive() {
+    let bytes = std::fs::read(fixture("encrypted/rar4_encrypted_files_and_dirs.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     let files: Vec<_> = archive.files().collect();
 
@@ -5968,17 +6258,18 @@ fn extracts_rar4_sharpcompress_encrypted_files_only_archive() {
     assert_eq!(extracted.len(), 6);
     assert_eq!(extracted[0].name, b"exe\\test.exe");
     assert_eq!(extracted[0].data.len(), 45056);
-    assert_eq!(crc32(&extracted[0].data), 0xcfb109c8);
+    assert_eq!(crc32(&extracted[0].data), 0x549eb227);
     assert_eq!(extracted[1].name, b"jpg\\test.jpg");
-    assert_eq!(extracted[1].data.len(), 40372);
-    assert_eq!(crc32(&extracted[1].data), 0x088814e3);
+    assert_eq!(extracted[1].data.len(), 40022);
+    assert_eq!(crc32(&extracted[1].data), 0xf3d20ea8);
     assert_eq!(extracted[2].name, "тест.txt".as_bytes());
-    assert_eq!(extracted[2].data.len(), 15498);
-    assert_eq!(crc32(&extracted[2].data), 0x9bd160fa);
+    assert_eq!(extracted[2].data.len(), 17330);
+    assert_eq!(crc32(&extracted[2].data), 0x08d7ae99);
     assert!(extracted[3..].iter().all(|entry| entry.is_directory));
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_rar4_mixed_visible_names_known_password_fixture() {
     let bytes = std::fs::read(fixture("encrypted/rar4_mixed_visible_names_password.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -6155,6 +6446,7 @@ fn extracts_rar154_unp15_compressed_file() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_rar154_crypt15_encrypted_compressed_file() {
     let bytes = std::fs::read(fixture("rar154/readme_154_password.rar")).unwrap();
     let expected = std::fs::read(fixture("rar154/expected/README.md")).unwrap();
@@ -6178,6 +6470,7 @@ fn extracts_rar154_crypt15_encrypted_compressed_file() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar15_encrypted_file_as_password_error() {
     let bytes = std::fs::read(fixture("rar154/readme_154_password.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -6227,12 +6520,12 @@ fn extracts_rar154_unp15_audio_shaped_windows_archive() {
     let extracted = collect_extract(&archive).unwrap();
 
     assert_eq!(extracted.len(), 2);
-    assert_eq!(extracted[0].name, b"BoatModernEnglish.wav");
+    assert_eq!(extracted[0].name, b"SyntheticSpeech.wav");
     assert_eq!(extracted[0].data.len(), 56_464);
-    assert_eq!(crc32(&extracted[0].data), 0x82d2ed89);
-    assert_eq!(extracted[1].name, b"LICENSE.txt");
-    assert_eq!(extracted[1].data.len(), 107);
-    assert_eq!(crc32(&extracted[1].data), 0x8eaf20c4);
+    assert_eq!(crc32(&extracted[0].data), 0xaa104a7f);
+    assert_eq!(extracted[1].name, b"NOTES.txt");
+    assert_eq!(extracted[1].data.len(), 69);
+    assert_eq!(crc32(&extracted[1].data), 0xaf7902ad);
 }
 
 #[test]
@@ -6242,12 +6535,12 @@ fn extracts_rar154_unp15_audio_shaped_dos_archive() {
     let extracted = collect_extract(&archive).unwrap();
 
     assert_eq!(extracted.len(), 2);
-    assert_eq!(extracted[0].name, b"BOATMO~1.WAV");
+    assert_eq!(extracted[0].name, b"SYNTHE~1.WAV");
     assert_eq!(extracted[0].data.len(), 56_464);
-    assert_eq!(crc32(&extracted[0].data), 0x82d2ed89);
-    assert_eq!(extracted[1].name, b"LICENSE.TXT");
-    assert_eq!(extracted[1].data.len(), 107);
-    assert_eq!(crc32(&extracted[1].data), 0x8eaf20c4);
+    assert_eq!(crc32(&extracted[0].data), 0xaa104a7f);
+    assert_eq!(extracted[1].name, b"NOTES.TXT");
+    assert_eq!(extracted[1].data.len(), 69);
+    assert_eq!(crc32(&extracted[1].data), 0xaf7902ad);
 }
 
 #[test]
@@ -6296,6 +6589,7 @@ fn rewrite_recovery_header_crc(bytes: &mut [u8], offset: usize, head_size: usize
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar250_recovery_rejects_invalid_mark_in_archive_bytes() {
     let mut bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6312,6 +6606,7 @@ fn rar250_recovery_rejects_invalid_mark_in_archive_bytes() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar250_recovery_rejects_zero_parity_record_in_archive_bytes() {
     let mut bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6334,6 +6629,7 @@ fn rar250_recovery_rejects_zero_parity_record_in_archive_bytes() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar250_recovery_rejects_protected_range_past_archive_end() {
     let mut bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6362,36 +6658,50 @@ fn rar250_recovery_rejects_protected_range_past_archive_end() {
     ));
 }
 
+/// Issue #489: a RAR 2.x recovery block whose header size or data size is
+/// wrong is passed over and reported, and every member still extracts.
 #[test]
-fn rar250_parser_rejects_inconsistent_recovery_header_geometry() {
+fn rar250_parser_skips_inconsistent_recovery_header_geometry() {
     let original = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&original).unwrap();
     let protect = clean.protect_records().next().unwrap();
     let start = protect.block.offset;
+    let members = collect_extract(&clean).unwrap();
 
     let mut short_header = original.clone();
     short_header[start + 5..start + 7].copy_from_slice(&25u16.to_le_bytes());
     rewrite_recovery_header_crc(&mut short_header, start, 25);
-    assert!(matches!(
-        Archive::parse(&short_header),
-        Err(Error::InvalidHeader(
-            "RAR 2.x recovery header size is invalid"
-        ))
-    ));
 
     let mut wrong_data_size = original;
     let add_size = protect.block.add_size.unwrap() as u32 - 1;
     wrong_data_size[start + 7..start + 11].copy_from_slice(&add_size.to_le_bytes());
     rewrite_recovery_header_crc(&mut wrong_data_size, start, 26);
-    assert!(matches!(
-        Archive::parse(&wrong_data_size),
-        Err(Error::InvalidHeader(
-            "RAR 2.x recovery data size does not match header"
-        ))
-    ));
+
+    for (bytes, reason) in [
+        (short_header, "RAR 2.x recovery header size is invalid"),
+        (
+            wrong_data_size,
+            "RAR 2.x recovery data size does not match header",
+        ),
+    ] {
+        let archive = Archive::parse(&bytes).unwrap();
+        let skipped = archive.skipped_blocks();
+        assert_eq!(skipped.len(), 1, "{reason}");
+        assert_eq!(
+            (skipped[0].offset, skipped[0].reason),
+            (start as u64, reason)
+        );
+        assert_eq!(archive.protect_records().count(), 0, "{reason}");
+        let extracted = collect_extract(&archive).unwrap();
+        assert_eq!(extracted.len(), members.len(), "{reason}");
+        for (got, want) in extracted.iter().zip(&members) {
+            assert_eq!((&got.name, &got.data), (&want.name, &want.data), "{reason}");
+        }
+    }
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar250_repair_rejects_inconsistent_public_protection_metadata() {
     let bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let mut archive = Archive::parse(&bytes).unwrap();
@@ -6456,7 +6766,236 @@ fn parses_rar300_newsub_recovery_record() {
     assert_eq!(recovery.file.unp_size, 5672);
 }
 
+/// Issue #429: self-extractors whose copy was cut short inside the trailing
+/// recovery record. Every member is whole, so the archive has to open and
+/// test from memory and from a path, while a cut through member data and a
+/// damaged service header both stay errors.
 #[test]
+#[cfg(feature = "write")]
+fn sfx_cut_inside_trailing_recovery_record_still_tests() {
+    let mut features = FeatureSet::store_only();
+    features.solid = true;
+    let first = b"issue 429 synthetic payload, first member\n".repeat(128);
+    let second = b"issue 429 synthetic payload, second member\n".repeat(96);
+    let entries = [
+        FileEntry {
+            name: b"first.txt",
+            data: &first,
+            file_time: 0,
+            file_attr: 0x20,
+            host_os: 2,
+            password: None,
+            file_comment: None,
+        },
+        FileEntry {
+            name: b"second.txt",
+            data: &second,
+            file_time: 0,
+            file_attr: 0x20,
+            host_os: 2,
+            password: None,
+            file_comment: None,
+        },
+    ];
+    let written = write_compressed_archive(
+        &entries,
+        WriterOptions::new(ArchiveVersion::Rar29, features),
+    )
+    .unwrap();
+    let end = Archive::parse(&written)
+        .unwrap()
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::End(end) => Some(end.block.offset),
+            _ => None,
+        })
+        .unwrap();
+
+    // A synthetic executable stub, then the archive with its end block
+    // replaced by an "RR" service header whose 4 KiB of data the cut stops
+    // 100 bytes into, the layout of the two cut corpus files.
+    let mut stub = b"MZ".to_vec();
+    stub.resize(0x2400, 0);
+    let mut recovery = vec![0u8; 34];
+    recovery[2] = 0x7a;
+    recovery[3..5].copy_from_slice(&0xc000u16.to_le_bytes());
+    recovery[5..7].copy_from_slice(&34u16.to_le_bytes());
+    recovery[7..11].copy_from_slice(&4096u32.to_le_bytes());
+    recovery[11..15].copy_from_slice(&4096u32.to_le_bytes());
+    recovery[15] = 2;
+    recovery[24] = 29;
+    recovery[25] = 0x30;
+    recovery[26..28].copy_from_slice(&2u16.to_le_bytes());
+    recovery[32..34].copy_from_slice(b"RR");
+    let header_crc = (crc32(&recovery[2..]) & 0xffff) as u16;
+    recovery[..2].copy_from_slice(&header_crc.to_le_bytes());
+    let mut cut = stub.clone();
+    cut.extend_from_slice(&written[..end]);
+    let recovery_at = cut.len();
+    cut.extend_from_slice(&recovery);
+    cut.extend_from_slice(b"Protect+");
+    cut.resize(cut.len() + 92, 0xa5);
+
+    let root = scratch::case("sfx-cut-recovery-record");
+    let path = root.join("cut.exe");
+    std::fs::write(&path, &cut).unwrap();
+    let from_memory = Archive::parse(&cut).unwrap();
+    let from_path = Archive::parse_path(&path).unwrap();
+    assert_eq!(from_path.blocks, from_memory.blocks);
+    for archive in [&from_memory, &from_path] {
+        assert_eq!(archive.sfx_offset, stub.len());
+        assert!(archive
+            .new_subs()
+            .all(|sub| sub.kind != NewSubKind::RecoveryRecord));
+        let extracted = collect_extract(archive).unwrap();
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].data, first);
+        assert_eq!(extracted[1].data, second);
+    }
+
+    let last = from_memory.files().last().unwrap().packed_range.clone();
+    let member_cut = &cut[..last.end - 1];
+    assert!(matches!(Archive::parse(member_cut), Err(Error::TooShort)));
+    std::fs::write(&path, member_cut).unwrap();
+    assert!(matches!(Archive::parse_path(&path), Err(Error::TooShort)));
+
+    let mut damaged = cut.clone();
+    damaged[recovery_at + 9] ^= 0x01;
+    assert!(matches!(
+        Archive::parse(&damaged),
+        Err(Error::CrcMismatch { .. })
+    ));
+}
+
+/// Issue #433: a RAR 1.5-4 archive cut after its last member, inside a
+/// trailing recovery record or end block, still reads every member, from
+/// memory and from a path, and says where it ends. A file that stops at a
+/// block boundary is not counted as cut, since RAR 1.5 to 2.x wrote no end
+/// block. A cut through a member's header or data is still an error.
+#[test]
+#[cfg(feature = "write")]
+fn cut_after_the_last_member_reads_it_and_says_where() {
+    use rars::{TruncatedBlock, Truncation};
+
+    let first = b"issue 433 synthetic payload, first member\n".repeat(128);
+    let second: Vec<u8> = (0..4000u32).map(|i| (i * 7 + i / 13) as u8).collect();
+    let entry = |name, data| FileEntry {
+        name,
+        data,
+        file_time: 0,
+        file_attr: 0x20,
+        host_os: 2,
+        password: None,
+        file_comment: None,
+    };
+    let entries = [
+        entry(&b"first.txt"[..], &first[..]),
+        entry(b"second.bin", &second),
+    ];
+    // An "RR" service header declaring 4 KiB of data, as #429's test builds it.
+    let mut recovery = vec![0u8; 34];
+    recovery[2] = 0x7a;
+    recovery[3..5].copy_from_slice(&0xc000u16.to_le_bytes());
+    recovery[5..7].copy_from_slice(&34u16.to_le_bytes());
+    recovery[7..11].copy_from_slice(&4096u32.to_le_bytes());
+    recovery[11..15].copy_from_slice(&4096u32.to_le_bytes());
+    recovery[15] = 2;
+    recovery[24] = 29;
+    recovery[25] = 0x30;
+    recovery[26..28].copy_from_slice(&2u16.to_le_bytes());
+    recovery[32..34].copy_from_slice(b"RR");
+    let header_crc = (crc32(&recovery[2..]) & 0xffff) as u16;
+    recovery[..2].copy_from_slice(&header_crc.to_le_bytes());
+
+    let root = scratch::case("rar15-cut-after-members");
+    let path = root.join("cut.rar");
+    let read = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        [Archive::parse(bytes), Archive::parse_path(&path)]
+    };
+    for version in [ArchiveVersion::Rar15, ArchiveVersion::Rar29] {
+        let written = write_compressed_archive(
+            &entries,
+            WriterOptions::new(version, FeatureSet::store_only()),
+        )
+        .unwrap();
+        let whole = Archive::parse(&written).unwrap();
+        assert_eq!(whole.truncation(), None);
+        let end = whole.blocks.iter().find_map(|block| match block {
+            Block::End(end) => Some(end.block.offset),
+            _ => None,
+        });
+        let members_end = end.unwrap_or(written.len());
+        // The recovery record goes where WinRAR puts it, before the end block.
+        let mut with_recovery = written[..members_end].to_vec();
+        with_recovery.extend_from_slice(&recovery);
+        with_recovery.resize(with_recovery.len() + 4096, 0xa5);
+        with_recovery.extend_from_slice(&written[members_end..]);
+        let rr = members_end;
+
+        // The bytes, where to cut them, and the block and offset that reports.
+        type Case<'a> = (&'a [u8], usize, Option<(TruncatedBlock, usize)>);
+        let mut cases: Vec<Case> = vec![
+            (
+                &with_recovery,
+                rr + 34 + 100,
+                Some((TruncatedBlock::RecoveryRecord, rr)),
+            ),
+            // Too little of the header is left to read the name.
+            (
+                &with_recovery,
+                rr + 20,
+                Some((TruncatedBlock::Service(Vec::new()), rr)),
+            ),
+            // Under seven bytes, too few to trust the type.
+            (&with_recovery, rr + 4, Some((TruncatedBlock::Unknown, rr))),
+            // At a block boundary, as an archive with no end block ends.
+            (&with_recovery, rr, None),
+        ];
+        if let Some(end) = end {
+            cases.push((&written, end + 3, Some((TruncatedBlock::End, end))));
+            // Six bytes of the seven-byte end block, as some old self-extractors end.
+            cases.push((&written, end + 6, Some((TruncatedBlock::End, end))));
+            cases.push((&written, end, None));
+        }
+        for (bytes, cut, expected) in cases {
+            let context = format!("{version:?} cut at {cut} of {}", bytes.len());
+            for archive in read(&bytes[..cut]) {
+                let archive = archive.expect(&context);
+                let truncation = archive.truncation().map(|truncation: &Truncation| {
+                    assert!(truncation.started, "{context}");
+                    // Issue #489: only these blocks follow every member.
+                    let after_members = matches!(
+                        truncation.block,
+                        TruncatedBlock::End | TruncatedBlock::RecoveryRecord
+                    );
+                    assert_eq!(truncation.members_complete, after_members, "{context}");
+                    (truncation.block.clone(), truncation.offset as usize)
+                });
+                assert_eq!(truncation, expected, "{context}");
+                let extracted = collect_extract(&archive).unwrap();
+                assert_eq!(extracted.len(), 2, "{context}");
+                assert_eq!(extracted[0].data, first, "{context}");
+                assert_eq!(extracted[1].data, second, "{context}");
+            }
+        }
+
+        // Cuts through the last member's data and header lose it, so they fail.
+        let last = whole.files().last().unwrap();
+        for cut in [last.packed_range.end - 10, last.block.offset + 12] {
+            for result in read(&written[..cut]) {
+                assert!(
+                    matches!(result, Err(Error::TooShort)),
+                    "{version:?} cut at {cut}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "recovery")]
 fn intact_rar300_recovery_record_leaves_archive_unchanged() {
     let bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
@@ -6496,6 +7035,7 @@ fn preserves_unknown_rar300_service_records_without_hiding_files() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar300_recovery_rejects_stored_size_mismatch_in_archive_bytes() {
     let mut bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6518,6 +7058,7 @@ fn rar300_recovery_rejects_stored_size_mismatch_in_archive_bytes() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar300_repair_rejects_inconsistent_public_recovery_metadata() {
     fn recovery_file(archive: &mut Archive) -> &mut rars::rar15_40::FileHeader {
         archive
@@ -6562,6 +7103,7 @@ fn rar300_repair_rejects_inconsistent_public_recovery_metadata() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar300_recovery_rejects_malformed_stored_body_lengths() {
     let original = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let clean = Archive::parse(&original).unwrap();
@@ -6593,6 +7135,7 @@ fn rar300_recovery_rejects_malformed_stored_body_lengths() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn encrypted_rar300_newsub_recovery_is_rejected_before_decoding() {
     let bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let mut archive = Archive::parse(&bytes).unwrap();
@@ -6629,6 +7172,7 @@ fn parses_compressed_rar300_newsub_recovery_record_fixture() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rejects_corrupt_compressed_rar300_newsub_recovery_record_fixture() {
     let bytes = std::fs::read(fixture(
         "rar300/with_compressed_recovery_header_synthetic.rar",
@@ -6655,6 +7199,7 @@ fn rejects_corrupt_compressed_rar300_newsub_recovery_record_fixture() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn repairs_rar250_protect_head_single_damaged_sector() {
     let bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6677,6 +7222,7 @@ fn repairs_rar250_protect_head_single_damaged_sector() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar250_recovery_rejects_damage_beyond_parity_capacity() {
     let mut bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6697,6 +7243,7 @@ fn rar250_recovery_rejects_damage_beyond_parity_capacity() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar250_recovery_rejects_incorrect_parity() {
     let mut bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6715,6 +7262,7 @@ fn rar250_recovery_rejects_incorrect_parity() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn protect_head_does_not_repair_trailing_partial_sector_before_record() {
     let bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6736,6 +7284,7 @@ fn protect_head_does_not_repair_trailing_partial_sector_before_record() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn protect_head_repairs_last_stable_sector_before_metadata_overlap() {
     let bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6764,6 +7313,7 @@ fn protect_head_repairs_last_stable_sector_before_metadata_overlap() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn repairs_rar300_newsub_recovery_single_damaged_sector() {
     let bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let mut damaged = bytes.clone();
@@ -6783,6 +7333,7 @@ fn repairs_rar300_newsub_recovery_single_damaged_sector() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar300_recovery_rejects_incorrect_parity() {
     let mut bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6805,6 +7356,7 @@ fn rar300_recovery_rejects_incorrect_parity() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar300_recovery_rejects_damage_beyond_parity_capacity() {
     let mut bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6830,6 +7382,7 @@ fn rar300_recovery_rejects_damage_beyond_parity_capacity() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rar300_recovery_rejects_two_damaged_sectors_in_one_parity_group() {
     let mut bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6854,6 +7407,7 @@ fn rar300_recovery_rejects_two_damaged_sectors_in_one_parity_group() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn repairs_compressed_rar300_newsub_recovery_single_damaged_sector() {
     let compressed = std::fs::read(fixture("rar300/with_compressed_recovery_rar300.rar")).unwrap();
     let expected = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
@@ -6878,6 +7432,7 @@ fn repairs_compressed_rar300_newsub_recovery_single_damaged_sector() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn newsub_recovery_repairs_trailing_partial_sector_before_record() {
     let bytes = std::fs::read(fixture("rar300/with_recovery_rar300.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6904,6 +7459,7 @@ fn newsub_recovery_repairs_trailing_partial_sector_before_record() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rejects_rar250_protect_head_same_group_damage() {
     let bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
     let clean = Archive::parse(&bytes).unwrap();
@@ -6923,6 +7479,7 @@ fn rejects_rar250_protect_head_same_group_damage() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn repairs_rar300_old_style_recovery_volume_set() {
     let part1 = std::fs::read(fixture("rar300/rev_oldstyle.part1.rar")).unwrap();
     let part2 = std::fs::read(fixture("rar300/rev_oldstyle.part2.rar")).unwrap();
@@ -6950,6 +7507,7 @@ fn repairs_rar300_old_style_recovery_volume_set() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn rev3_repair_keeps_supplied_damaged_volume_when_no_shard_is_missing() {
     let mut volume = std::fs::read(fixture("rar300/rev_oldstyle.part1.rar")).unwrap();
     volume[0] ^= 1;
@@ -6962,6 +7520,7 @@ fn rev3_repair_keeps_supplied_damaged_volume_when_no_shard_is_missing() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn repairs_rar4_new_style_recovery_volume_set_with_zeroed_rev_trailer() {
     let part1 = std::fs::read(fixture("rar300/rev_newstyle.part1.rar")).unwrap();
     let part2 = std::fs::read(fixture("rar300/rev_newstyle.part2.rar")).unwrap();
@@ -7040,16 +7599,16 @@ fn extracts_rar250_unp20_audio_shaped_and_text_lz_archive() {
     let files: Vec<_> = archive.files().collect();
 
     assert_eq!(files.len(), 2);
-    assert_eq!(files[0].name, b"BoatModernEnglish.wav");
-    assert_eq!(files[1].name, b"LICENSE.txt");
+    assert_eq!(files[0].name, b"SyntheticSpeech.wav");
+    assert_eq!(files[1].name, b"NOTES.txt");
     assert!(files.iter().all(|file| file.unp_ver == 20));
-    assert_eq!(rar15_first_file_data_peek(&bytes), 0x2221);
+    assert_eq!(rar15_first_file_data_peek(&bytes), 0x1819);
 
     let extracted = collect_extract(&archive).unwrap();
     assert_eq!(extracted.len(), 2);
-    assert_eq!(extracted[0].name, b"BoatModernEnglish.wav");
+    assert_eq!(extracted[0].name, b"SyntheticSpeech.wav");
     assert_eq!(crc32(&extracted[0].data), files[0].file_crc);
-    assert_eq!(extracted[1].name, b"LICENSE.txt");
+    assert_eq!(extracted[1].name, b"NOTES.txt");
     assert_eq!(crc32(&extracted[1].data), files[1].file_crc);
 }
 
@@ -7101,24 +7660,27 @@ fn extracts_rar250_unp20_keep_tables_archive() {
     let archive = Archive::parse(&bytes).unwrap();
     let files: Vec<_> = archive.files().collect();
 
+    // WinRAR 2.90 rewrites the tables twice inside SHIFT.BIN as its content
+    // moves between text, code and noise, keeping the previous lengths each
+    // time. NOTES.TXT then starts a fresh table.
     assert_eq!(files.len(), 2);
-    assert_eq!(files[0].name, b"unrar");
+    assert_eq!(files[0].name, b"SHIFT.BIN");
     assert_eq!(files[0].method, 0x33);
     assert_eq!(files[0].unp_ver, 20);
-    assert_eq!(files[0].pack_size, 25_077);
-    assert_eq!(files[0].unp_size, 54_212);
-    assert_eq!(files[0].file_crc, 0xbf94ba22);
-    assert_eq!(files[1].name, b"file_id.diz");
+    assert_eq!(files[0].pack_size, 34_935);
+    assert_eq!(files[0].unp_size, 88_000);
+    assert_eq!(files[0].file_crc, 0x65106d81);
+    assert_eq!(files[1].name, b"NOTES.TXT");
     assert_eq!(files[1].method, 0x33);
     assert_eq!(files[1].unp_ver, 20);
-    assert_eq!(files[1].pack_size, 85);
-    assert_eq!(files[1].unp_size, 76);
-    assert_eq!(files[1].file_crc, 0x497a718f);
+    assert_eq!(files[1].pack_size, 117);
+    assert_eq!(files[1].unp_size, 395);
+    assert_eq!(files[1].file_crc, 0x0c63e952);
 
     let extracted = collect_extract(&archive).unwrap();
     assert_eq!(extracted.len(), 2);
-    assert_eq!(crc32(&extracted[0].data), 0xbf94ba22);
-    assert_eq!(crc32(&extracted[1].data), 0x497a718f);
+    assert_eq!(crc32(&extracted[0].data), 0x65106d81);
+    assert_eq!(crc32(&extracted[1].data), 0x0c63e952);
 }
 
 #[test]
@@ -7274,36 +7836,31 @@ fn extracts_rar300_solid_ppmd_archive() {
 }
 
 #[test]
-fn extracts_wild_solid_ppmd_farmanager_archive() {
-    let bytes = std::fs::read(fixture("ppmd/farmanager170.rar")).unwrap();
+fn extracts_solid_ppmd_archive_whose_model_restarts_when_memory_runs_out() {
+    // RAR 3.93 `-s -m5 -mc63:1t+`: a 1 MB model at order 61 over 384 KiB of
+    // varied text. The suballocator runs out and the model restarts seven
+    // times across the solid members, so restart timing has to match.
+    let bytes = std::fs::read(fixture("ppmd/ppmd_solid_restarts_rar393.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
-    let opened = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+    let files: Vec<_> = archive.files().collect();
 
     assert!(archive.main.is_solid());
-    assert!(archive
-        .files()
-        .any(|file| file.unp_ver >= 29 && file.method == 0x35));
-
-    let result = archive.extract_to(ArchiveReadOptions::default(), {
-        let opened = Rc::clone(&opened);
-        move |meta| {
-            opened.borrow_mut().push(meta.name.clone());
-            if meta.name == b"Far.exe" {
-                return Err(Error::InvalidHeader("stopped after PPMd regression target"));
-            }
-            Ok(Box::new(std::io::sink()))
-        }
-    });
-
-    assert!(matches!(
-        result,
-        Err(Error::InvalidHeader("stopped after PPMd regression target"))
-    ));
-    let opened = opened.borrow();
-    assert!(opened
+    assert_eq!(files.len(), 8);
+    assert!(files
         .iter()
-        .any(|name| name == b"Addons\\Shell\\FARHere.inf"));
-    assert!(opened.iter().any(|name| name == b"Far.exe"));
+        .all(|file| file.unp_ver == 29 && file.method == 0x35));
+
+    let expected_crcs = [
+        0x45bf2a6f, 0x97127c47, 0x1abc5380, 0xb26f123f, 0x12586d67, 0x0c0d9159, 0x0b0189d6,
+        0xe18acb60,
+    ];
+    let extracted = collect_extract(&archive).unwrap();
+    assert_eq!(extracted.len(), 8);
+    for (index, (entry, crc)) in extracted.iter().zip(expected_crcs).enumerate() {
+        assert_eq!(entry.name, format!("part{index}.txt").as_bytes());
+        assert_eq!(entry.data.len(), 49_152);
+        assert_eq!(crc32(&entry.data), crc, "part{index}.txt");
+    }
 }
 
 #[test]
@@ -7392,7 +7949,7 @@ fn rejects_incomplete_rar300_stored_volume_set() {
 
     assert!(matches!(
         collect_extract_volumes(&archives),
-        Err(Error::InvalidHeader("RAR 1.5 split entry is incomplete"))
+        Err(Error::InVolume { index: 2, ref source }) if **source == Error::MissingVolume
     ));
 }
 
@@ -7438,6 +7995,7 @@ fn extracts_compressed_rar300_new_numbered_volume_set() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_encrypted_rar300_old_numbered_volume_set() {
     let archives: Vec<_> = [
         "rar300/encrypted_multivol_rar300.rar",
@@ -7465,6 +8023,7 @@ fn extracts_encrypted_rar300_old_numbered_volume_set() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_encrypted_rar300_new_numbered_volume_set() {
     let archives: Vec<_> = [
         "rar300/encrypted_newnaming_rar300.part01.rar",
@@ -7493,6 +8052,7 @@ fn extracts_encrypted_rar300_new_numbered_volume_set() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_header_encrypted_rar300_old_numbered_volume_set() {
     let archives: Vec<_> = [
         "rar300/header_encrypted_multivol_rar300.rar",
@@ -7525,6 +8085,7 @@ fn extracts_header_encrypted_rar300_old_numbered_volume_set() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn extracts_header_encrypted_rar300_new_numbered_volume_set() {
     let archives: Vec<_> = [
         "rar300/header_encrypted_newnaming_rar300.part01.rar",
@@ -7855,9 +8416,8 @@ fn expected_rar250_big_lz_payload() -> Vec<u8> {
     data
 }
 
-/// The engine and the filter used to be one five-variant enum, so some pairings
-/// could not be asked for at all. These are the ones that were missing.
 #[test]
+#[cfg(feature = "write")]
 fn rar29_chooses_engine_and_filter_independently() {
     // Text, so the PPMd trial is worth taking; the delta filter below is asked
     // for explicitly rather than because it suits the content.
@@ -7913,10 +8473,9 @@ fn rar29_chooses_engine_and_filter_independently() {
     );
 }
 
-/// The automatic search now emits one filter per merged code region, which is a
-/// shape the RarVM program emitter never saw while the two copies of the range
-/// merger disagreed and this one dropped overlaps instead of merging them.
+/// The automatic search emits one filter per merged code region.
 #[test]
+#[cfg(feature = "write")]
 fn rar29_auto_filter_round_trips_a_member_with_two_distant_code_regions() {
     let mut payload = vec![0x41u8; 900_000];
     for region_start in [40_000, 700_000] {
@@ -7947,9 +8506,10 @@ fn rar29_auto_filter_round_trips_a_member_with_two_distant_code_regions() {
     assert_eq!(collect_extract(&archive).unwrap()[0].data, payload);
 }
 
-/// A filter whose chunking left a remainder shorter than its own scanline width
-/// used to fail the whole write. Those bytes are simply left unfiltered now.
+/// A chunking remainder shorter than the filter's scanline width is left
+/// unfiltered.
 #[test]
+#[cfg(feature = "write")]
 fn rar29_rgb_filter_handles_a_length_that_leaves_a_short_trailing_chunk() {
     // 131_072 splits into one 131_064-byte chunk and an 8-byte remainder, which
     // is shorter than the 24-byte scanline.
@@ -7986,6 +8546,7 @@ fn rar29_rgb_filter_handles_a_length_that_leaves_a_short_trailing_chunk() {
 /// the member came out corrupt. Our own decoder made the same mistake, so it
 /// agreed with the writer and only an external tool disagreed.
 #[test]
+#[cfg(feature = "write")]
 fn rar29_applies_a_filter_that_starts_beyond_the_dictionary() {
     // Calls to one address, written as the relative displacements a compiler
     // would emit. The filter turns them back into the same absolute address, so
@@ -8050,6 +8611,7 @@ fn rar29_applies_a_filter_that_starts_beyond_the_dictionary() {
 /// be the same archives. Anything else means the streaming path has quietly
 /// grown its own behaviour.
 #[test]
+#[cfg(feature = "write")]
 fn streaming_and_buffered_writers_agree_byte_for_byte() {
     use rars::rar15_40::{write_streaming_archive_to, StreamingEntry};
     use rars::{EntrySource, MemberCoding, WriterResources};
@@ -8176,6 +8738,7 @@ fn streaming_and_buffered_writers_agree_byte_for_byte() {
 /// A stored member is copied straight from its source rather than read into
 /// memory, which is a different code path from the one that holds the bytes.
 #[test]
+#[cfg(feature = "write")]
 fn a_stored_member_round_trips_from_a_file_on_disk() {
     use rars::rar15_40::{write_streaming_archive_to, StreamingEntry};
     use rars::{EntrySource, MemberCoding, WriterResources};
@@ -8213,6 +8776,7 @@ fn a_stored_member_round_trips_from_a_file_on_disk() {
 /// have no smaller unit to fall back to, so the budget serialises them rather
 /// than refusing the job.
 #[test]
+#[cfg(feature = "write")]
 fn a_member_larger_than_the_budget_is_written_anyway() {
     use rars::rar15_40::{write_streaming_archive_to, StreamingEntry};
     use rars::{EntrySource, MemberCoding, WriterResources};
@@ -8249,26 +8813,202 @@ fn a_member_larger_than_the_budget_is_written_anyway() {
 
 /// Tests an archive with a locally installed reference tool, returning `None`
 /// when there is not one.
+#[cfg(feature = "write")]
 fn local_reference_test(label: &str, archive: &[u8]) -> Option<std::process::Output> {
-    let dir = scratch::case(&format!("rars-{label}"));
-    let path = dir.join("archive.rar");
-    std::fs::write(&path, archive).unwrap();
-    let mut result = None;
-    for tool in ["unrar", "rar"] {
-        if let Ok(output) = Command::new(tool).arg("t").arg(&path).output() {
-            result = Some(output);
-            break;
-        }
-    }
-    result
+    local_reference_test_volumes(label, &[archive], None)
 }
 
+#[cfg(feature = "write")]
+fn local_reference_test_volumes(
+    label: &str,
+    volumes: &[&[u8]],
+    password: Option<&str>,
+) -> Option<std::process::Output> {
+    let dir = scratch::case(&format!("rars-{label}"));
+    for (index, volume) in volumes.iter().enumerate() {
+        let name = match index {
+            0 => "archive.rar".to_owned(),
+            n => format!("archive.r{:02}", n - 1),
+        };
+        std::fs::write(dir.join(name), volume).unwrap();
+    }
+    let path = dir.join("archive.rar");
+    ["unrar", "rar"].into_iter().find_map(|tool| {
+        let mut command = Command::new(tool);
+        command.arg("t");
+        if let Some(password) = password {
+            command.arg(format!("-p{password}"));
+        }
+        command.arg(&path).output().ok()
+    })
+}
+
+#[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn reference_tool_accepts_rar29_header_encrypted_archives_and_volumes() {
+    let text = b"rar29 header encrypted text that compresses well\n".repeat(200);
+    let mut state = 0x9e37_79b9u32;
+    let noise: Vec<u8> = (0..6000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let members: Vec<(&[u8], Vec<u8>)> = vec![(b"text.txt", text), (b"noise.bin", noise)];
+    let entries: Vec<_> = file_entries(&members)
+        .into_iter()
+        .map(|entry| FileEntry {
+            password: Some(b"secret"),
+            ..entry
+        })
+        .collect();
+    let stored: Vec<_> = entries
+        .iter()
+        .map(|entry| StoredEntry {
+            name: entry.name,
+            data: entry.data,
+            file_time: entry.file_time,
+            file_attr: entry.file_attr,
+            host_os: entry.host_os,
+            password: entry.password,
+            file_comment: None,
+        })
+        .collect();
+    let options = |solid| {
+        let mut features = FeatureSet::store_only();
+        features.header_encryption = true;
+        features.solid = solid;
+        WriterOptions::new(ArchiveVersion::Rar29, features)
+    };
+
+    let cases = [
+        (
+            "rar29-encrypted-headers-stored",
+            vec![write_stored_archive(&stored, options(false)).unwrap()],
+        ),
+        (
+            "rar29-encrypted-headers-compressed",
+            vec![write_compressed_archive(&entries, options(false)).unwrap()],
+        ),
+        (
+            "rar29-encrypted-headers-solid",
+            vec![write_compressed_archive(&entries, options(true)).unwrap()],
+        ),
+        (
+            "rar29-encrypted-headers-volumes",
+            write_compressed_volumes(entries[1], options(false), 2048).unwrap(),
+        ),
+        (
+            "rar29-encrypted-headers-stored-volumes",
+            write_stored_volumes(stored[1], options(false), 2048).unwrap(),
+        ),
+    ];
+    for (label, volumes) in cases {
+        let parsed: Vec<_> = volumes
+            .iter()
+            .map(|volume| Archive::parse_with_password(volume, Some(b"secret")).unwrap())
+            .collect();
+        assert!(parsed[0].main.has_encrypted_headers(), "{label}");
+        if label.ends_with("volumes") {
+            assert!(volumes.len() > 1, "{label}");
+        } else {
+            assert_eq!(parsed[0].files().count(), members.len(), "{label}");
+        }
+        let parts: Vec<&[u8]> = volumes.iter().map(Vec::as_slice).collect();
+        let Some(output) = local_reference_test_volumes(label, &parts, Some("secret")) else {
+            continue;
+        };
+        assert!(
+            output.status.success(),
+            "the reference tool rejected {label}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn reference_tool_accepts_rar29_header_encrypted_comments() {
+    let comment = b"rar29 encrypted archive note\r\n";
+    let mut state = 0x9e37_79b9u32;
+    let data: Vec<u8> = (0..6000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let mut features = FeatureSet::store_only();
+    features.header_encryption = true;
+    let options = WriterOptions::new(ArchiveVersion::Rar29, features);
+    let entry = FileEntry {
+        name: b"member.bin",
+        data: &data,
+        file_time: 0x5a21_0000,
+        file_attr: 0x20,
+        host_os: 3,
+        password: Some(b"secret"),
+        file_comment: None,
+    };
+    let mut cases = vec![(
+        "rar29-hp-comment-single".to_owned(),
+        vec![write_compressed_archive_with_comment(&[entry], options, Some(comment)).unwrap()],
+    )];
+    for (name, coding) in [
+        ("stored", rars::MemberCoding::Stored),
+        ("compressed", rars::MemberCoding::Compressed),
+    ] {
+        let source = rars::rar15_40::StreamingEntry::new(
+            b"member.bin".to_vec(),
+            rars::EntrySource::from_bytes(data.clone()),
+        )
+        .with_password(b"secret".to_vec());
+        let mut sink = rars::rar15_40::CollectedVolumes::new();
+        rars::rar15_40::write_volumes_with_comment_to(
+            &[source],
+            options,
+            coding,
+            Some(comment),
+            2048,
+            &mut sink,
+            &rars::WriterResources::default(),
+            None,
+        )
+        .unwrap();
+        let volumes = sink.take();
+        assert!(volumes.len() > 1, "{name}");
+        cases.push((format!("rar29-hp-comment-volumes-{name}"), volumes));
+    }
+    for (label, volumes) in cases {
+        let parts: Vec<&[u8]> = volumes.iter().map(Vec::as_slice).collect();
+        let Some(output) = local_reference_test_volumes(&label, &parts, Some("secret")) else {
+            continue;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "the reference tool rejected {label}\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("rar29 encrypted archive note"),
+            "{label}: {stdout}"
+        );
+    }
+}
+
+#[cfg(feature = "write")]
 fn solid_options(target: ArchiveVersion) -> WriterOptions {
     let mut features = FeatureSet::store_only();
     features.solid = true;
     WriterOptions::new(target, features)
 }
 
+#[cfg(feature = "write")]
 fn file_entries<'a>(members: &'a [(&'a [u8], Vec<u8>)]) -> Vec<FileEntry<'a>> {
     members
         .iter()
@@ -8290,6 +9030,7 @@ fn file_entries<'a>(members: &'a [(&'a [u8], Vec<u8>)]) -> Vec<FileEntry<'a>> {
 /// member of a solid RAR 1.5 archive as a continuation whatever the header
 /// says, so breaking the chain there wrote an archive nothing could read.
 #[test]
+#[cfg(feature = "write")]
 fn a_solid_rar15_run_survives_a_member_that_does_not_compress() {
     let compressible = b"solid chain payload that repeats and repeats\n".repeat(400);
     // Incompressible, and past the 1 KiB floor, so the store fallback wants it.
@@ -8330,6 +9071,7 @@ fn a_solid_rar15_run_survives_a_member_that_does_not_compress() {
 /// its decoder. Counting one as a member left the member after it flagged as
 /// continuing a chain that a stored member two places back had already broken.
 #[test]
+#[cfg(feature = "write")]
 fn an_empty_member_does_not_restart_a_broken_solid_chain() {
     let opener = b"a short opening member\n".repeat(3);
     let incompressible: Vec<u8> = (0..40_000u32)
@@ -8372,6 +9114,61 @@ fn an_empty_member_does_not_restart_a_broken_solid_chain() {
     }
 }
 
+/// RAR 2.9 codes an empty member, so the chain runs on from it. Flagging the
+/// member after one at the head of the chain as a fresh start left it a
+/// continuation of tables no reader had seen.
+#[test]
+#[cfg(feature = "write")]
+fn a_solid_chain_can_start_with_an_empty_member() {
+    let text: Vec<u8> = (0..3000)
+        .flat_map(|n| format!("{n}\n").into_bytes())
+        .collect();
+    let one: Vec<(&[u8], Vec<u8>)> = vec![(b"empty.dat", Vec::new()), (b"text.txt", text.clone())];
+    let two: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"empty.dat", Vec::new()),
+        (b"also-empty.dat", Vec::new()),
+        (b"text.txt", text),
+    ];
+
+    let targets = [
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar30,
+        ArchiveVersion::Rar40,
+    ];
+    for (members, target) in [&one, &two]
+        .into_iter()
+        .flat_map(|members| targets.map(|target| (members, target)))
+    {
+        let entries = file_entries(members);
+        let mut methods = vec![Rar29Method::Lz];
+        if target != ArchiveVersion::Rar20 {
+            // Auto, the CLI's default, picks PPMd for text.
+            methods.extend([Rar29Method::Ppmd, Rar29Method::Auto]);
+        }
+        for method in methods {
+            let options = solid_options(target).with_method(method);
+            let bytes = write_compressed_archive(&entries, options).unwrap();
+            let archive = Archive::parse(&bytes).unwrap();
+            let extracted = collect_extract(&archive)
+                .unwrap_or_else(|error| panic!("{target} {method:?}: {error:?}"));
+            assert_eq!(extracted.len(), members.len());
+            for (got, (_, want)) in extracted.iter().zip(members) {
+                assert_eq!(&got.data, want, "{target} {method:?}");
+            }
+
+            if let Some(output) = local_reference_test("solid-empty-head", &bytes) {
+                assert!(
+                    output.status.success(),
+                    "{target} {method:?}: the reference tool rejected it\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn extracts_legacy_matches_that_reach_past_the_start_of_the_window() {
     let mut expected = vec![0u8; 8];
@@ -8390,7 +9187,6 @@ fn extracts_legacy_matches_that_reach_past_the_start_of_the_window() {
         assert_eq!(entry.data, expected, "{name}");
     }
 }
-
 #[test]
 fn extracted_meta_carries_crc32_and_size() {
     let bytes = std::fs::read(fixture("rar300/solid_simple_rar300.rar")).unwrap();
@@ -8431,4 +9227,172 @@ fn volume_meta_carries_the_whole_member_crc32_and_size() {
         (metas[0].crc32, metas[0].unpacked_size),
         (0x96de_2bef, 4096)
     );
+}
+
+fn unix_owner_fixture_with_corrupted_owner() -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture("wild/rarfile_unix_owner.rar")).unwrap();
+    // Owner and group are both "root", stored back to back.
+    let owner = bytes.windows(8).position(|w| w == b"rootroot").unwrap();
+    bytes[owner] = b'R';
+    bytes
+}
+
+#[test]
+fn extracts_rar20_archive_with_unix_owner_subblock() {
+    let bytes = std::fs::read(fixture("wild/rarfile_unix_owner.rar")).unwrap();
+    let archive = Archive::parse(&bytes).unwrap();
+
+    let extracted = collect_extract(&archive).unwrap();
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].name, b"file.txt");
+    assert_eq!(extracted[0].data, b"foo\n");
+}
+
+#[test]
+fn rejects_rar20_unix_owner_subblock_with_corrupted_owner_name() {
+    let bytes = unix_owner_fixture_with_corrupted_owner();
+
+    assert!(matches!(
+        Archive::parse(&bytes),
+        Err(Error::CrcMismatch { .. })
+    ));
+}
+
+#[test]
+fn extracts_rar20_archive_with_unix_owner_subblock_from_path() {
+    let archive = Archive::parse_path(fixture("wild/rarfile_unix_owner.rar")).unwrap();
+
+    let extracted = collect_extract(&archive).unwrap();
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].name, b"file.txt");
+    assert_eq!(extracted[0].data, b"foo\n");
+}
+
+#[test]
+fn rejects_corrupted_rar20_unix_owner_name_from_path() {
+    let bytes = unix_owner_fixture_with_corrupted_owner();
+    let dir = scratch::case("rars-rar20-unix-owner-corrupt");
+    let path = dir.join("corrupt.rar");
+    std::fs::write(&path, bytes).unwrap();
+
+    assert!(matches!(
+        Archive::parse_path(&path),
+        Err(Error::CrcMismatch { .. })
+    ));
+}
+
+#[test]
+fn final_match_past_the_declared_size_truncates_and_feeds_the_solid_member() {
+    for name in ["rar15", "rar20", "rar29"] {
+        let bytes = std::fs::read(fixture(&format!("final_match_overrun/{name}.rar"))).unwrap();
+        let archive = Archive::parse(&bytes).unwrap();
+        let entries = RefCell::new(Vec::new());
+        archive
+            .extract_to(ArchiveReadOptions::default(), |_| {
+                let data = Rc::new(RefCell::new(Vec::new()));
+                entries.borrow_mut().push(Rc::clone(&data));
+                Ok(Box::new(CollectWriter { data }))
+            })
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let entries: Vec<_> = entries.into_inner().into_iter().map(|d| d.take()).collect();
+        let [first, second] = &entries[..] else {
+            panic!("{name}: expected two members");
+        };
+        assert_eq!(first.len(), 1990, "{name}");
+        assert_eq!(first[1000..], first[..990], "{name}");
+        assert_eq!(second.len(), 1050, "{name}");
+        assert_eq!(second[..500], first[..500], "{name}");
+        assert_eq!(second[550..], first[500..1000], "{name}");
+    }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn rar_shares_one_member_salt_and_one_header_salt_per_archive() {
+    for (name, encrypted_members) in [
+        ("encrypted/rar4_encrypted_files_and_dirs.rar", 3),
+        ("encrypted/rar4_mixed_visible_names_password.rar", 2),
+    ] {
+        let archive = Archive::parse(&std::fs::read(fixture(name)).unwrap()).unwrap();
+        let salts: Vec<_> = archive.files().filter_map(|file| file.salt).collect();
+        assert_eq!(salts.len(), encrypted_members, "{name}");
+        assert!(salts.iter().all(|salt| *salt == salts[0]), "{name}");
+    }
+
+    for set in [
+        [
+            "rar300/header_encrypted_multivol_rar300.rar",
+            "rar300/header_encrypted_multivol_rar300.r00",
+        ],
+        [
+            "rar300/header_encrypted_newnaming_rar300.part01.rar",
+            "rar300/header_encrypted_newnaming_rar300.part02.rar",
+        ],
+    ] {
+        let volumes: Vec<_> = set
+            .iter()
+            .map(|name| std::fs::read(fixture(name)).unwrap())
+            .collect();
+        // The first encrypted block's salt follows the 7-byte marker and 13-byte main header.
+        let header_salt = &volumes[0][20..28];
+        let data_salt = Archive::parse_with_password(&volumes[0], Some(b"password"))
+            .unwrap()
+            .files()
+            .next()
+            .unwrap()
+            .salt
+            .unwrap();
+        for volume in &volumes {
+            assert_eq!(&volume[20..28], header_salt, "{set:?}");
+            let archive = Archive::parse_with_password(volume, Some(b"password")).unwrap();
+            assert!(archive.files().all(|file| file.salt == Some(data_salt)));
+        }
+        assert_ne!(header_salt, data_salt, "{set:?}");
+    }
+}
+
+/// Remembers the largest single read asked of it.
+#[cfg(feature = "recovery")]
+struct LargestRead {
+    input: std::io::Cursor<Vec<u8>>,
+    largest: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "recovery")]
+impl std::io::Read for LargestRead {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.largest
+            .fetch_max(buffer.len(), std::sync::atomic::Ordering::Relaxed);
+        self.input.read(buffer)
+    }
+}
+
+#[cfg(feature = "recovery")]
+impl std::io::Seek for LargestRead {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.input.seek(from)
+    }
+}
+
+#[test]
+#[cfg(feature = "recovery")]
+fn protect_head_repair_reads_the_archive_in_blocks_not_whole() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let bytes = std::fs::read(fixture("rar250_protect_head_rr5.rar")).unwrap();
+    let mut damaged = bytes.clone();
+    damaged[512 + 16..512 + 80].fill(0xa5);
+    let largest = std::sync::Arc::new(AtomicUsize::new(0));
+    let archive = rars::ArchiveReader::read_reader(LargestRead {
+        input: std::io::Cursor::new(damaged.clone()),
+        largest: largest.clone(),
+    })
+    .unwrap();
+    largest.store(0, Ordering::Relaxed);
+
+    let repaired = archive.repair_recovery_with_report(None).unwrap();
+
+    assert_eq!(repaired.data, bytes);
+    assert!(repaired.report.data_repaired);
+    let largest = largest.load(Ordering::Relaxed);
+    assert!(largest < damaged.len(), "read all {largest} bytes at once");
 }

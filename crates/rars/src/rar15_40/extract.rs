@@ -1,10 +1,12 @@
 use super::*;
+#[path = "volumes.rs"]
+mod volumes;
 use crate::codec::rar13::Reader15State;
 use crate::codec::rar20::Reader20State;
 use crate::codec::rar29::Reader29State;
 use crate::codec::workspace::{Allowance, Boxed, Budget, Buffer};
 use crate::extraction_links::{check_legacy_size, legacy_output, LegacyLink};
-use crate::volume_extract::{ChainedReader, SplitVolumeState, SplitVolumeStep};
+use crate::volume_extract::VolumeFeed;
 use std::io::{Read, Write};
 
 enum CodecState<B: Budget = Allowance> {
@@ -60,9 +62,51 @@ impl<B: Budget> CodecState<B> {
         let mut packed = file
             .packed_reader_with_allowance(archive, password, allowance)
             .map_err(|error| file.map_encrypted_payload_error(password, error))?;
-        self.write_split_to(&mut packed, file, solid, password, out)
+        let decoded = match self.decode_split_to(&mut packed, file, solid, password, out) {
+            Ok(decoded) => decoded,
+            Err(error) => return Err(self.past_declared(file, false).unwrap_or(error)),
+        };
+        let ended_early = decoded.ended_early.is_some();
+        let result = file.decoded_result(decoded, password);
+        if result.is_err() && !ended_early {
+            // The member reached its declared size and is still wrong. A
+            // solid successor starts where this member's packed data ends,
+            // which may be further on, if the size is what is wrong.
+            let ran_past = self.run_on(&mut packed);
+            if let Some(error) = self.past_declared(file, ran_past) {
+                return Err(error);
+            }
+        }
+        result
     }
 
+    /// Under salvage, the error for a member whose stream went on past its
+    /// declared size, which is all it delivered. RAR 2.9 knows by its
+    /// end-of-file marker; RAR 1.5 and 2.0 by a run-on that ends cleanly.
+    fn past_declared(&self, file: &FileHeader, ran_on: bool) -> Option<Error> {
+        let ran_past = match self {
+            Self::Unpack29(decoder) => decoder.ran_past(),
+            Self::Unpack15(_) | Self::Unpack20(_) => ran_on,
+        };
+        (ran_past && self.read_control().salvage()).then_some(Error::MemberRanPastDeclaredSize {
+            declared: file.unp_size,
+        })
+    }
+
+    /// Decodes the rest of a failed member's packed data into the window
+    /// only, keeping it if it ends cleanly, and returns whether it did and
+    /// went past the declared size. RAR 2.9 does this itself, up to its
+    /// end-of-file marker.
+    fn run_on(&mut self, input: &mut impl Read) -> bool {
+        match self {
+            Self::Unpack15(decoder) => decoder.run_on(input),
+            Self::Unpack20(decoder) => decoder.run_on(input),
+            Self::Unpack29(_) => false,
+        }
+    }
+
+    /// Decodes `file`. A stream that ends before the declared size returns
+    /// the error that says so, for the caller to weigh against the CRC.
     fn decode_to(
         &mut self,
         input: &mut impl Read,
@@ -70,43 +114,124 @@ impl<B: Budget> CodecState<B> {
         solid: bool,
         password: Option<&[u8]>,
         out: &mut impl Write,
-    ) -> Result<()> {
+    ) -> Result<Option<Error>> {
         let target = usize::try_from(file.unp_size)
             .map_err(|_| Error::InvalidHeader("RAR 1.5 split unpacked size overflows usize"))?;
-        match self {
-            Self::Unpack15(decoder) => decoder
-                .decode_member_from_reader(input, target, solid, out)
-                .map_err(Error::from)
-                .map_err(|error| file.map_encrypted_payload_error(password, error))?,
-            Self::Unpack20(decoder) => decoder
-                .decode_member_from_reader(input, target, out)
-                .map_err(Error::from)
-                .map_err(|error| file.map_encrypted_payload_error(password, error))?,
-            Self::Unpack29(decoder) => if solid {
-                decoder.decode_member_from_reader(input, target, out)
-            } else {
-                decoder.decode_non_solid_member_from_reader(input, target, out)
+        let result = match self {
+            Self::Unpack15(decoder) => {
+                decoder.input_cut = file.is_cut_short();
+                decoder.decode_member_from_reader(input, target, solid, out)
             }
-            .map_err(Error::from)
-            .map_err(|error| file.map_encrypted_payload_error(password, error))?,
+            Self::Unpack20(decoder) => decoder.decode_member_from_reader(input, target, out),
+            Self::Unpack29(decoder) => {
+                // A member of unknown size is decoded to its end-of-file
+                // marker, as far as a solid stream before it leaves room.
+                let target = if file.unp_size == usize::MAX as u64 {
+                    target.min(decoder.output_room())
+                } else {
+                    target
+                };
+                if solid {
+                    decoder.decode_member_from_reader(input, target, out)
+                } else {
+                    decoder.decode_non_solid_member_from_reader(input, target, out)
+                }
+            }
+        };
+        let Err(error) = result else {
+            return Ok(None);
+        };
+        let ended_early = error.ended_early();
+        let error = file.map_encrypted_payload_error(password, Error::from(error));
+        if ended_early {
+            Ok(Some(error))
+        } else {
+            Err(error)
         }
-        Ok(())
     }
-    fn write_split_to(
+    /// Returns the output's CRC; a split member's last header holds the one to check it against.
+    fn decode_split_to(
         &mut self,
         input: &mut impl Read,
         file: &FileHeader,
         solid: bool,
         password: Option<&[u8]>,
         out: &mut impl Write,
-    ) -> Result<()> {
+    ) -> Result<Decoded> {
         let mut crc = Crc32::new();
-        let mut crc_writer = CrcWriter {
+        let mut counted = CountingWriter {
             inner: out,
+            written: 0,
+        };
+        let mut crc_writer = CrcWriter {
+            inner: &mut counted,
             crc: &mut crc,
         };
-        self.decode_to(input, file, solid, password, &mut crc_writer)?;
-        file.crc_result(crc.finish(), password)
+        let ended_early = self.decode_to(input, file, solid, password, &mut crc_writer)?;
+        Ok(Decoded {
+            crc: crc.finish(),
+            len: counted.written,
+            ended_early,
+            control: self.read_control().clone(),
+        })
+    }
+
+    fn read_control(&self) -> &crate::read_control::ReadControl {
+        match self {
+            Self::Unpack15(decoder) => &decoder.read_control,
+            Self::Unpack20(decoder) => &decoder.read_control,
+            Self::Unpack29(decoder) => &decoder.read_control,
+        }
+    }
+}
+
+/// Counts what passes through, for a stream that ends before its declared size.
+struct CountingWriter<'a, W: Write + ?Sized> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write + ?Sized> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A decoded member's CRC and length, and the error that ended its stream
+/// before its declared size, if one did.
+pub(super) struct Decoded {
+    crc: u32,
+    len: u64,
+    ended_early: Option<Error>,
+    control: crate::read_control::ReadControl,
+}
+
+impl Decoded {
+    /// Passes a stream that ends early whatever the strict-sizes option says.
+    pub(super) fn lenient(self) -> Self {
+        Self {
+            control: crate::read_control::ReadControl::default(),
+            ..self
+        }
+    }
+}
+
+impl FileHeader {
+    /// Checks a decoded member against its CRC. A stream that ended before
+    /// its declared size passes if what it produced matches: the whole file
+    /// is there, and the declared size is what is wrong. Strict sizes fail it.
+    pub(super) fn decoded_result(&self, decoded: Decoded, password: Option<&[u8]>) -> Result<()> {
+        match (self.crc_result(decoded.crc, password), decoded.ended_early) {
+            (Err(_), Some(error)) => Err(error),
+            (Ok(()), Some(_)) => decoded.control.ended_early(self.unp_size, decoded.len),
+            (result, None) => result,
+        }
     }
 }
 
@@ -146,31 +271,42 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
         out: &mut impl Write,
     ) -> Result<()> {
         debug_assert!(!file.is_stored());
-        if file.is_empty_compressed_payload() {
+        if file.is_empty_compressed_payload() || file.is_empty_without_key(self.password) {
             file.crc_result(0, self.password)?;
             return Ok(());
         }
         let solid = self.file_is_solid(file);
         let password = self.password;
         let allowance = self.allowance.clone();
-        self.codec_for(file)?
-            .write_file_to(archive, file, solid, password, &allowance, out)?;
+        let result = self
+            .codec_for(file)
+            .and_then(|codec| codec.write_file_to(archive, file, solid, password, &allowance, out));
+        file.cut_short_result(result)?;
         self.decoded_files += 1;
         Ok(())
     }
 
-    fn write_split_to(
+    /// Carries on past a failed member: a solid successor continues from the
+    /// state it left.
+    pub(super) fn passed_over(&mut self) {
+        if self.codec.is_some() {
+            self.decoded_files += 1;
+        }
+    }
+
+    fn decode_split_to(
         &mut self,
         input: &mut impl Read,
-        final_file: &FileHeader,
+        first: &FileHeader,
         out: &mut impl Write,
-    ) -> Result<()> {
-        let solid = self.file_is_solid(final_file);
+    ) -> Result<Decoded> {
+        let solid = self.file_is_solid(first);
         let password = self.password;
-        self.codec_for(final_file)?
-            .write_split_to(input, final_file, solid, password, out)?;
+        let decoded = self
+            .codec_for(first)?
+            .decode_split_to(input, first, solid, password, out)?;
         self.decoded_files += 1;
-        Ok(())
+        Ok(decoded)
     }
 
     /// Decode compressed recovery data into a charged buffer.
@@ -182,15 +318,19 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
     ) -> Result<Buffer<u8, B>> {
         debug_assert!(!file.is_stored());
         let mut out = Buffer::new(&self.allowance);
-        if file.is_empty_compressed_payload() {
+        if file.is_empty_compressed_payload() || file.is_empty_without_key(self.password) {
             file.crc_result(0, self.password)?;
             return Ok(out);
         }
         let password = self.password;
         let mut input = file.packed_reader_with_allowance(archive, password, &self.allowance)?;
         let solid = self.file_is_solid(file);
-        self.codec_for(file)?
-            .decode_to(&mut input, file, solid, password, &mut out)?;
+        if let Some(error) = self
+            .codec_for(file)?
+            .decode_to(&mut input, file, solid, password, &mut out)?
+        {
+            return Err(error);
+        }
         Ok(out)
     }
 
@@ -320,634 +460,38 @@ where
 fn extract_volumes_with_allowance<F, B: Budget>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-    mut links: Option<&mut LegacyLink<'_>>,
-    mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+    open: F,
+    links: Option<&mut LegacyLink<'_>>,
+    on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
     allowance: &B,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    const PARALLEL_FILE_LIMIT: u64 = 32 * 1024 * 1024;
-    const PARALLEL_BATCH_LIMIT: u64 = 128 * 1024 * 1024;
-    const LAZY_REPAIR_STAGE_LIMIT: u64 = 64 * 1024 * 1024;
-
-    options.check_cancelled()?;
-    if volumes.is_empty() {
-        return Err(Error::InvalidHeader("RAR 1.5 volume set is empty"));
-    }
-
-    let mut volumes = std::borrow::Cow::Borrowed(volumes);
-    let mut repair_attempted = vec![false; volumes.len()];
-    let password = options.password;
-    let mut budget = crate::output_limit::OutputBudget::new(options);
-    let mut split = SplitVolumeState::new();
-    let mut session = DecoderSession::with_allowance(
-        volumes
-            .first()
-            .is_some_and(|archive| archive.main.is_solid()),
-        password,
-        allowance,
-    );
-    session.read_control = budget.control.clone();
-    let window = crate::parallel::default_window().max(1);
-    let can_parallel = !B::LIMITED && options.max_total_output_bytes.is_none() && window > 1;
-    let publication = crate::read_control::ReadControl::new(options.cancellation);
-
-    for volume_index in 0..volumes.len() {
-        let file_count = volumes[volume_index].files().count();
-        let mut file_index = 0;
-        while file_index < file_count {
-            options.check_cancelled()?;
-            if can_parallel && !split.is_pending() && !volumes[volume_index].main.is_solid() {
-                let emit_links = links.is_some();
-                let batch_len = {
-                    let archive = &volumes[volume_index];
-                    let files: Vec<_> = archive.files().collect();
-                    let mut count = 0;
-                    let mut batch_bytes = 0u64;
-                    while count < window && file_index + count < files.len() {
-                        let f = files[file_index + count];
-                        if f.is_split_before() || f.is_split_after() || f.is_solid() {
-                            break;
-                        }
-                        if !f.is_directory() && f.unp_size > PARALLEL_FILE_LIMIT {
-                            break;
-                        }
-                        let add = if f.is_directory() { 0 } else { f.unp_size };
-                        if count > 0 && batch_bytes.saturating_add(add) > PARALLEL_BATCH_LIMIT {
-                            break;
-                        }
-                        batch_bytes = batch_bytes.saturating_add(add);
-                        count += 1;
-                    }
-                    count
-                };
-                if batch_len >= 2 {
-                    let (entries, failure) = {
-                        let archive = &volumes[volume_index];
-                        let files: Vec<_> = archive
-                            .files()
-                            .skip(file_index)
-                            .take(batch_len)
-                            .collect();
-                        crate::parallel::map_prefix(files, |file| {
-                            super::decode_parallel_entry(archive, file, options, emit_links)
-                        })
-                    };
-                    for entry in entries {
-                        super::write_parallel_entry(entry, &mut open, &publication, &mut links)?;
-                        file_index += 1;
-                    }
-                    if let Some(error) = failure {
-                        if options.auto_repair
-                            && !repair_attempted[volume_index]
-                            && !volumes[volume_index].is_overlaid()
-                            && volumes[volume_index].has_recovery_record()
-                            && !matches!(
-                                error.kind(),
-                                crate::ErrorKind::Cancelled | crate::ErrorKind::ResourceLimit
-                            )
-                        {
-                            repair_attempted[volume_index] = true;
-                            let rep = volumes[volume_index].auto_repaired(options)?;
-                            if rep.is_overlaid() {
-                                volumes.to_mut()[volume_index] = rep;
-                                continue;
-                            }
-                        }
-                        if on_error.is_none()
-                            || matches!(
-                                error.kind(),
-                                crate::ErrorKind::Cancelled | crate::ErrorKind::ResourceLimit
-                            )
-                        {
-                            return Err(error);
-                        }
-                        let handler = on_error.as_deref_mut().unwrap();
-                        let member = {
-                            let file = volumes[volume_index]
-                                .files()
-                                .nth(file_index)
-                                .expect("failed member index");
-                            crate::rar15_40_member(file)
-                        };
-                        match handler(&member, &error)? {
-                            crate::ExtractionErrorAction::Abort => return Err(error),
-                            crate::ExtractionErrorAction::Continue => {
-                                session =
-                                    DecoderSession::with_allowance(false, password, allowance);
-                                session.read_control = budget.control.clone();
-                                file_index += 1;
-                                continue;
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-
-            let step = {
-                let file = volumes[volume_index]
-                    .files()
-                    .nth(file_index)
-                    .expect("file index in bounds");
-                split.advance(file.is_split_before(), file.is_split_after())
-            };
-            match step {
-                SplitVolumeStep::Regular => {
-                    let is_dir = volumes[volume_index]
-                        .files()
-                        .nth(file_index)
-                        .expect("file index in bounds")
-                        .is_directory();
-                    if is_dir {
-                        let meta = volumes[volume_index]
-                            .files()
-                            .nth(file_index)
-                            .expect("file index in bounds")
-                            .metadata();
-                        options.check_cancelled()?;
-                        let _ = open(&meta)?;
-                        options.check_cancelled()?;
-                    } else {
-                        let can_stage_repair = options.auto_repair
-                            && !repair_attempted[volume_index]
-                            && !volumes[volume_index].is_overlaid()
-                            && volumes[volume_index].has_recovery_record()
-                            && !volumes[volume_index].main.is_solid()
-                            && volumes[volume_index]
-                                .files()
-                                .nth(file_index)
-                                .is_some_and(|f| !f.is_solid() && f.unp_size <= LAZY_REPAIR_STAGE_LIMIT);
-                        if can_stage_repair {
-                            let stage_res = {
-                                let archive = &volumes[volume_index];
-                                let file = archive.files().nth(file_index).unwrap();
-                                budget.check(file.unp_size, &file.name)?;
-                                options.check_cancelled()?;
-                                let meta = file.metadata();
-                                check_legacy_size(&meta, file.unp_size, links.is_some())?;
-                                let mut staged = Vec::with_capacity(file.unp_size as usize);
-                                let decode_res = if file.is_stored() {
-                                    file.write_stored_with_allowance(
-                                        archive,
-                                        password,
-                                        &mut staged,
-                                        allowance,
-                                    )
-                                    .map_err(|error| file.entry_error("extracting", error))
-                                } else {
-                                    session
-                                        .write_file_to(archive, file, &mut staged)
-                                        .map_err(|error| file.entry_error("extracting", error))
-                                };
-                                decode_res.map(|()| (meta, file.name.clone(), staged))
-                            };
-                            match stage_res {
-                                Ok((meta, file_name, staged)) => {
-                                    let control = budget.control.clone();
-                                    legacy_output(
-                                        &meta,
-                                        allowance,
-                                        &control,
-                                        &mut links,
-                                        || open(&meta),
-                                        |writer| {
-                                            budget.run(&file_name, writer, |writer| {
-                                                writer.write_all(&staged)?;
-                                                options.check_cancelled()?;
-                                                Ok(())
-                                            })
-                                        },
-                                    )?;
-                                    file_index += 1;
-                                    continue;
-                                }
-                                Err(err)
-                                    if !matches!(
-                                        err.kind(),
-                                        crate::ErrorKind::Cancelled
-                                            | crate::ErrorKind::ResourceLimit
-                                    ) =>
-                                {
-                                    repair_attempted[volume_index] = true;
-                                    let rep = volumes[volume_index].auto_repaired(options)?;
-                                    if rep.is_overlaid() {
-                                        volumes.to_mut()[volume_index] = rep;
-                                        session = DecoderSession::with_allowance(
-                                            false, password, allowance,
-                                        );
-                                        session.read_control = budget.control.clone();
-                                        continue;
-                                    }
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        }
-
-                        let archive = &volumes[volume_index];
-                        let file = archive.files().nth(file_index).unwrap();
-                        let meta = file.metadata();
-                        budget.check(file.unp_size, &file.name)?;
-                        options.check_cancelled()?;
-                        check_legacy_size(&meta, file.unp_size, links.is_some())?;
-                        let control = budget.control.clone();
-                        let result = legacy_output(
-                            &meta,
-                            allowance,
-                            &control,
-                            &mut links,
-                            || open(&meta),
-                            |writer| {
-                                budget.run(&file.name, writer, |mut writer| {
-                                    if file.is_stored() {
-                                        file.write_stored_with_allowance(
-                                            archive,
-                                            password,
-                                            &mut writer,
-                                            allowance,
-                                        )
-                                        .map_err(|error| file.entry_error("extracting", error))?;
-                                    } else {
-                                        session.write_file_to(archive, file, &mut writer).map_err(
-                                            |error| file.entry_error("extracting", error),
-                                        )?;
-                                    }
-                                    options.check_cancelled()?;
-                                    Ok(())
-                                })
-                            },
-                        );
-                        if let Err(error) = result {
-                            let solid = archive.main.is_solid() || file.is_solid();
-                            if solid
-                                || on_error.is_none()
-                                || matches!(
-                                    error.kind(),
-                                    crate::ErrorKind::Cancelled | crate::ErrorKind::ResourceLimit
-                                )
-                            {
-                                return Err(error);
-                            }
-                            let handler = on_error.as_deref_mut().unwrap();
-                            let member = crate::rar15_40_member(file);
-                            let action = handler(&member, &error)?;
-                            match action {
-                                crate::ExtractionErrorAction::Abort => return Err(error),
-                                crate::ExtractionErrorAction::Continue => {
-                                    session =
-                                        DecoderSession::with_allowance(false, password, allowance);
-                                    session.read_control = budget.control.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-                SplitVolumeStep::Start => {
-                    let file = volumes[volume_index].files().nth(file_index).unwrap();
-                    validate_split_fragment(file, password)?;
-                    split.begin(PendingSplitRefs::with_allowance(
-                        file,
-                        volume_index,
-                        file_index,
-                        allowance,
-                    )?);
-                }
-                SplitVolumeStep::Continue(current) => {
-                    let file = volumes[volume_index].files().nth(file_index).unwrap();
-                    validate_split_continuation_refs(current, file, password)?;
-                    current.append(file, volume_index, file_index)?;
-                }
-                SplitVolumeStep::Finish(mut completed) => {
-                    {
-                        let file = volumes[volume_index].files().nth(file_index).unwrap();
-                        validate_split_continuation_refs(&completed, file, password)?;
-                        completed.append(file, volume_index, file_index)?;
-                    }
-                    if options.auto_repair {
-                        for &(v_idx, _) in completed.fragments.iter() {
-                            if !repair_attempted[v_idx]
-                                && !volumes[v_idx].is_overlaid()
-                                && volumes[v_idx].has_recovery_record()
-                            {
-                                repair_attempted[v_idx] = true;
-                                let rep = volumes[v_idx].auto_repaired(options)?;
-                                if rep.is_overlaid() {
-                                    volumes.to_mut()[v_idx] = rep;
-                                }
-                            }
-                        }
-                    }
-                    let archive = &volumes[volume_index];
-                    let file = archive.files().nth(file_index).unwrap();
-                    let result = completed.write_to(
-                        &volumes,
-                        file,
-                        &mut session,
-                        &mut budget,
-                        &mut open,
-                        &mut links,
-                    );
-                    if let Err(error) = result {
-                        let solid = archive.main.is_solid() || file.is_solid();
-                        if solid
-                            || on_error.is_none()
-                            || matches!(
-                                error.kind(),
-                                crate::ErrorKind::Cancelled | crate::ErrorKind::ResourceLimit
-                            )
-                        {
-                            return Err(error);
-                        }
-                        let handler = on_error.as_deref_mut().unwrap();
-                        let member = crate::rar15_40_member(file);
-                        let action = handler(&member, &error)?;
-                        match action {
-                            crate::ExtractionErrorAction::Abort => return Err(error),
-                            crate::ExtractionErrorAction::Continue => {
-                                session =
-                                    DecoderSession::with_allowance(false, password, allowance);
-                                session.read_control = budget.control.clone();
-                            }
-                        }
-                    }
-                }
-                SplitVolumeStep::MissingFirst => {
-                    return Err(Error::InvalidHeader(
-                        "RAR 1.5 split entry is missing its first part",
-                    ));
-                }
-                SplitVolumeStep::Interrupted => {
-                    return Err(Error::InvalidHeader(
-                        "RAR 1.5 split entry is interrupted by a regular entry",
-                    ));
-                }
-            }
-            file_index += 1;
+    let mut volumes = volumes.iter().map(|v| {
+        if options.auto_repair && !v.is_overlaid() && v.has_recovery_record() {
+            v.auto_repaired(options)
+        } else {
+            Ok(v.clone())
         }
-    }
-
-    if split.is_pending() {
-        return Err(Error::InvalidHeader("RAR 1.5 split entry is incomplete"));
-    }
-
-    options.check_cancelled()?;
-    Ok(())
+    });
+    let mut feed = VolumeFeed::complete(&mut volumes, options);
+    volumes::extract(&mut feed, options, open, links, on_error, allowance)
 }
 
-fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>) -> Result<()> {
-    if file.is_directory() {
-        return Err(Error::InvalidHeader(
-            "RAR 1.5 split directory entry is invalid",
-        ));
+pub(crate) fn extract_from_feed<F>(
+    feed: &mut VolumeFeed<'_, '_, Archive>,
+    options: crate::ArchiveReadOptions<'_>,
+    open: F,
+    links: Option<&mut LegacyLink<'_>>,
+) -> Result<()>
+where
+    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+{
+    if let Some(limit) = options.max_reader_workspace_bytes {
+        return volumes::extract(feed, options, open, links, None, &Allowance::limited(limit));
     }
-    if file.is_encrypted() {
-        crate::crypto::require_encryption()?;
-    }
-    if file.is_encrypted() && password.is_none() {
-        return Err(Error::NeedPassword);
-    }
-    Ok(())
-}
-
-fn validate_split_continuation_refs<B: Budget>(
-    pending: &PendingSplitRefs<B>,
-    file: &FileHeader,
-    password: Option<&[u8]>,
-) -> Result<()> {
-    validate_split_fragment(file, password)?;
-    if file.name != pending.name {
-        return Err(Error::InvalidHeader("RAR 1.5 split entry name changed"));
-    }
-    if file.method != pending.method {
-        return Err(Error::InvalidHeader(
-            "RAR 1.5 split entry compression method changed",
-        ));
-    }
-    if file.unp_ver != pending.unp_ver {
-        return Err(Error::InvalidHeader(
-            "RAR 1.5 split entry unpack version changed",
-        ));
-    }
-    if file.is_encrypted() != pending.encrypted {
-        return Err(Error::InvalidHeader(
-            "RAR 1.5 split entry encryption flag changed",
-        ));
-    }
-    if pending.encrypted && pending.unp_ver >= 29 && file.salt != pending.salt {
-        return Err(Error::InvalidHeader("RAR 3.x split entry salt changed"));
-    }
-    Ok(())
-}
-
-struct PendingSplitRefs<B: Budget = Allowance> {
-    name: Vec<u8>,
-    fragments: Buffer<(usize, usize), B>,
-    file_time: u32,
-    mtime_refinement: Option<crate::TimeRefinement>,
-    ctime: Option<super::DosTime>,
-    atime: Option<super::DosTime>,
-    owner: Option<crate::rar50::UnixOwner>,
-    attr: u32,
-    host_os: u8,
-    method: u8,
-    unp_ver: u8,
-    encrypted: bool,
-    salt: Option<[u8; 8]>,
-}
-
-impl<B: Budget> PendingSplitRefs<B> {
-    fn with_allowance(
-        file: &FileHeader,
-        volume_index: usize,
-        file_index: usize,
-        allowance: &B,
-    ) -> Result<Self> {
-        Ok(Self {
-            name: file.name.clone(),
-            fragments: Buffer::copied(&[(volume_index, file_index)], allowance)?,
-            file_time: file.file_time,
-            mtime_refinement: file.mtime_refinement(),
-            ctime: super::ext_times(&file.ext_time, file.file_time)[1],
-            atime: super::ext_times(&file.ext_time, file.file_time)[2],
-            owner: file.owner.clone(),
-            attr: file.attr,
-            host_os: file.host_os,
-            method: file.method,
-            unp_ver: file.unp_ver,
-            encrypted: file.is_encrypted(),
-            salt: file.salt,
-        })
-    }
-
-    fn append(&mut self, _file: &FileHeader, volume_index: usize, file_index: usize) -> Result<()> {
-        self.fragments.try_push((volume_index, file_index))?;
-        Ok(())
-    }
-
-    fn write_to<F>(
-        self,
-        volumes: &[Archive],
-        final_file: &FileHeader,
-        session: &mut DecoderSession<'_, B>,
-        budget: &mut crate::output_limit::OutputBudget,
-        open: &mut F,
-        links: &mut Option<&mut LegacyLink<'_>>,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        let password = session.password;
-        budget.check(final_file.unp_size, &final_file.name)?;
-        let meta = ExtractedEntryMeta {
-            name_is_unicode: final_file.unicode_name.is_some(),
-            name: self.name.clone(),
-            file_time: self.file_time,
-            mtime_refinement: self.mtime_refinement,
-            attr: self.attr,
-            host_os: self.host_os,
-            is_directory: false,
-            ctime: self.ctime,
-            atime: self.atime,
-            owner: self.owner.clone(),
-            crc32: final_file.file_crc,
-            unpacked_size: final_file.unp_size,
-        };
-        check_legacy_size(&meta, final_file.unp_size, links.is_some())?;
-        let allowance = self.fragments.allowance();
-        let control = budget.control.clone();
-        legacy_output(
-            &meta,
-            &allowance,
-            &control,
-            links,
-            || open(&meta),
-            |writer| {
-                budget.run(&final_file.name, writer, |mut writer| {
-                    let mut reader = self.fragment_reader_with_allowance(
-                        volumes,
-                        password,
-                        &self.fragments.allowance(),
-                    )?;
-
-                    if final_file.is_stored() {
-                        let expected_len = usize::try_from(final_file.unp_size).map_err(|_| {
-                            Error::InvalidHeader("RAR 1.5 split unpacked size overflows usize")
-                        })?;
-                        let actual_len = self.packed_size(volumes)?;
-                        let expected_packed_len = if self.encrypted && self.unp_ver >= 20 {
-                            expected_len.checked_add(15).map(|len| len & !15).ok_or(
-                                Error::InvalidHeader(
-                                    "RAR 2.x encrypted split stored size overflows",
-                                ),
-                            )?
-                        } else {
-                            expected_len
-                        };
-                        if actual_len != expected_packed_len {
-                            return Err(Error::InvalidHeader(
-                                "RAR 1.5 split stored file has wrong reassembled size",
-                            ));
-                        }
-
-                        let mut crc = Crc32::new();
-                        let mut crc_writer = CrcWriter {
-                            inner: &mut writer,
-                            crc: &mut crc,
-                        };
-                        let copied =
-                            std::io::copy(&mut reader.take(expected_len as u64), &mut crc_writer)?;
-                        if copied != expected_len as u64 {
-                            return Err(Error::InvalidHeader(
-                                "RAR 1.5 split stored file ended before unpacked size",
-                            ));
-                        }
-                        let actual = crc.finish();
-                        final_file
-                            .crc_result(actual, password)
-                            .map_err(|error| final_file.entry_error("extracting", error))
-                    } else {
-                        session
-                            .write_split_to(&mut reader, final_file, &mut writer)
-                            .map_err(|error| final_file.entry_error("extracting", error))
-                    }
-                })
-            },
-        )
-    }
-
-    fn packed_size(&self, volumes: &[Archive]) -> Result<usize> {
-        // Fragments index the same immutable volume slice enumerated by
-        // extract_volumes_to; their member indices cannot disappear.
-        self.fragments
-            .iter()
-            .try_fold(0usize, |total, &(volume_index, file_index)| {
-                let archive = &volumes[volume_index];
-                let file = archive
-                    .files()
-                    .nth(file_index)
-                    .expect("split fragment index comes from archive enumeration");
-                total
-                    .checked_add(usize::try_from(file.pack_size).map_err(|_| {
-                        Error::InvalidHeader("RAR 1.5 split packed size overflows usize")
-                    })?)
-                    .ok_or(Error::InvalidHeader(
-                        "RAR 1.5 split packed size overflows usize",
-                    ))
-            })
-    }
-
-    fn fragment_reader_with_allowance<'a>(
-        &self,
-        volumes: &'a [Archive],
-        password: Option<&[u8]>,
-        allowance: &B,
-    ) -> Result<PackedReader<ChainedReader<crate::source::RangeReader<'a>, B>, B>> {
-        let mut readers = Buffer::with_capacity(self.fragments.len(), allowance)?;
-        for &(volume_index, file_index) in &self.fragments {
-            let archive = &volumes[volume_index];
-            let file = archive
-                .files()
-                .nth(file_index)
-                .expect("split fragment index comes from archive enumeration");
-            readers.push_admitted(archive.range_reader(file.packed_range.clone())?);
-        }
-        let reader = ChainedReader::with_readers(readers);
-        if !self.encrypted {
-            return Ok(PackedReader::Plain(reader));
-        }
-
-        let password = password.expect("encrypted split fragments were admitted with a password");
-        Ok(PackedReader::Encrypted(Boxed::try_new(
-            || {
-                DecryptingReader::with_allowance(
-                    reader,
-                    self.unp_ver,
-                    password,
-                    self.salt,
-                    allowance,
-                )
-            },
-            allowance,
-        )?))
-    }
-}
-
-#[cfg(all(test, feature = "write"))]
-impl PendingSplitRefs<Allowance> {
-    fn new(file: &FileHeader, volume_index: usize, file_index: usize) -> Self {
-        Self::with_allowance(file, volume_index, file_index, &Allowance::default())
-            .expect("unlimited split bookkeeping")
-    }
-    #[cfg(all(test, feature = "write"))]
-    fn fragment_reader<'a>(
-        &self,
-        volumes: &'a [Archive],
-        password: Option<&[u8]>,
-    ) -> Result<PackedReader<ChainedReader<crate::source::RangeReader<'a>>>> {
-        self.fragment_reader_with_allowance(volumes, password, &Allowance::default())
-    }
+    volumes::extract(feed, options, open, links, None, &Allowance::default())
 }
 
 #[cfg(feature = "encryption")]
@@ -963,6 +507,7 @@ impl<B: Budget> SplitCipher<B> {
         unp_ver: u8,
         password: &[u8],
         salt: Option<[u8; 8]>,
+        key_cache: &KeyCache,
         allowance: &B,
     ) -> Result<Self> {
         if unp_ver == 15 {
@@ -976,7 +521,7 @@ impl<B: Budget> SplitCipher<B> {
         }
         if unp_ver >= 29 {
             return Ok(Self::Rar30(Boxed::try_new(
-                || Rar30Cipher::new(password, salt).map_err(super::map_rar30_crypto_error),
+                || key_cache.rar30(password, salt),
                 allowance,
             )?));
         }
@@ -1011,6 +556,9 @@ pub(super) struct DecryptingReader<R, B: Budget = Allowance> {
     read_buffer: Option<Buffer<u8, B>>,
     decrypted_pos: usize,
     eof: bool,
+    /// Salvaging a member whose volumes gave out: the cipher block cut at
+    /// the gap ends the stream rather than failing the read.
+    drop_cut_block: bool,
 }
 
 #[cfg(feature = "encryption")]
@@ -1020,9 +568,10 @@ impl<R: Read, B: Budget> DecryptingReader<R, B> {
         unp_ver: u8,
         password: &[u8],
         salt: Option<[u8; 8]>,
+        key_cache: &KeyCache,
         allowance: &B,
     ) -> Result<Self> {
-        let cipher = SplitCipher::with_allowance(unp_ver, password, salt, allowance)?;
+        let cipher = SplitCipher::with_allowance(unp_ver, password, salt, key_cache, allowance)?;
         let read_buffer = matches!(cipher, SplitCipher::Rar15(_))
             .then(|| Buffer::filled(64 * 1024, 0, allowance))
             .transpose()?;
@@ -1034,7 +583,17 @@ impl<R: Read, B: Budget> DecryptingReader<R, B> {
             read_buffer,
             decrypted_pos: 0,
             eof: false,
+            drop_cut_block: false,
         })
+    }
+
+    /// Ends the stream at a final partial cipher block instead of failing.
+    /// Only for salvage, where the walk stops a member's data at a missing
+    /// volume, wherever in a block that falls. The whole blocks before it
+    /// still decrypt, and the member's own failure is still reported.
+    pub(super) fn dropping_cut_block(mut self, drop: bool) -> Self {
+        self.drop_cut_block = drop;
+        self
     }
 
     fn fill_decrypted(&mut self) -> std::io::Result<()> {
@@ -1067,25 +626,28 @@ impl<R: Read, B: Budget> DecryptingReader<R, B> {
                 &mut self.encrypted_block,
                 &mut self.decrypted,
                 &mut self.eof,
-                |block| cipher.decrypt_block(block),
+                self.drop_cut_block,
+                |data| cipher.decrypt_in_place(data),
             )?,
             SplitCipher::Rar30(cipher) => Self::fill_block_decrypted(
                 &mut self.inner,
                 &mut self.encrypted_block,
                 &mut self.decrypted,
                 &mut self.eof,
-                |block| cipher.decrypt_block(block),
+                self.drop_cut_block,
+                |data| cipher.decrypt_in_place(data),
             )?,
         }
         Ok(())
     }
 
-    fn fill_block_decrypted(
+    fn fill_block_decrypted<E: std::fmt::Debug>(
         inner: &mut R,
         encrypted_block: &mut Buffer<u8, B>,
         decrypted: &mut Buffer<u8, B>,
         eof: &mut bool,
-        mut decrypt_block: impl FnMut(&mut [u8; 16]),
+        drop_cut_block: bool,
+        mut decrypt: impl FnMut(&mut [u8]) -> std::result::Result<(), E>,
     ) -> std::io::Result<()> {
         // fill_decrypted returns before calling us once EOF is known. The only
         // EOF transition below breaks the loop immediately.
@@ -1110,10 +672,12 @@ impl<R: Read, B: Budget> DecryptingReader<R, B> {
                 .map_err(std::io::Error::other)?;
             let mut data = std::mem::replace(encrypted_block, tail);
             data.truncate(full_len);
-            for block in data.as_chunks_mut::<16>().0.iter_mut() {
-                decrypt_block(block);
-            }
+            decrypt(&mut data).expect("data is truncated to whole blocks");
             *decrypted = data;
+        } else if drop_cut_block {
+            // With no full block, the loop ended at EOF: the rest of this
+            // block was in the volume that is missing.
+            encrypted_block.clear();
         } else if !encrypted_block.is_empty() {
             // With no full block, the loop could only have ended at EOF.
             return Err(std::io::Error::new(
@@ -1147,7 +711,13 @@ impl<R: Read, B: Budget> Read for DecryptingReader<R, B> {
 #[cfg(feature = "encryption")]
 impl SplitCipher<Allowance> {
     fn new(unp_ver: u8, password: &[u8], salt: Option<[u8; 8]>) -> Result<Self> {
-        Self::with_allowance(unp_ver, password, salt, &Allowance::default())
+        Self::with_allowance(
+            unp_ver,
+            password,
+            salt,
+            &KeyCache::default(),
+            &Allowance::default(),
+        )
     }
 }
 #[cfg(all(test, feature = "write"))]
@@ -1159,25 +729,18 @@ impl<R: Read> DecryptingReader<R, Allowance> {
         password: &[u8],
         salt: Option<[u8; 8]>,
     ) -> Result<Self> {
-        Self::with_allowance(inner, unp_ver, password, salt, &Allowance::default())
+        Self::with_allowance(
+            inner,
+            unp_ver,
+            password,
+            salt,
+            &KeyCache::default(),
+            &Allowance::default(),
+        )
     }
 }
 #[cfg(all(test, feature = "write"))]
 mod tests {
-    #[test]
-    fn reader_workspace_split_descriptor_growth_is_admitted_before_mutation() {
-        let first = file(b"a.txt", FHD_SPLIT_AFTER);
-        let bytes = std::mem::size_of::<(usize, usize)>() as u64;
-        let quota = Allowance::limited(bytes);
-        let mut pending = PendingSplitRefs::with_allowance(&first, 0, 0, &quota).unwrap();
-        assert_eq!(quota.used(), bytes);
-        let error = pending.append(&first, 1, 0).unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::ResourceLimit);
-        assert_eq!(&pending.fragments[..], &[(0, 0)]);
-        assert_eq!(quota.used(), bytes);
-        drop(pending);
-        assert_eq!(quota.used(), 0);
-    }
 
     #[test]
     fn reader_session_workspace_refusals_charge_every_legacy_decoder_and_encrypted_payload() {
@@ -1295,8 +858,14 @@ mod tests {
             }
             let run = |budget: &RefusingBudget| -> Result<()> {
                 let input = ChunkedReader::new(Cursor::new(&encrypted), 7);
-                let mut reader =
-                    DecryptingReader::with_allowance(input, version, b"pw", None, budget)?;
+                let mut reader = DecryptingReader::with_allowance(
+                    input,
+                    version,
+                    b"pw",
+                    None,
+                    &KeyCache::default(),
+                    budget,
+                )?;
                 let mut out = Buffer::new(budget);
                 out.read_to_end(&mut reader)?;
                 assert_eq!(&out[..], &plain);
@@ -1340,6 +909,8 @@ mod tests {
 
     fn file(name: &[u8], flags: u16) -> FileHeader {
         FileHeader {
+            cut_short: false,
+            history_lost: false,
             block: block(flags),
             pack_size: 0,
             unp_size: 0,
@@ -1581,7 +1152,7 @@ mod tests {
     fn validate_split_fragment_rejects_directories_and_demands_password_for_encrypted() {
         let dir = file(b"d", FHD_DIRECTORY_MASK | FHD_SPLIT_AFTER);
         assert!(matches!(
-            validate_split_fragment(&dir, None),
+            volumes::validate_split_fragment(&dir, None),
             Err(Error::InvalidHeader(_))
         ));
 
@@ -1589,15 +1160,15 @@ mod tests {
         #[cfg(feature = "encryption")]
         {
             assert!(matches!(
-                validate_split_fragment(&encrypted, None),
+                volumes::validate_split_fragment(&encrypted, None),
                 Err(Error::NeedPassword)
             ));
-            validate_split_fragment(&encrypted, Some(b"pw")).unwrap();
+            volumes::validate_split_fragment(&encrypted, Some(b"pw")).unwrap();
         }
         #[cfg(not(feature = "encryption"))]
         for password in [None, Some(b"pw".as_slice())] {
             assert!(matches!(
-                validate_split_fragment(&encrypted, password),
+                volumes::validate_split_fragment(&encrypted, password),
                 Err(Error::FeatureDisabled {
                     feature: "encryption"
                 })
@@ -1605,73 +1176,122 @@ mod tests {
         }
 
         let plain = file(b"a", FHD_SPLIT_AFTER);
-        validate_split_fragment(&plain, None).unwrap();
+        volumes::validate_split_fragment(&plain, None).unwrap();
+    }
+
+    fn continuation_check(
+        first: FileHeader,
+        continuation: &FileHeader,
+        password: Option<&[u8]>,
+    ) -> Result<()> {
+        let volumes = [archive_with(vec![Block::File(first)])];
+        volumes::with_walk(&volumes, password, |_, _, walk| {
+            walk.validate_continuation(continuation)
+        })
     }
 
     #[test]
-    fn validate_split_continuation_refs_rejects_property_drift_between_fragments() {
+    fn split_continuations_must_match_the_first_fragment() {
         let first = file(b"a.txt", FHD_SPLIT_AFTER);
-        let pending = PendingSplitRefs::new(&first, 0, 0);
 
-        let renamed = file(b"b.txt", FHD_SPLIT_BEFORE);
-        assert!(matches!(
-            validate_split_continuation_refs(&pending, &renamed, None),
-            Err(Error::InvalidHeader(_))
-        ));
+        let renamed = file(b"B.TXT", FHD_SPLIT_BEFORE);
+        continuation_check(first.clone(), &renamed, None).unwrap();
 
         let mut new_method = file(b"a.txt", FHD_SPLIT_BEFORE);
         new_method.method = 0x35;
         assert!(matches!(
-            validate_split_continuation_refs(&pending, &new_method, None),
+            continuation_check(first.clone(), &new_method, None),
             Err(Error::InvalidHeader(_))
         ));
 
         let mut new_version = file(b"a.txt", FHD_SPLIT_BEFORE);
         new_version.unp_ver = 20;
         assert!(matches!(
-            validate_split_continuation_refs(&pending, &new_version, None),
+            continuation_check(first.clone(), &new_version, None),
             Err(Error::InvalidHeader(_))
         ));
 
         let new_encryption = file(b"a.txt", FHD_PASSWORD | FHD_SPLIT_BEFORE);
         #[cfg(feature = "encryption")]
         assert!(matches!(
-            validate_split_continuation_refs(&pending, &new_encryption, Some(b"pw")),
+            continuation_check(first.clone(), &new_encryption, Some(b"pw")),
             Err(Error::InvalidHeader(_))
         ));
         #[cfg(not(feature = "encryption"))]
         assert!(matches!(
-            validate_split_continuation_refs(&pending, &new_encryption, Some(b"pw")),
+            continuation_check(first.clone(), &new_encryption, Some(b"pw")),
             Err(Error::FeatureDisabled {
                 feature: "encryption"
             })
         ));
 
+        let not_continued = file(b"a.txt", 0);
+        assert!(matches!(
+            continuation_check(first.clone(), &not_continued, None),
+            Err(Error::InvalidHeader(_))
+        ));
+
+        let mut new_size = file(b"a.txt", FHD_SPLIT_BEFORE);
+        new_size.unp_size = 5;
+        assert!(matches!(
+            continuation_check(first.clone(), &new_size, None),
+            Err(Error::InvalidHeader(_))
+        ));
+
         let same = file(b"a.txt", FHD_SPLIT_BEFORE);
-        validate_split_continuation_refs(&pending, &same, None).unwrap();
+        continuation_check(first, &same, None).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_split_size_matches_any_continuation() {
+        // Volumes written from stdin put all ones in both size words of
+        // every fragment but the last, which carries the real size.
+        let mut first = file(b"a.txt", FHD_LARGE | FHD_SPLIT_AFTER);
+        first.unp_size = u64::MAX;
+        assert_eq!(first.known_unp_size(), None);
+
+        let mut middle = file(b"a.txt", FHD_LARGE | FHD_SPLIT_BEFORE | FHD_SPLIT_AFTER);
+        middle.unp_size = u64::MAX;
+        continuation_check(first.clone(), &middle, None).unwrap();
+
+        let mut last = file(b"a.txt", FHD_SPLIT_BEFORE);
+        last.unp_size = 5;
+        continuation_check(first, &last, None).unwrap();
+
+        // All ones is only unknown on a fragment that runs on, and only
+        // with the high words present.
+        let mut ends = file(b"a.txt", FHD_LARGE | FHD_SPLIT_BEFORE);
+        ends.unp_size = u64::MAX;
+        assert_eq!(ends.known_unp_size(), Some(u64::MAX));
+        let mut short = file(b"a.txt", FHD_SPLIT_AFTER);
+        short.unp_size = u64::MAX;
+        assert_eq!(short.known_unp_size(), Some(u64::MAX));
     }
 
     #[test]
     #[cfg(feature = "encryption")]
-    fn validate_split_continuation_refs_rejects_salt_drift_for_rar3_encrypted_entries() {
+    fn rar3_encrypted_split_continuations_must_keep_the_salt() {
         let mut first = file(b"a.txt", FHD_PASSWORD | FHD_SPLIT_AFTER);
         first.salt = Some([1u8; 8]);
-        let pending = PendingSplitRefs::new(&first, 0, 0);
 
         let mut other_salt = file(b"a.txt", FHD_PASSWORD | FHD_SPLIT_BEFORE);
         other_salt.salt = Some([2u8; 8]);
         assert!(matches!(
-            validate_split_continuation_refs(&pending, &other_salt, Some(b"pw")),
+            continuation_check(first.clone(), &other_salt, Some(b"pw")),
             Err(Error::InvalidHeader(_))
         ));
 
         let mut same_salt = file(b"a.txt", FHD_PASSWORD | FHD_SPLIT_BEFORE);
         same_salt.salt = Some([1u8; 8]);
-        validate_split_continuation_refs(&pending, &same_salt, Some(b"pw")).unwrap();
+        continuation_check(first, &same_salt, Some(b"pw")).unwrap();
     }
 
     fn empty_archive() -> Archive {
         Archive {
+            key_cache: Arc::default(),
+            truncation: None,
+            skipped: Vec::new(),
+            damage: Vec::new(),
             sfx_offset: 0,
             main: MainHeader {
                 head_crc: 0,
@@ -1694,6 +1314,10 @@ mod tests {
 
     fn archive_with_source(blocks: Vec<Block>, source: Vec<u8>) -> Archive {
         Archive {
+            key_cache: Arc::default(),
+            truncation: None,
+            skipped: Vec::new(),
+            damage: Vec::new(),
             sfx_offset: 0,
             main: MainHeader {
                 head_crc: 0,
@@ -1728,15 +1352,12 @@ mod tests {
         second.pack_size = (encrypted.len() - split) as u64;
         second.packed_range = 0..(encrypted.len() - split);
 
-        let mut pending = PendingSplitRefs::new(&first, 0, 0);
-        pending.append(&second, 1, 0).unwrap();
         let volumes = vec![
             archive_with_source(vec![Block::File(first)], encrypted[..split].to_vec()),
             archive_with_source(vec![Block::File(second)], encrypted[split..].to_vec()),
         ];
 
-        let reader = pending.fragment_reader(&volumes, Some(b"pw")).unwrap();
-        let out = read_in_small_chunks(reader);
+        let out = read_split(&volumes, Some(b"pw"));
 
         assert_eq!(out, plain);
     }
@@ -1783,14 +1404,11 @@ mod tests {
             b"a.txt",
             FHD_SPLIT_AFTER,
         ))])];
-        assert!(matches!(
-            extract_volumes_to(
-                &incomplete,
-                crate::ArchiveReadOptions::default(),
-                never_open,
-            ),
-            Err(Error::InvalidHeader(_))
-        ));
+        let error = extract_volumes_to(&incomplete, crate::ArchiveReadOptions::default(), |_| {
+            Ok(Box::new(std::io::sink()) as Box<dyn Write>)
+        })
+        .unwrap_err();
+        assert_eq!(error.root_cause(), &Error::MissingVolume);
     }
 
     #[test]
@@ -1878,6 +1496,10 @@ mod tests {
         empty.method = 0x33;
         empty.file_crc = 0;
         let archive = Archive {
+            key_cache: Arc::default(),
+            truncation: None,
+            skipped: Vec::new(),
+            damage: Vec::new(),
             sfx_offset: 0,
             main: MainHeader {
                 head_crc: 0,
@@ -1995,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_split_refs_fragment_reader_chains_unencrypted_volumes() {
+    fn split_reader_chains_unencrypted_volumes() {
         let plain: &[u8] = b"hello, this string is split across two volumes!";
         let split = 11usize;
 
@@ -2006,51 +1628,43 @@ mod tests {
         second.pack_size = (plain.len() - split) as u64;
         second.packed_range = 0..(plain.len() - split);
 
-        let mut pending = PendingSplitRefs::new(&first, 0, 0);
-        pending.append(&second, 1, 0).unwrap();
         let volumes = vec![
             archive_with_source(vec![Block::File(first)], plain[..split].to_vec()),
             archive_with_source(vec![Block::File(second)], plain[split..].to_vec()),
         ];
 
-        let reader = pending.fragment_reader(&volumes, None).unwrap();
-        let out = read_in_small_chunks(reader);
+        let out = read_split(&volumes, None);
         assert_eq!(out, plain);
     }
 
     #[test]
-    fn pending_split_refs_packed_size_sums_fragment_pack_sizes() {
-        let mut first = file(b"a.txt", FHD_SPLIT_AFTER);
-        first.pack_size = 7;
-        let mut second = file(b"a.txt", FHD_SPLIT_BEFORE);
-        second.pack_size = 5;
-
-        let mut pending = PendingSplitRefs::new(&first, 0, 0);
-        pending.append(&second, 1, 0).unwrap();
-        let volumes = vec![
-            archive_with(vec![Block::File(first)]),
-            archive_with(vec![Block::File(second)]),
-        ];
-        assert_eq!(pending.packed_size(&volumes).unwrap(), 12);
-    }
-
-    #[test]
-    fn pending_split_refs_rejects_advertised_packed_size_overflow() {
-        let mut first = file(b"a.txt", FHD_SPLIT_AFTER);
-        first.pack_size = u64::MAX;
-        let mut second = file(b"a.txt", FHD_SPLIT_BEFORE);
-        second.pack_size = 1;
-
-        let mut pending = PendingSplitRefs::new(&first, 0, 0);
-        pending.append(&second, 1, 0).unwrap();
-        let volumes = vec![
-            archive_with(vec![Block::File(first)]),
-            archive_with(vec![Block::File(second)]),
-        ];
+    fn split_packed_length_sums_fragments_and_refuses_overflow() {
+        let mut fragment = file(b"a.txt", FHD_SPLIT_AFTER);
+        fragment.pack_size = 5;
+        assert_eq!(volumes::packed_len(7, &fragment).unwrap(), 12);
         assert_eq!(
-            pending.packed_size(&volumes).unwrap_err(),
+            volumes::packed_len(usize::MAX, &fragment).unwrap_err(),
             Error::InvalidHeader("RAR 1.5 split packed size overflows usize")
         );
+    }
+
+    fn read_split(volumes: &[Archive], password: Option<&[u8]>) -> Vec<u8> {
+        volumes::with_walk(volumes, password, |volume, first, walk| {
+            let reader = volume
+                .source
+                .owned_range_reader(first.packed_range.clone())?;
+            let chain = crate::volume_extract::LazyChain::new(walk, reader);
+            let reader = volumes::packed_reader(
+                chain,
+                first,
+                password,
+                &volume.key_cache,
+                &Allowance::default(),
+                false,
+            )?;
+            Ok(read_in_small_chunks(reader))
+        })
+        .unwrap()
     }
 
     #[derive(Default, Clone)]
@@ -2287,7 +1901,7 @@ mod tests {
         let path = scratch.join("second.part");
         std::fs::write(&path, &payload[split..]).unwrap();
         let mut second_volume = archive_with(vec![Block::File(second)]);
-        second_volume.source = ArchiveSource::File(Arc::new(path.clone()));
+        second_volume.source = ArchiveSource::file(&path);
         std::fs::write(&path, &payload[split..payload.len() - 3]).unwrap();
 
         let volumes = [
@@ -2299,8 +1913,8 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(
-            err,
-            Error::InvalidHeader("RAR 1.5 split stored file ended before unpacked size")
+            err.root_cause(),
+            Error::Io(io) if io.kind == std::io::ErrorKind::UnexpectedEof
         ));
     }
 

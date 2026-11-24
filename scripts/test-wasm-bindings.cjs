@@ -46,8 +46,10 @@ check('version and stored round trips expose all metadata getters', () => {
   assert.match(engine.version(), /^\d+\.\d+\.\d+$/);
   for (const format of engine.formats()) {
     const builder = new engine.RarBuilder({format, store: true});
-    builder.addBytes('first.txt', bytes('first'), {mtime: 0, mode: 0o640});
-    builder.addBytesRaw(bytes('second.txt'), bytes('second'), {mtime: 1, mode: 0o640});
+    // Unix seconds in every format; even, as RAR 1.5-4.x keep 2-second steps.
+    const mtimes = [1700000000, 1700000002];
+    builder.addBytes('first.txt', bytes('first'), {mtime: mtimes[0], mode: 0o640});
+    builder.addBytesRaw(bytes('second.txt'), bytes('second'), {mtime: mtimes[1], mode: 0o640});
     assert.equal(builder.length, 2);
     assert.deepEqual(builder.names(), ['first.txt', 'second.txt']);
     builder.rename('second.txt', 'renamed.txt');
@@ -72,7 +74,7 @@ check('version and stored round trips expose all metadata getters', () => {
       assert.ok(info.crc === undefined || Number.isInteger(info.crc));
       assert.ok(info.hostOs === undefined || Number.isInteger(info.hostOs));
       assert.ok(Number.isInteger(info.fileAttr));
-      assert.ok(info.fileTime === undefined || Number.isInteger(info.fileTime));
+      assert.equal(info.mtime, mtimes[index], format);
       assert.deepEqual(archive.read(info.name), archive.readAt(index));
       info.free();
     }
@@ -120,16 +122,16 @@ check('comments passwords and indexed volume extraction round trip', () => {
     archive.test();archive.free();builder.free();
   }
   for (const format of ['rar14', 'rar29', 'rar50', 'rar70']) {
-    const builder = new engine.RarBuilder({format, store: true, volumeSize: 64});
-    builder.addBytes('file', bytes('payload'.repeat(30)));
+    const builder = new engine.RarBuilder({format, store: true, volumeSize: 300});
+    builder.addBytes('file', bytes('payload'.repeat(100)));
     if (format === 'rar50' || format === 'rar70') builder.addBytes('later', bytes('last member'));
     const parts = builder.toVolumes();
     assert.ok(parts.length > 1);
     const archive = engine.RarFile.openVolumes(parts);
-    assert.deepEqual(archive.readAt(0), bytes('payload'.repeat(30)));
-    assert.deepEqual(archive.read('file'), bytes('payload'.repeat(30)));
+    assert.deepEqual(archive.readAt(0), bytes('payload'.repeat(100)));
+    assert.deepEqual(archive.read('file'), bytes('payload'.repeat(100)));
     if (format === 'rar50' || format === 'rar70') assert.deepEqual(archive.read('later'), bytes('last member'));
-    assert.deepEqual(archive.readMany([0, 0]), [bytes('payload'.repeat(30)), bytes('payload'.repeat(30))]);
+    assert.deepEqual(archive.readMany([0, 0]), [bytes('payload'.repeat(100)), bytes('payload'.repeat(100))]);
     refuses(() => archive.read('missing'), 'ENTRY_NOT_FOUND');
     refuses(() => archive.readAt(0, undefined, {maxMemberOutputBytes: 'bad'}), 'INVALID_OPTION');
     refuses(() => archive.test(undefined, {maxMemberOutputBytes: 'bad'}), 'INVALID_OPTION');
@@ -159,7 +161,7 @@ check('null options and resource-aware stored outputs retain their defaults', ()
   for (const format of ['rar14', 'rar29', 'rar50']) {
     const builder = new engine.RarBuilder({format, store: true, compression: null,
       password: null, comment: null, maxMemoryBytes: 64n * 1024n * 1024n});
-    builder.addBytesRaw(bytes('file'), bytes('payload'.repeat(30)), {mtime: null, mode: null});
+    builder.addBytesRaw(bytes('file'), bytes('payload'.repeat(100)), {mtime: null, mode: null});
     if (format !== 'rar50') {
       refuses(() => builder.toBytes(), 'UNSUPPORTED_FEATURE');
       refuses(() => builder.toVolumes(), 'UNSUPPORTED_FEATURE');
@@ -167,10 +169,10 @@ check('null options and resource-aware stored outputs retain their defaults', ()
     }
     const archive = new engine.RarFile(builder.toBytes(), null, null);
     archive.test(null, null);
-    assert.deepEqual(archive.read('file', null, null), bytes('payload'.repeat(30)));
+    assert.deepEqual(archive.read('file', null, null), bytes('payload'.repeat(100)));
     assert.equal(archive.readComment(null, null), undefined);archive.free();
-    const volumeBuilder = new engine.RarBuilder({format, store: true, volumeSize: 64, maxMemoryBytes: 64n * 1024n * 1024n});
-    volumeBuilder.addBytes('file', bytes('payload'.repeat(30)));
+    const volumeBuilder = new engine.RarBuilder({format, store: true, volumeSize: 300, maxMemoryBytes: 64n * 1024n * 1024n});
+    volumeBuilder.addBytes('file', bytes('payload'.repeat(100)));
     const volumes = engine.RarFile.openVolumes(volumeBuilder.toVolumes(), undefined, {legacyNameEncoding: null});
     volumes.test();volumes.free();volumeBuilder.free();builder.free();
   }
@@ -199,14 +201,14 @@ check('reader quota errors retain structured exact amounts and contexts', () => 
   }
   archive.free();
   const compressed = new engine.RarFile(fixture('rar50/m3_default.rar'));
-  for (const settings of [{maxReaderWorkspaceBytes: 1}, {rar50DictionarySizeLimit: 1}])
+  for (const settings of [{maxReaderWorkspaceBytes: 1}, {maxRar50DictionaryBytes: 1}])
     refuses(() => compressed.test(undefined, settings), 'RESOURCE_LIMIT');
   compressed.free();
   const filtered = new engine.RarFile(fixture('rar50/filter_delta.rar'));
   const expected = filtered.readAt(0);
   assert.ok(expected.length > 0);
-  assert.doesNotThrow(() => filtered.test(undefined, {rar50BufferedDecodeLimit: 1}));
-  assert.deepEqual(filtered.readAt(0, undefined, {rar50BufferedDecodeLimit: 1}), expected);
+  assert.doesNotThrow(() => filtered.test(undefined, {maxRar50BufferedMemberBytes: 1}));
+  assert.deepEqual(filtered.readAt(0, undefined, {maxRar50BufferedMemberBytes: 1}), expected);
   filtered.free();
 });
 check('legacy decoded names and JavaScript getter failures survive conversion', () => {
@@ -242,7 +244,7 @@ check('encrypted recovery forwards passwords and all reader policy errors', () =
   const stored = fixture('rar50/stored.rar');
   for (const key of ['maxHeaderCount', 'maxHeaderBytes', 'maxMemberOutputBytes',
                     'maxTotalOutputBytes', 'maxReaderWorkspaceBytes',
-                    'rar50DictionarySizeLimit', 'rar50BufferedDecodeLimit'])
+                    'maxRar50DictionaryBytes', 'maxRar50BufferedMemberBytes'])
     refuses(() => new engine.RarFile(stored, undefined, {[key]: 'bad'}), 'INVALID_OPTION');
   const archive = new engine.RarFile(stored);
   for (const run of [() => archive.read(archive.names()[0], 1), () => archive.readAt(0, 1),
@@ -301,7 +303,7 @@ if (engine.__testErrorRecords) check('private error conversion preserves exact c
   for (const error of errors) {
     assert.ok(error instanceof Error);
     assert.deepEqual(error.details.contexts, [
-      {kind: 'volume', number: 3},
+      {kind: 'volume', index: 2},
       {kind: 'archiveOffset', offset: '4294967295'},
       {kind: 'entry', nameBytes: [255, 0, 1], operation: 'reading'},
     ]);

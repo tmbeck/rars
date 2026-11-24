@@ -3,12 +3,9 @@
 //! The main header carries a locator record holding the offsets of the
 //! quick-open and recovery blocks, and those offsets are stored as variable
 //! length integers. So the main header's own size depends on values that
-//! depend on the main header's size. The writer used to break that circle by
-//! emitting the entire archive up to four times until the offsets stopped
-//! moving, which meant recomputing every recovery record from scratch on each
-//! attempt.
+//! depend on the main header's size.
 //!
-//! It is only a circle over two integers, though. Everything else in the
+//! It is only a circle over two integers. Everything else in the
 //! archive has a size that is already known: block headers are a pure function
 //! of their fields, and the quick-open payload stores offsets *relative* to
 //! itself, so growing the prefix shifts its position and its targets equally
@@ -38,7 +35,11 @@ pub(super) struct LayoutInputs<'a> {
     /// members and their services.
     pub(super) body_len: u64,
     pub(super) quick_open_payload_len: Option<u64>,
+    /// Bytes the quick-open offset takes at least, so it can be patched in place.
+    pub(super) quick_open_width: usize,
     pub(super) recovery_percent: Option<u64>,
+    /// Bytes the recovery offset takes at least, so it can be patched in place.
+    pub(super) recovery_width: usize,
 }
 
 #[derive(Debug)]
@@ -54,7 +55,45 @@ pub(super) struct ResolvedLayout {
     pub(super) recovery_prefix_len: Option<u64>,
 }
 
+/// Refused when a recovery record could not cover everything before it.
+const RECOVERY_PREFIX_TOO_LARGE: &str =
+    "RAR 5 recovery record cannot protect more than 858,993,124,400 bytes";
+
+/// Settles the layout, and refuses one whose recovery record could not be
+/// built, so an archive too large for one fails before any of it is written.
 pub(super) fn resolve_layout(
+    inputs: &LayoutInputs<'_>,
+    resources: &WriterResources,
+) -> Result<ResolvedLayout> {
+    let layout = settle_layout(inputs, resources)?;
+    if let (Some(percent), Some(prefix)) = (inputs.recovery_percent, layout.recovery_prefix_len) {
+        if !recovery_covers(prefix, percent) {
+            return Err(Error::InvalidArgument(RECOVERY_PREFIX_TOO_LARGE));
+        }
+    }
+    Ok(layout)
+}
+
+/// Whether a recovery record can be built over `prefix_len` bytes. Its shard
+/// size is a 32-bit field, which caps a record at about 859 GB.
+pub(super) fn recovery_covers(prefix_len: u64, percent: u64) -> bool {
+    #[cfg(feature = "recovery")]
+    {
+        crate::recovery::rar5::plan_inline_recovery(prefix_len, percent)
+            .and_then(crate::recovery::rar5::check_streamable_plan)
+            .is_ok()
+    }
+    #[cfg(not(feature = "recovery"))]
+    {
+        // Writing the record is refused as a disabled feature instead.
+        let _ = (prefix_len, percent);
+        true
+    }
+}
+
+/// The layout [`resolve_layout`] returns, without its recovery check, for a
+/// volume writer that sizes each volume to what its record can cover.
+pub(super) fn settle_layout(
     inputs: &LayoutInputs<'_>,
     resources: &WriterResources,
 ) -> Result<ResolvedLayout> {
@@ -82,7 +121,9 @@ pub(super) fn resolve_layout(
         let mut main_extra = resolved_main_extra(
             inputs.archive_metadata,
             quick_open_offset,
+            inputs.quick_open_width,
             recovery_offset,
+            inputs.recovery_width,
             resources,
         )?;
         if let Some(metadata) = inputs.metadata_record {
@@ -101,8 +142,11 @@ pub(super) fn resolve_layout(
             .checked_add(quick_open_block_len)
             .ok_or(Error::InvalidArgument("RAR 5 archive layout overflows"))?;
 
-        let next_quick_open = quick_open_offset.map(|_| quick_open_position - signature_len);
-        let next_recovery = recovery_offset.map(|_| recovery_position - signature_len);
+        // Locator offsets count from the main header, which follows the
+        // encryption header when there is one.
+        let main_position = signature_len + inputs.head_crypt_len;
+        let next_quick_open = quick_open_offset.map(|_| quick_open_position - main_position);
+        let next_recovery = recovery_offset.map(|_| recovery_position - main_position);
 
         if next_quick_open == quick_open_offset && next_recovery == recovery_offset {
             return Ok(ResolvedLayout {
@@ -222,7 +266,9 @@ mod tests {
             metadata_record: None,
             body_len,
             quick_open_payload_len: None,
+            quick_open_width: 0,
             recovery_percent: Some(5),
+            recovery_width: 0,
         }
     }
 
@@ -230,8 +276,8 @@ mod tests {
     /// the archive is assembled from the sizes it computed.
     fn assert_self_consistent(inputs: &LayoutInputs<'_>, layout: &ResolvedLayout) {
         let signature_len = RAR50_SIGNATURE.len() as u64;
-        let quick_open_position =
-            signature_len + inputs.head_crypt_len + layout.main_header_len + inputs.body_len;
+        let main_position = signature_len + inputs.head_crypt_len;
+        let quick_open_position = main_position + layout.main_header_len + inputs.body_len;
 
         // Rebuilding the header with the settled offsets must not resize it.
         let rebuilt = super::main_header_len(
@@ -255,7 +301,7 @@ mod tests {
                     locator.quick_open_offset,
                     inputs
                         .quick_open_payload_len
-                        .map(|_| quick_open_position - signature_len)
+                        .map(|_| quick_open_position - main_position)
                         .or_else(|| inputs.archive_metadata.map(|_| 0))
                 );
                 assert_eq!(locator.recovery_record_offset, layout.recovery_offset);
@@ -276,11 +322,11 @@ mod tests {
             };
             assert_eq!(
                 offset,
-                quick_open_position + quick_open_block_len - signature_len
+                quick_open_position + quick_open_block_len - main_position
             );
             assert_eq!(
                 layout.recovery_prefix_len,
-                Some(offset + signature_len),
+                Some(offset + main_position),
                 "recovery protects everything before its own block"
             );
         }
@@ -320,11 +366,12 @@ mod tests {
                     let initial = resolve_layout(&inputs, &resources).unwrap();
                     for bits in (7..=63).step_by(7) {
                         let boundary = 1u64 << bits;
-                        let base = boundary
-                            .saturating_sub(inputs.head_crypt_len + initial.main_header_len);
+                        let base = boundary.saturating_sub(initial.main_header_len);
                         for delta in -32i64..=32 {
                             inputs.body_len = base.saturating_add_signed(delta);
-                            let layout = resolve_layout(&inputs, &resources).unwrap();
+                            // Past about 859 GB a recovery record is refused,
+                            // so settle without that check to reach every width.
+                            let layout = settle_layout(&inputs, &resources).unwrap();
                             assert_self_consistent(&inputs, &layout);
                         }
                     }
@@ -424,6 +471,39 @@ mod tests {
             stored_service_block_len(b"QO", u64::MAX, &[], false, &resources).unwrap_err(),
             Error::InvalidArgument("RAR 5 service block size overflows")
         );
+    }
+
+    #[cfg(feature = "recovery")]
+    #[test]
+    fn a_layout_whose_recovery_record_cannot_be_built_is_refused() {
+        let resources = crate::WriterResources::default();
+        let largest = crate::recovery::rar5::MAX_STREAMED_RECOVERY_PREFIX;
+        // Find the body that puts the recovery block at the largest prefix a
+        // record covers. Only the main header's vints move it off by a few.
+        let mut body_len = largest;
+        while settle_layout(&inputs(body_len), &resources)
+            .unwrap()
+            .recovery_prefix_len
+            .unwrap()
+            > largest
+        {
+            body_len -= 1;
+        }
+        let layout = resolve_layout(&inputs(body_len), &resources).unwrap();
+        assert_eq!(layout.recovery_prefix_len, Some(largest));
+        assert_self_consistent(&inputs(body_len), &layout);
+        assert!(recovery_covers(largest, 5));
+        assert!(!recovery_covers(largest + 1, 5));
+        for over in [body_len + 1, u64::MAX / 2] {
+            assert_eq!(
+                resolve_layout(&inputs(over), &resources).unwrap_err(),
+                Error::InvalidArgument(RECOVERY_PREFIX_TOO_LARGE)
+            );
+            // Without a recovery record the same body is fine.
+            let mut plain = inputs(over);
+            plain.recovery_percent = None;
+            assert!(resolve_layout(&plain, &resources).is_ok());
+        }
     }
 
     #[test]

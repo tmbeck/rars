@@ -44,6 +44,40 @@ fn reader20_workspace_refusals_release_lz_audio_input_and_checkpoints() {
 }
 
 #[test]
+fn reader_decoding_stays_in_a_workspace_that_does_not_grow_with_the_member() {
+    // Literal noise, so the packed input is as large as the output. Holding
+    // both whole would need over 4 MiB.
+    let mut seed = 1u64;
+    let data: Vec<u8> = (0..2 << 20)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 56) as u8
+        })
+        .collect();
+    // Packs the literals as they are; noise has no match worth searching for.
+    let tokens: Vec<_> = data
+        .iter()
+        .map(|&byte| EncodeToken::Literal(byte))
+        .collect();
+    let tables = super::table_lengths_for_tokens(&tokens, None, false).unwrap();
+    let mut bits = BitWriter::default();
+    super::write_lz_block(&mut bits, &tokens, true, None, &tables, false).unwrap();
+    let packed = bits.finish();
+    assert!(packed.len() > data.len() * 9 / 10);
+    let budget = super::Allowance::limited(3 << 20);
+    let mut state = super::Reader20State::with_allowance(&budget);
+    let mut out = Vec::new();
+    state
+        .decode_member_from_reader(&mut packed.as_slice(), data.len(), &mut out)
+        .unwrap();
+    assert!(out == data);
+    drop(state);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn reader20_workspace_keeps_returned_data_charged_after_decoder_drop() {
     let data = b"owned legacy result".repeat(32);
     let packed = unpack20_encode_literals(&data).unwrap();
@@ -82,9 +116,8 @@ use super::{
 /// 7-Zip builds the RAR pre-table with `k_BuildMode_Full` and refuses a
 /// code that leaves part of the code space unassigned, where unrar takes
 /// it. Giving every used symbol the same length only fills the space when
-/// the count is a power of two, so the flat table we used to emit was
-/// under-full for 3, 5, 6, 7, 9 symbols and so on, and 7-Zip rejected the
-/// archive before decoding a byte.
+/// the count is a power of two, so a flat table is under-full for 3, 5, 6, 7,
+/// 9 symbols and so on, and 7-Zip rejects the archive before decoding a byte.
 #[test]
 fn the_pre_table_fills_its_code_space_for_every_symbol_count() {
     for count in 1..=LEVEL_COUNT {
@@ -114,7 +147,9 @@ fn encode_tokens(
     options: EncodeOptions,
     cost_model: Option<&CostModel>,
 ) -> Vec<EncodeToken> {
-    encode_tokens_with_progress(input, history, options, cost_model, None)
+    let history = &history[history.len().saturating_sub(options.max_match_distance)..];
+    let combined = [history, input].concat();
+    encode_tokens_with_progress(&combined, history.len(), options, cost_model, None, None)
         .expect("encoding without cancellation cannot be cancelled")
 }
 
@@ -407,27 +442,57 @@ fn encoded_zero_fill_match_survives_member_boundaries() {
         Unpack20::new().decode_member(&packed, 12).unwrap(),
         expected
     );
-    for split in 1..12 {
+    // A shorter declared size truncates the output, and the window still
+    // holds the whole zero-filled match.
+    for split in 3..12 {
         let mut decoder = Unpack20::new();
         let first = decoder.decode_member(&packed, split).unwrap();
-        for mut resumed in [decoder.clone(), decoder] {
-            let rest = resumed.decode_member(&[], 12 - split).unwrap();
-            assert_eq!(
-                [first.as_slice(), &rest].concat(),
-                expected,
-                "split={split}"
-            );
-        }
+        assert_eq!(first, expected[..split], "split={split}");
+        assert_eq!(&*decoder.output, expected, "split={split}");
+        assert!(decoder.pending_match.is_none());
+
+        let mut decoder = Unpack20::new();
+        let mut output = Vec::new();
+        decoder
+            .decode_member_from_reader(&mut packed.as_slice(), split, &mut output)
+            .unwrap();
+        assert_eq!(output, expected[..split], "split={split}");
+        assert_eq!(&*decoder.output, expected, "split={split}");
     }
-    let mut decoder = Unpack20::new();
-    let mut output = Vec::new();
-    decoder
-        .decode_member_from_reader(&mut packed.as_slice(), 3, &mut output)
-        .unwrap();
-    decoder
-        .decode_member_from_reader(&mut [].as_slice(), 9, &mut output)
-        .unwrap();
-    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_match_crossing_the_declared_size_truncates_and_keeps_the_overrun() {
+    let first = b"repeated tail ".repeat(256);
+    let second = b"repeated tail, then a fresh ending".to_vec();
+    let mut encoder = Unpack20Encoder::new();
+    let first_packed = encoder.encode_member(&first).unwrap();
+    let second_packed = encoder.encode_member(&second).unwrap();
+    let declared = first.len() - 5;
+
+    let mut from_slice = Unpack20::new();
+    assert_eq!(
+        from_slice.decode_member(&first_packed, declared).unwrap(),
+        first[..declared]
+    );
+    assert_eq!(
+        from_slice
+            .decode_member(&second_packed, second.len())
+            .unwrap(),
+        second
+    );
+
+    let mut from_reader = Unpack20::new();
+    for (packed, size, expected) in [
+        (&first_packed, declared, &first[..declared]),
+        (&second_packed, second.len(), &second[..]),
+    ] {
+        let mut out = Vec::new();
+        from_reader
+            .decode_member_from_reader(&mut packed.as_slice(), size, &mut out)
+            .unwrap();
+        assert_eq!(out, expected);
+    }
 }
 
 #[test]
@@ -440,7 +505,7 @@ fn repeat_last_without_a_previous_match_is_a_no_op() {
     decoder.in_block = true;
     decoder.bits.append(&[0b1000_0000]).unwrap(); // Repeat last, then literal zero.
 
-    decoder.decode_until(1).unwrap();
+    decoder.decode_until(1, &mut std::io::empty()).unwrap();
     assert_eq!(&*decoder.output, b"\0");
     assert_eq!(decoder.last_length, 0);
 }
@@ -459,7 +524,7 @@ fn old_offset_match_applies_the_long_distance_length_adjustment() {
     decoder.in_block = true;
     decoder.bits.append(&[0b1000_0000]).unwrap(); // Old offset 0, length slot 0.
 
-    decoder.decode_until(1).unwrap();
+    decoder.decode_until(1, &mut std::io::empty()).unwrap();
     assert_eq!(&*decoder.output, b"\0");
     assert_eq!(decoder.last_length, 5); // 2 + three distance adjustments.
     assert_eq!(decoder.pending_match, Some((4, 0x40000, true)));
@@ -478,7 +543,7 @@ fn unset_old_offset_match_uses_the_first_dictionary_byte() {
     decoder.in_block = true;
     decoder.bits.append(&[0b1000_0000]).unwrap();
 
-    decoder.decode_until(2).unwrap();
+    decoder.decode_until(2, &mut std::io::empty()).unwrap();
     assert_eq!(&*decoder.output, b"\0\0");
     assert_eq!(decoder.last_offset, 0);
 }
@@ -661,7 +726,7 @@ fn encoder_rejects_matches_beyond_the_configured_distance() {
             input,
             5,
             input.len(),
-            &finder,
+            &super::FreshMatches::Chain(finder),
             EncodeOptions::default().with_max_match_distance(2),
             None,
         ),
@@ -673,7 +738,7 @@ fn encoder_rejects_matches_beyond_the_configured_distance() {
 fn missing_literal_code_has_a_nonzero_refinement_cost() {
     let lengths = [0u8; super::TABLE_COUNT];
     let prices = CostModel::new(&lengths);
-    assert_eq!(prices.literal_bits(b"x", 0, 1), super::ABSENT_LITERAL_BITS);
+    assert_eq!(prices.literal_bits(b"x", 0, 1), super::ABSENT_SYMBOL_BITS);
 }
 
 #[test]
@@ -798,18 +863,48 @@ fn optimal_parser_skips_an_out_of_format_fresh_match() {
     let mut input = vec![b'X'; end];
     input[..5].copy_from_slice(b"abcde");
     input[start..].copy_from_slice(b"abcde");
-    let mut finder = super::Rar20MatchFinder::new(input.len());
-    finder.insert(&input, 0);
     let mut options = EncodeOptions::new(1).with_optimal_parse(true);
     options.max_match_distance = start;
     let lengths = [0u8; super::TABLE_COUNT];
     let prices = CostModel::new(&lengths);
 
-    let tokens = super::encode_tokens_optimal(&input, start, end, &mut finder, options, &prices);
+    let matches = super::collect_match_lists(&input, start, end, options);
+    let tokens = super::encode_tokens_optimal(&input, start, end, &matches, &prices);
     assert_eq!(tokens.len(), 5);
     assert!(tokens
         .iter()
         .all(|token| matches!(token, EncodeToken::Literal(_))));
+}
+
+#[test]
+fn optimal_parser_covers_a_long_repeat_with_full_length_matches() {
+    let input: Vec<u8> = b"abcdefg".iter().cycle().take(64 * 1024).copied().collect();
+    let options = EncodeOptions::new(1024).with_optimal_parse(true);
+    let lengths = [0u8; super::TABLE_COUNT];
+    let prices = CostModel::new(&lengths);
+
+    let matches = super::collect_match_lists(&input, 0, input.len(), options);
+    let tokens = super::encode_tokens_optimal(&input, 0, input.len(), &matches, &prices);
+    let mut decoded = Vec::new();
+    for token in &tokens {
+        match *token {
+            EncodeToken::Literal(byte) => decoded.push(byte),
+            EncodeToken::Match { length, offset }
+            | EncodeToken::OldOffset { length, offset, .. } => {
+                for _ in 0..length {
+                    decoded.push(decoded[decoded.len() - offset as usize]);
+                }
+            }
+            ref other => panic!("unexpected token {other:?}"),
+        }
+    }
+    assert_eq!(decoded, input);
+    // 7 literals, then 258-byte matches; anything near one token per byte means the parse broke up the run.
+    assert!(
+        tokens.len() <= 7 + input.len() / 258 + 2,
+        "{} tokens",
+        tokens.len()
+    );
 }
 
 #[test]
@@ -886,6 +981,202 @@ fn lz_member_reads_trailing_table_for_next_solid_member() {
     assert_eq!(decoder.decode_member(&[], 4).unwrap(), vec![0; 4]);
 }
 
+#[test]
+fn a_complete_rar20_member_passes_when_the_header_after_it_is_cut() {
+    for (name, write_block) in TRAILING_HEADER_BLOCKS {
+        for packed in members_with_a_cut_trailing_header(write_block) {
+            let mut decoder = Unpack20::new();
+            assert_eq!(
+                decoder.decode_member(&packed, 4).unwrap(),
+                vec![0; 4],
+                "{name} buffered, cut at {}",
+                packed.len()
+            );
+
+            let mut decoder = Unpack20::new();
+            let mut output = Vec::new();
+            decoder
+                .decode_member_from_reader(&mut packed.as_slice(), 4, &mut output)
+                .unwrap();
+            assert_eq!(
+                output,
+                vec![0; 4],
+                "{name} streamed, cut at {}",
+                packed.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_solid_follower_after_a_cut_trailing_header_keeps_the_old_tables() {
+    for (name, write_block) in TRAILING_HEADER_BLOCKS {
+        for packed in members_with_a_cut_trailing_header(write_block) {
+            // Under the old tables a zero bit is one zero symbol; a fresh
+            // header could not be read from one byte.
+            let mut decoder = Unpack20::new();
+            decoder.decode_member(&packed, 4).unwrap();
+            assert_eq!(
+                decoder.decode_member(&[0], 4).unwrap(),
+                vec![0; 4],
+                "{name} buffered, cut at {}",
+                packed.len()
+            );
+
+            let mut decoder = Unpack20::new();
+            decoder
+                .decode_member_from_reader(&mut packed.as_slice(), 4, &mut Vec::new())
+                .unwrap();
+            let mut output = Vec::new();
+            decoder
+                .decode_member_from_reader(&mut &[0u8][..], 4, &mut output)
+                .unwrap();
+            assert_eq!(
+                output,
+                vec![0; 4],
+                "{name} streamed, cut at {}",
+                packed.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_trailing_header_still_sets_the_block_kind_and_channels_it_read() {
+    let mut bits = BitWriter::default();
+    write_fresh_lz_zero_block(&mut bits, 4, true);
+    bits.write_bits(0b10, 2); // audio block, do not keep previous tables.
+    bits.write_bits(1, 2); // two channels.
+    for symbol in 0..LEVEL_COUNT {
+        bits.write_bits(if symbol < 16 { 4 } else { 0 }, 4);
+    }
+    let packed = bits.finish();
+
+    let mut decoder = Unpack20::new();
+    assert_eq!(decoder.decode_member(&packed, 4).unwrap(), vec![0; 4]);
+    assert!(decoder.audio_block);
+    assert_eq!(decoder.channels, 2);
+}
+
+#[test]
+fn kept_audio_tables_survive_an_lz_block_between_them() {
+    // RAR 2.50 writes a member whose blocks go LZ, two-channel audio, LZ,
+    // four-channel audio, each keeping the previous tables (issue #360).
+    // An LZ block reads 374 lengths, which replace only the start of the
+    // 1028-entry old table: the second channel's lengths past 374 survive
+    // it, and the next audio block's deltas apply to them, not to zero.
+    let text = b"text, not audio. ";
+    let samples = 64;
+    let mut ch0 = vec![0u8; super::AUDIO_COUNT];
+    ch0[0] = 1; // delta 0
+    ch0[256] = 1; // end of block
+    let mut ch1 = vec![0u8; super::AUDIO_COUNT];
+    ch1[200] = 1; // delta 200, at old-table position 457
+    ch1[256] = 1; // end of block, at old-table position 513
+    let audio_lengths = [ch0, ch1].concat();
+    let mut lz_lengths = vec![0u8; super::TABLE_COUNT];
+    for symbol in *b"te " {
+        lz_lengths[usize::from(symbol)] = 3;
+    }
+    for symbol in *b"x,noaudi." {
+        lz_lengths[usize::from(symbol)] = 4;
+    }
+    lz_lengths[269] = 4; // end of block
+
+    let member = |keep_last_audio_tables: bool| {
+        let mut bits = BitWriter::default();
+        let mut old = [0u8; super::OLD_LEVEL_COUNT];
+        write_plain_level_block(&mut bits, Some(2), false, &mut old, &audio_lengths);
+        write_audio_samples(&mut bits, &audio_lengths, samples, true);
+        write_plain_level_block(&mut bits, None, true, &mut old, &lz_lengths);
+        let main_codes = super::canonical_codes(&lz_lengths[..super::MAIN_COUNT]).unwrap();
+        let symbols = text.iter().map(|&byte| usize::from(byte));
+        for symbol in symbols.chain([269]) {
+            let code = main_codes[symbol].unwrap();
+            bits.write_bits(u32::from(code.code), code.len);
+        }
+        let keep = keep_last_audio_tables;
+        write_plain_level_block(&mut bits, Some(2), keep, &mut old, &audio_lengths);
+        write_audio_samples(&mut bits, &audio_lengths, samples, false);
+        bits.finish()
+    };
+    let size = 2 * samples + text.len() + 2 * samples;
+
+    let fresh = Unpack20::new().decode_member(&member(false), size).unwrap();
+    assert_eq!(&fresh[2 * samples..2 * samples + text.len()], text);
+    let kept = Unpack20::new().decode_member(&member(true), size).unwrap();
+    assert_eq!(kept, fresh);
+}
+
+/// Writes a block header whose code lengths are all coded as plain deltas
+/// against `old`, then records them there as the reader does.
+fn write_plain_level_block(
+    bits: &mut BitWriter,
+    audio_channels: Option<usize>,
+    keep_tables: bool,
+    old: &mut [u8; super::OLD_LEVEL_COUNT],
+    lengths: &[u8],
+) {
+    bits.write_bit(audio_channels.is_some());
+    bits.write_bit(keep_tables);
+    if let Some(channels) = audio_channels {
+        bits.write_bits(channels as u32 - 1, 2);
+    }
+    if !keep_tables {
+        *old = [0; super::OLD_LEVEL_COUNT];
+    }
+    // Level symbols 0..=15 at four bits each, so each code is its symbol.
+    for symbol in 0..LEVEL_COUNT {
+        bits.write_bits(if symbol < 16 { 4 } else { 0 }, 4);
+    }
+    for (old, &len) in old.iter_mut().zip(lengths) {
+        bits.write_bits(u32::from(len.wrapping_sub(*old) & 0x0f), 4);
+        *old = len;
+    }
+}
+
+/// Writes `samples` frames of the first coded delta on each channel, then
+/// optionally the end-of-block symbol on the first channel.
+fn write_audio_samples(bits: &mut BitWriter, lengths: &[u8], samples: usize, end: bool) {
+    let codes: Vec<_> = lengths
+        .chunks(super::AUDIO_COUNT)
+        .map(|table| super::canonical_codes(table).unwrap())
+        .collect();
+    for _ in 0..samples {
+        for channel in &codes {
+            let code = channel[..256].iter().flatten().next().unwrap();
+            bits.write_bits(u32::from(code.code), code.len);
+        }
+    }
+    if end {
+        let code = codes[0][256].unwrap();
+        bits.write_bits(u32::from(code.code), code.len);
+    }
+}
+
+type WriteBlock = fn(&mut BitWriter, usize, bool);
+
+const TRAILING_HEADER_BLOCKS: [(&str, WriteBlock); 2] = [
+    ("lz", write_fresh_lz_zero_block),
+    ("audio", write_fresh_audio_block),
+];
+
+fn members_with_a_cut_trailing_header(write_block: WriteBlock) -> Vec<Vec<u8>> {
+    let mut bits = BitWriter::default();
+    write_block(&mut bits, 4, true);
+    let member_end = bits.finish().len();
+
+    let mut bits = BitWriter::default();
+    write_block(&mut bits, 4, true);
+    write_block(&mut bits, 0, false);
+    let header = bits.finish();
+    // The decoder skips a trailing header with fewer than 5 bytes left.
+    assert!(member_end + 4 < header.len());
+    (member_end + 4..header.len())
+        .map(|cut| header[..cut].to_vec())
+        .collect()
+}
+
 fn write_fresh_lz_zero_block(bits: &mut BitWriter, count: usize, end: bool) {
     let mut table = [0u8; super::TABLE_COUNT];
     table[0] = 1;
@@ -942,22 +1233,6 @@ fn decoder_batches_trimming_while_encoder_keeps_only_the_last_window() {
         decoder.raw_range(current - super::MAX_HISTORY, current),
         encoder.history
     );
-}
-
-#[test]
-fn decode_member_carries_a_match_across_output_boundary() {
-    let input = b"ABCD".repeat(20);
-    let packed = unpack20_encode_literals(&input).unwrap();
-    let mut decoder = Unpack20::new();
-
-    let first = decoder.decode_member(&packed, 6).unwrap();
-    assert!(decoder.pending_match.is_some());
-    let second = decoder
-        .decode_member(&[], input.len() - first.len())
-        .unwrap();
-
-    assert_eq!([first, second].concat(), input);
-    assert!(decoder.pending_match.is_none());
 }
 
 fn expected_text() -> Vec<u8> {
@@ -1237,7 +1512,8 @@ fn the_optimal_parse_decodes_whatever_it_is_given() {
 fn solid_encoder_reuses_rar20_tables_at_member_boundary() {
     let first: Vec<_> = (0u8..=255).cycle().take(4096).collect();
     let second = b"short literal member after reused rar20 table boundary\n";
-    let independent = unpack20_encode_literals(second).unwrap();
+    // The same member started afresh, so with the fixed table sent first.
+    let independent = Unpack20Encoder::new().encode_member(second).unwrap();
     let mut encoder = Unpack20Encoder::new();
     let first_packed = encoder.encode_member(&first).unwrap();
     let second_packed = encoder.encode_member(second).unwrap();
@@ -1333,4 +1609,245 @@ fn decode_member_to_streams_decoded_payload_through_writer_sink() {
         .decode_member_to(&packed, input.len(), &mut FailingWriter)
         .unwrap_err();
     assert_eq!(err, Error::from(std::io::Error::other("disk full")));
+}
+
+fn windowed_payload(len: usize) -> Vec<u8> {
+    let sources: [&[u8]; 3] = [
+        include_bytes!("../../../tests/fixtures/rar15_40/ppmd/binary_64k.bin"),
+        include_bytes!("../../../tests/fixtures/rar15_40/ppmd/escape_64k.bin"),
+        include_bytes!("../../../tests/fixtures/rar15_40/ppmd/lorem_127k.txt"),
+    ];
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut out = Vec::with_capacity(len);
+    let mut round = 0usize;
+    while out.len() < len {
+        let source = sources[round % sources.len()];
+        let offset = (next() % (source.len() - 4096) as u64) as usize;
+        out.extend_from_slice(&source[offset..offset + 4096]);
+        out.extend((0..1024).map(|_| next() as u8));
+        round += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn priced_parses_code_to_the_unpruned_search_bytes() {
+    let windowed = windowed_payload(64 * 1024);
+    let text = &include_bytes!("../../../tests/fixtures/rar15_40/ppmd/lorem_127k.txt")[..32 * 1024];
+    let level = |candidates, optimal| {
+        EncodeOptions::new(candidates)
+            .with_lazy_matching(true)
+            .with_lazy_lookahead(2)
+            .with_optimal_parse(optimal)
+            .with_try_audio(false)
+    };
+    let cases = [
+        (&windowed[..], level(1024, true)),
+        (text, level(1024, true)),
+        (&windowed[..], level(256, false)),
+        (text, level(256, false)),
+    ];
+    let fingerprints: Vec<_> = cases
+        .iter()
+        .map(|&(input, options)| {
+            let packed = super::unpack20_encode_literals_with_options(input, options).unwrap();
+            assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
+            (packed.len(), crate::crc32::crc32(&packed))
+        })
+        .collect();
+
+    assert_eq!(
+        fingerprints,
+        [
+            (32_358, 1_534_072_347),
+            (5_515, 1_502_738_075),
+            (32_572, 3_375_507_439),
+            (5_945, 2_977_992_424),
+        ]
+    );
+}
+
+#[test]
+fn level_ladder_codes_to_the_bytes_it_always_has() {
+    let level = |level: u8| {
+        EncodeOptions::new([16, 256, 1024][usize::from(level / 2)])
+            .with_lazy_matching(true)
+            .with_lazy_lookahead(2)
+            .with_optimal_parse(level >= 4)
+            .with_try_audio(false)
+    };
+    let text = include_bytes!("../../../tests/fixtures/rar15_40/ppmd/lorem_127k.txt");
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let random: Vec<u8> = (0..160 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let windowed = windowed_payload(192 * 1024);
+
+    let mut fingerprints = Vec::new();
+    for level_number in [1, 3, 5] {
+        let options = level(level_number);
+        for (input, options) in [
+            (&text[..], options),
+            (&random[..], options),
+            (&windowed[..], options.with_max_match_distance(16 * 1024)),
+        ] {
+            let packed = super::unpack20_encode_literals_with_options(input, options).unwrap();
+            assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
+            fingerprints.push((packed.len(), crate::crc32::crc32(&packed)));
+        }
+        for distance in [1024 * 1024, 16 * 1024] {
+            let (first, second) = (&text[..64 * 1024], &text[32 * 1024..]);
+            let mut encoder =
+                Unpack20Encoder::with_options(options.with_max_match_distance(distance));
+            let first_packed = encoder.encode_member(first).unwrap();
+            let second_packed = encoder.encode_member(second).unwrap();
+            let mut decoder = Unpack20::new();
+            assert_eq!(
+                decoder.decode_member(&first_packed, first.len()).unwrap(),
+                first
+            );
+            assert_eq!(
+                decoder.decode_member(&second_packed, second.len()).unwrap(),
+                second
+            );
+            fingerprints.push((second_packed.len(), crate::crc32::crc32(&second_packed)));
+        }
+    }
+
+    // Per level: text, random, windowed, then the second solid member at a
+    // full and a 16 KiB window.
+    assert_eq!(
+        fingerprints,
+        [
+            (25_859, 2_641_971_409),
+            (164_029, 839_806_478),
+            (103_480, 2_967_299_663),
+            (21_255, 3_686_877_865),
+            (31_358, 4_238_223_832),
+            (22_246, 2_253_461_410),
+            (164_029, 839_806_478),
+            (102_255, 2_444_247_513),
+            (16_600, 3_409_808_212),
+            (25_963, 4_073_131_303),
+            (20_087, 2_779_185_340),
+            (164_028, 3_930_170_070),
+            (101_648, 3_016_247_063),
+            (15_486, 1_553_409_529),
+            (25_937, 4_031_144_444),
+        ]
+    );
+}
+
+#[test]
+fn shortest_path_levels_code_to_known_bytes() {
+    let text = include_bytes!("../../../tests/fixtures/rar15_40/ppmd/lorem_127k.txt");
+    let windowed = windowed_payload(192 * 1024);
+    let mut fingerprints = Vec::new();
+    for extra in [0, 2] {
+        let options = EncodeOptions::new(512)
+            .with_lazy_matching(true)
+            .with_lazy_lookahead(2)
+            .with_optimal_parse(true)
+            .with_extra_priced_passes(extra)
+            .with_try_audio(false);
+        for input in [&text[..], &windowed[..]] {
+            let packed = super::unpack20_encode_literals_with_options(input, options).unwrap();
+            assert_eq!(unpack20_decode(&packed, input.len()).unwrap(), input);
+            fingerprints.push((packed.len(), crate::crc32::crc32(&packed)));
+        }
+    }
+
+    // Levels 4 and 5 as the writer sets them, text then windowed. Captured
+    // from master f223f8e0, then moved once the greedy seed read the match
+    // lists instead of searching, which gives the first priced pass new tables.
+    assert_eq!(
+        fingerprints,
+        [
+            (20_087, 2_779_185_340),
+            (88_635, 3_316_369_193),
+            (20_040, 4_210_419_601),
+            (88_626, 59_302_239),
+        ]
+    );
+}
+
+#[test]
+fn a_match_that_copies_the_last_one_becomes_a_repeat() {
+    let mut tokens = [
+        EncodeToken::Match {
+            length: 5,
+            offset: 300,
+        },
+        EncodeToken::Literal(b'x'),
+        EncodeToken::OldOffset {
+            index: 0,
+            length: 5,
+            offset: 300,
+        },
+        EncodeToken::ShortOffset { offset: 4 },
+        EncodeToken::ShortOffset { offset: 4 },
+        EncodeToken::Match {
+            length: 6,
+            offset: 4,
+        },
+    ];
+    assert!(super::use_repeats(&mut tokens));
+    assert_eq!(
+        tokens,
+        [
+            EncodeToken::Match {
+                length: 5,
+                offset: 300,
+            },
+            EncodeToken::Literal(b'x'),
+            EncodeToken::RepeatLast,
+            EncodeToken::ShortOffset { offset: 4 },
+            EncodeToken::RepeatLast,
+            EncodeToken::Match {
+                length: 6,
+                offset: 4,
+            },
+        ]
+    );
+}
+
+#[test]
+fn the_pre_table_codes_common_levels_shorter() {
+    let mut table = [0u8; super::TABLE_COUNT];
+    for (symbol, length) in table[..256].iter_mut().enumerate() {
+        *length = [8, 8, 8, 9, 10, 11, 12, 13][symbol % 8];
+    }
+    table[256] = 7;
+    let tokens = super::encode_table_level_tokens(&table);
+    let lengths = super::level_code_lengths_for_tokens(&tokens);
+    let mut used = [false; LEVEL_COUNT];
+    for token in &tokens {
+        used[token.symbol] = true;
+    }
+    let flat = level_code_lengths_for_used_symbols(used);
+    let bits = |lengths: &[u8; LEVEL_COUNT]| -> usize {
+        tokens
+            .iter()
+            .map(|token| usize::from(lengths[token.symbol]))
+            .sum()
+    };
+    assert!(bits(&lengths) < bits(&flat), "{lengths:?} against {flat:?}");
+    let kraft: u32 = lengths
+        .iter()
+        .filter(|&&len| len != 0)
+        .map(|&len| 1u32 << (15 - len))
+        .sum();
+    assert_eq!(kraft, 1 << 15, "{lengths:?} leaves part of the code unused");
 }

@@ -2,7 +2,9 @@ use rars::{ArchiveMemberDetail, ArchiveReader, ArchiveVersion, Builder};
 
 #[test]
 fn rar5_member_facade_publishes_expected_integrity_metadata() {
-    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .blake2sp(true);
     builder
         .add_bytes(b"file".to_vec(), b"rar5 payload".to_vec(), None, None)
         .unwrap();
@@ -61,10 +63,10 @@ fn rar4_member_facade_publishes_expected_integrity_and_legacy_times() {
 
 #[test]
 fn split_members_keep_logical_expected_size_and_crc() {
-    let payload = b"split member metadata".repeat(20);
+    let payload = b"split member metadata".repeat(40);
     let mut builder = Builder::new(ArchiveVersion::Rar40)
         .store(true)
-        .volume_size(Some(80));
+        .volume_size(Some(256));
     builder
         .add_bytes(b"split".to_vec(), payload.clone(), None, None)
         .unwrap();

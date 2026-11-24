@@ -130,14 +130,24 @@ impl<B: Budget> Huffman<B> {
         self.symbols.is_empty()
     }
 
+    /// The quick-table entry (`symbol << 4 | length`) for a 15-bit peek, or 0.
+    #[inline(always)]
+    pub(super) fn quick_entry(&self, peek: u32) -> u32 {
+        if B::LIMITED {
+            return 0;
+        }
+        let index = (peek >> (15 - QUICK_BITS)) as usize;
+        self.quick.get(index).copied().unwrap_or(0)
+    }
+
     /// Decodes from the next 15 bits of input, most significant first (`peek`),
     /// without consuming them: the symbol and its code's length, or `None` if
     /// they start no code. Unrestricted readers use one lookup for codes of
     /// up to 10 bits; bounded readers scan without extra storage. The caller
     /// consumes only the code's bits, and must
     /// check that they were real input rather than padding past its end.
-    // Always inlined: adding a second caller previously stopped the compiler
-    // from inlining this inner loop into RAR5 (11% slower).
+    // Always inlined: with a second caller the compiler stops inlining this
+    // inner loop into RAR5.
     #[inline(always)]
     pub(super) fn decode_peeked(&self, peek: u32) -> Option<(usize, usize)> {
         if B::LIMITED {

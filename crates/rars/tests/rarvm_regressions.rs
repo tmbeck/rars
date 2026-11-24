@@ -1,6 +1,6 @@
 use rars::crc32::crc32;
 use rars::rar15_40::Archive;
-use rars::{ArchiveReadOptions, Result};
+use rars::{ArchiveReadOptions, Error, ErrorKind, Result};
 use std::cell::RefCell;
 use std::io::{Result as IoResult, Write};
 use std::path::{Path, PathBuf};
@@ -33,8 +33,15 @@ impl Write for CollectWriter {
 }
 
 fn collect_extract(archive: &Archive) -> Result<Vec<CollectedEntry>> {
+    collect_extract_with(archive, ArchiveReadOptions::default())
+}
+
+fn collect_extract_with(
+    archive: &Archive,
+    options: ArchiveReadOptions<'_>,
+) -> Result<Vec<CollectedEntry>> {
     let entries = RefCell::new(Vec::new());
-    archive.extract_to(ArchiveReadOptions::default(), |meta| {
+    archive.extract_to(options, |meta| {
         let data = Rc::new(RefCell::new(Vec::new()));
         entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
         Ok(Box::new(CollectWriter { data }))
@@ -73,24 +80,6 @@ fn solid_e8_filters_use_member_relative_offsets() {
 }
 
 #[test]
-fn vm_filter_control_stream_accepts_32_bit_encoded_integers() {
-    let archive = Archive::parse_path(fixture("vm_encoded_u32_filter.rar")).unwrap();
-    let files: Vec<_> = archive.files().collect();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].name, b"bsdcat.exe");
-
-    let mut extracted = Vec::new();
-    archive
-        .extract_to(ArchiveReadOptions::default(), |meta| {
-            extracted.push(meta.name.clone());
-            Ok(Box::new(std::io::sink()))
-        })
-        .unwrap();
-
-    assert_eq!(extracted, vec![b"bsdcat.exe".to_vec()]);
-}
-
-#[test]
 fn non_standard_vm_filter_uses_generic_executor() {
     let archive = Archive::parse_path(fixture("generic_delta_padding_mutation.rar")).unwrap();
     let files: Vec<_> = archive.files().collect();
@@ -99,10 +88,36 @@ fn non_standard_vm_filter_uses_generic_executor() {
     assert_eq!(files[0].unp_size, 1_048_576);
     assert_eq!(files[0].file_crc, 0x3908_6451);
 
-    let extracted = collect_extract(&archive).unwrap();
+    let options = ArchiveReadOptions::new().with_rar3_vm_programs(true);
+    let extracted = collect_extract_with(&archive, options).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data.len(), 1_048_576);
     assert_eq!(crc32(&extracted[0].data), 0x3908_6451);
+}
+
+#[test]
+fn non_standard_vm_filter_is_refused_by_default() {
+    let archive = Archive::parse_path(fixture("generic_delta_padding_mutation.rar")).unwrap();
+
+    let error = match collect_extract(&archive) {
+        Err(error) => error,
+        Ok(_) => panic!("a non-standard program ran without being allowed"),
+    };
+    assert_eq!(error.kind(), ErrorKind::UnsupportedFeature);
+    assert_eq!(error.root_cause(), &Error::Rar3VmProgramRefused);
+    assert!(
+        error.to_string().contains("allow_rar3_vm_programs"),
+        "{error}"
+    );
+}
+
+#[test]
+fn standard_filters_run_without_allowing_vm_programs() {
+    // Every other fixture here uses only the six standard programs, which run
+    // as native code whatever the option says.
+    let archive = Archive::parse_path(fixture("ppmd_embedded_vm_filter.rar")).unwrap();
+    let extracted = collect_extract(&archive).unwrap();
+    assert_eq!(crc32(&extracted[0].data), 0xa0fa_ad59);
 }
 
 #[test]
@@ -125,13 +140,17 @@ fn ppmd_embedded_vm_filter_is_applied() {
 }
 
 #[test]
-fn real_executable_filter_archive_decodes() {
-    let archive = Archive::parse_path(fixture("filter_bsdcat_exe.rar")).unwrap();
+fn wide_e8e9_filter_blocks_use_32_bit_encoded_sizes() {
+    // WinRAR 6.02 (`-ma4 -m5 -mcE+`) cuts 64 KiB E8E9 blocks over a synthetic
+    // executable image. A block size of 0x10000 does not fit the 16-bit
+    // integer form, so the filter control stream carries 32-bit integers.
+    let archive = Archive::parse_path(fixture("x86_e8e9_64k_blocks_rar602.rar")).unwrap();
     let extracted = collect_extract(&archive).unwrap();
 
     assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].name, b"bsdcat.exe");
-    assert_eq!(crc32(&extracted[0].data), 0x4db1_0349);
+    assert_eq!(extracted[0].name, b"synthetic.exe");
+    assert_eq!(extracted[0].data.len(), 204_288);
+    assert_eq!(crc32(&extracted[0].data), 0xb077_02c9);
 }
 
 #[test]
@@ -148,5 +167,26 @@ fn vm_delta_filter_accepts_more_than_thirty_two_channels() {
 
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"delta64.bin");
+    assert_eq!(extracted[0].data, expected);
+}
+
+#[test]
+fn generic_program_reads_static_data_through_a_called_subroutine() {
+    let line = b"RAR VM static data and CALL/RET fixture line\n";
+    let table = [0x5a, 0xa5, 0x3c, 0xc3];
+    let expected: Vec<u8> = line
+        .iter()
+        .cycle()
+        .take(4096)
+        .enumerate()
+        .map(|(index, byte)| byte ^ table[index & 3])
+        .collect();
+    let archive = Archive::parse_path(fixture("generic_static_data_call_ret.rar")).unwrap();
+
+    let options = ArchiveReadOptions::new().with_rar3_vm_programs(true);
+    let extracted = collect_extract_with(&archive, options).unwrap();
+
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].name, b"static_call.bin");
     assert_eq!(extracted[0].data, expected);
 }

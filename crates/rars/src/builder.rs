@@ -8,6 +8,7 @@
 //! here rather than in one of them.
 
 use crate::write_progress::{check_cancelled, EmissionWriter, ProgressReporter, ResourceProgress};
+use crate::write_stream::CallerOutput;
 use crate::{
     rar13, rar15_40, rar50, ArchiveFamily, ArchiveVersion, EntrySource, Error, FeatureSet, Result,
     WriteProgress, WriterResources,
@@ -15,6 +16,7 @@ use crate::{
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 struct ConvertedEntries {
     entries: Vec<rar50::ArchiveEntry>,
@@ -77,26 +79,84 @@ enum EntryAttributes {
 /// A member queued for writing.
 ///
 /// The bytes are either held directly or fetched from an [`EntrySource`] when
-/// the writer reaches the member. Sources are what keep a large archive off the
-/// heap. Legacy single archives pass sources to the per-member writers;
+/// the writer reaches the member. Held bytes are shared with the RAR5/7 writer,
+/// not copied. Sources are what keep a large archive off the heap. Legacy
+/// single archives pass sources to the per-member writers;
 /// legacy volume collection still materializes its one input.
 #[derive(Debug, Clone)]
 struct BuilderEntry {
     id: usize,
     name: Vec<u8>,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     source: Option<EntrySource>,
     is_directory: bool,
-    mtime: Option<u32>,
-    mtime_nanoseconds: Option<u32>,
-    file_times: Option<crate::FileTimes>,
-    legacy_extended_times: Option<Vec<u8>>,
+    times: StoredTimes,
     legacy_unicode_name: Option<Vec<u8>>,
     file_comment: Option<Vec<u8>>,
     encryption: Option<EntryEncryption>,
     redirection: Option<rar50::FileRedirection>,
     redirection_size: Option<u64>,
     attributes: EntryAttributes,
+}
+
+/// A member's times in the forms the writers take, encoded once when they're
+/// given: RAR 1.3–4.x use `mtime` as a DOS time plus a copied extended-time
+/// record; RAR5/7 use Unix seconds, nanoseconds and their own record.
+#[derive(Debug, Clone, Default)]
+struct StoredTimes {
+    mtime: Option<u32>,
+    mtime_nanoseconds: Option<u32>,
+    record: Option<crate::file_times::TimeRecord>,
+    legacy_extended: Option<Vec<u8>>,
+}
+
+/// A RAR5/7 member's times in Unix time, from its seconds and its record.
+fn rar50_entry_times(entry: &BuilderEntry) -> crate::FileTimes {
+    let mut times = entry
+        .times
+        .record
+        .map(crate::file_times::TimeRecord::times)
+        .unwrap_or_default();
+    if times.modified.is_none() {
+        times.modified = entry.times.mtime.and_then(|seconds| {
+            crate::Timestamp::new(
+                i64::from(seconds),
+                entry.times.mtime_nanoseconds.unwrap_or(0),
+            )
+        });
+    }
+    times
+}
+
+/// Attach a copied RAR5 record as the writer expects: a record's own
+/// modification time replaces the seconds field, and fractional seconds
+/// move into the record when it carries only other times.
+fn attach_time_record(
+    entry: &mut BuilderEntry,
+    record: Option<crate::file_times::TimeRecord>,
+) -> Result<()> {
+    if let Some(record) = record {
+        record.encode()?;
+    }
+    if record.is_some_and(|record| record.modified.is_some()) {
+        entry.times.mtime = None;
+    }
+    let record = if let (Some(mut record), Some(seconds), Some(nanoseconds)) =
+        (record, entry.times.mtime, entry.times.mtime_nanoseconds)
+    {
+        record.modified = Some(crate::file_times::RecordTime::Unix {
+            seconds,
+            nanoseconds,
+        });
+        record.encode()?;
+        entry.times.mtime = None;
+        Some(record)
+    } else {
+        record
+    };
+    entry.times.mtime_nanoseconds = None;
+    entry.times.record = record;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +212,21 @@ impl BuilderEntry {
     }
 }
 
+/// A pending file can seek, so a member's header can be patched after its payload.
+enum SingleOutput<'a> {
+    Stream(&'a mut dyn Write),
+    File(&'a mut fs::File),
+}
+
+impl<'a> SingleOutput<'a> {
+    fn writer(self) -> &'a mut dyn Write {
+        match self {
+            Self::Stream(output) => output,
+            Self::File(output) => output,
+        }
+    }
+}
+
 /// Assembles an archive from members added one at a time.
 ///
 /// Nothing is encoded until [`to_bytes`](Self::to_bytes),
@@ -181,6 +256,7 @@ pub struct Builder {
     recovery_percent: Option<u64>,
     locked: bool,
     quick_open: bool,
+    blake2sp: bool,
     archive_metadata: Option<rar50::ArchiveMetadataRecord>,
     legacy_archive_comment_metadata: Option<(u32, u8)>,
     legacy_unpack_version: Option<u8>,
@@ -206,6 +282,7 @@ impl Builder {
             recovery_percent: None,
             locked: false,
             quick_open: false,
+            blake2sp: false,
             archive_metadata: None,
             legacy_archive_comment_metadata: None,
             legacy_unpack_version: None,
@@ -254,6 +331,14 @@ impl Builder {
         self
     }
 
+    /// Store a BLAKE2sp hash of each member beside its CRC32, the hash rar's
+    /// `-htb` writes. RAR 5 and later only. Off by default, as in rar: readers
+    /// check the hash rather than the CRC32, and it costs more to compute.
+    pub fn blake2sp(mut self, blake2sp: bool) -> Self {
+        self.blake2sp = blake2sp;
+        self
+    }
+
     /// An archive comment.
     pub fn comment(mut self, comment: Option<Vec<u8>>) -> Self {
         if comment.is_none() {
@@ -288,6 +373,11 @@ impl Builder {
     /// Split the output into volumes of at most this many bytes.
     /// [`build_volumes`](Self::build_volumes) requires it; the single-archive
     /// entry points refuse to run while it is set.
+    /// Whether a volume size is set, so the output is a volume set.
+    pub fn splits_into_volumes(&self) -> bool {
+        self.volume_size.is_some()
+    }
+
     pub fn volume_size(mut self, size: Option<usize>) -> Self {
         self.volume_size = size;
         self
@@ -316,6 +406,8 @@ impl Builder {
     /// for those nonportable mapped names. [`Self::add_path`] handles this
     /// conversion automatically for filesystem inputs.
     ///
+    /// `mtime` is stored as [`set_times`](Self::set_times) describes.
+    ///
     /// `mode` is a Unix mode, with optional file-type bits. Without a mode,
     /// the member uses DOS archive attributes and the extractor's default permissions.
     /// RAR 1.3-1.5 output uses DOS metadata even when a Unix mode is supplied.
@@ -323,19 +415,17 @@ impl Builder {
         &mut self,
         name: Vec<u8>,
         data: Vec<u8>,
-        mtime: Option<u32>,
+        mtime: Option<crate::Timestamp>,
         mode: Option<u32>,
     ) -> Result<()> {
+        let times = self.stored_mtime(mtime)?;
         self.push(BuilderEntry {
             id: 0,
             name: self.validate_name(name)?,
-            data,
+            data: Arc::new(data),
             source: None,
             is_directory: false,
-            mtime,
-            mtime_nanoseconds: None,
-            file_times: None,
-            legacy_extended_times: None,
+            times,
             legacy_unicode_name: None,
             file_comment: None,
             encryption: None,
@@ -350,24 +440,22 @@ impl Builder {
 
     /// Queue a member whose bytes are fetched from `source` when the writer
     /// reaches it.
-    /// `mode` has the same meaning as in [`add_bytes`](Self::add_bytes).
+    /// `mtime` and `mode` have the same meaning as in [`add_bytes`](Self::add_bytes).
     pub fn add_source(
         &mut self,
         name: Vec<u8>,
         source: EntrySource,
-        mtime: Option<u32>,
+        mtime: Option<crate::Timestamp>,
         mode: Option<u32>,
     ) -> Result<()> {
+        let times = self.stored_mtime(mtime)?;
         self.push(BuilderEntry {
             id: 0,
             name: self.validate_name(name)?,
-            data: Vec::new(),
+            data: Arc::default(),
             source: Some(source),
             is_directory: false,
-            mtime,
-            mtime_nanoseconds: None,
-            file_times: None,
-            legacy_extended_times: None,
+            times,
             legacy_unicode_name: None,
             file_comment: None,
             encryption: None,
@@ -400,18 +488,19 @@ impl Builder {
                     .at_entry(name.to_vec(), "replacing payload"),
             );
         }
-        entry.data = Vec::new();
+        entry.data = Arc::default();
         entry.source = Some(source);
         Ok(())
     }
 
     /// Queue an explicit RAR1.3–4.x or RAR5/7 directory, including an empty one.
     /// `mode` supplies Unix permission bits; otherwise DOS directory flags are used.
-    /// Legacy timestamps use raw DOS values; legacy volume output is unsupported.
+    /// `mtime` is as in [`add_bytes`](Self::add_bytes); legacy volume output
+    /// is unsupported.
     pub fn add_directory(
         &mut self,
         name: Vec<u8>,
-        mtime: Option<u32>,
+        mtime: Option<crate::Timestamp>,
         mode: Option<u32>,
     ) -> Result<()> {
         if matches!(
@@ -428,16 +517,14 @@ impl Builder {
                 "explicit directories require RAR5/7 or single-archive RAR1.3–4.x output",
             ));
         }
+        let times = self.stored_mtime(mtime)?;
         self.push(BuilderEntry {
             id: 0,
             name: self.validate_name(name)?,
-            data: Vec::new(),
+            data: Arc::default(),
             source: None,
             is_directory: true,
-            mtime,
-            mtime_nanoseconds: None,
-            file_times: None,
-            legacy_extended_times: None,
+            times,
             legacy_unicode_name: None,
             file_comment: None,
             encryption: None,
@@ -458,7 +545,7 @@ impl Builder {
         name: Vec<u8>,
         target: Vec<u8>,
         target_is_directory: bool,
-        mtime: Option<u32>,
+        mtime: Option<crate::Timestamp>,
         mode: Option<u32>,
     ) -> Result<()> {
         if matches!(
@@ -493,16 +580,14 @@ impl Builder {
         {
             return Err(Error::InvalidArgument("symbolic links require single-archive RAR5/7 output and a nonempty UTF-8 wire target without NUL"));
         }
+        let times = self.stored_mtime(mtime)?;
         self.push(BuilderEntry {
             id: 0,
             name: self.validate_name(name)?,
-            data: Vec::new(),
+            data: Arc::default(),
             source: None,
             is_directory: false,
-            mtime,
-            mtime_nanoseconds: None,
-            file_times: None,
-            legacy_extended_times: None,
+            times,
             legacy_unicode_name: None,
             file_comment: None,
             encryption: None,
@@ -527,13 +612,14 @@ impl Builder {
         self.push(BuilderEntry {
             id: 0,
             name: self.validate_name(meta.name.clone())?,
-            data: Vec::new(),
+            data: Arc::default(),
             source: None,
             is_directory: meta.is_directory,
-            mtime: meta.file_time,
-            mtime_nanoseconds: meta.mtime_refinement.map(|time| time.nanoseconds),
-            file_times: None,
-            legacy_extended_times: None,
+            times: StoredTimes {
+                mtime: meta.file_time,
+                mtime_nanoseconds: meta.mtime_refinement.map(|time| time.nanoseconds),
+                ..StoredTimes::default()
+            },
             legacy_unicode_name: None,
             file_comment: None,
             encryption: None,
@@ -679,16 +765,19 @@ impl Builder {
         Ok(())
     }
 
-    /// Retain a native RAR2.9–4.x extended-time record, including archival time.
-    /// DOS values and fractional precision are copied without timezone conversion.
-    /// Unsupported output or invalid records leave the entry unchanged.
-    pub fn set_legacy_extended_times(&mut self, name: &[u8], raw: Option<Vec<u8>>) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn set_legacy_extended_times(
+        &mut self,
+        name: &[u8],
+        raw: Option<Vec<u8>>,
+    ) -> Result<()> {
         let id = self.entry_id(name)?;
         self.set_legacy_extended_times_by_id(id, raw)
     }
 
-    /// Identity-based variant of [`set_legacy_extended_times`](Self::set_legacy_extended_times).
-    pub fn set_legacy_extended_times_by_id(
+    /// Retain a native RAR2.9–4.x extended-time record, including archival time.
+    /// Invalid records or other output leave the entry unchanged.
+    pub(crate) fn set_legacy_extended_times_by_id(
         &mut self,
         id: usize,
         raw: Option<Vec<u8>>,
@@ -708,79 +797,125 @@ impl Builder {
             crate::file_times::validate_legacy_extended_times(raw)?;
         }
         let entry = &mut self.entries[index];
-        entry.legacy_extended_times = raw;
+        entry.times.legacy_extended = raw;
         Ok(())
     }
 
-    /// Set complete RAR5/7 timestamps without narrowing FILETIME or discarding fractions.
-    pub fn set_file_times(&mut self, name: &[u8], times: Option<crate::FileTimes>) -> Result<()> {
+    /// Set a queued member's times. A time given replaces the member's; one
+    /// left `None` keeps what the member has. RAR5/7 keep all three to the
+    /// nanosecond. RAR 1.3–4.x keep only `modified`, as a local-zone DOS time
+    /// in 2-second steps from 1980 to 2107, and refuse `created` and `accessed`.
+    /// Errors leave the entry unchanged.
+    pub fn set_times(&mut self, name: &[u8], times: crate::FileTimes) -> Result<()> {
         let id = self.entry_id(name)?;
-        self.set_file_times_by_id(id, times)
+        self.set_times_by_id(id, times)
     }
 
-    /// Identity-based variant of [`set_file_times`](Self::set_file_times).
-    pub fn set_file_times_by_id(
-        &mut self,
-        id: usize,
-        times: Option<crate::FileTimes>,
-    ) -> Result<()> {
+    /// Identity-based variant of [`set_times`](Self::set_times).
+    pub fn set_times_by_id(&mut self, id: usize, times: crate::FileTimes) -> Result<()> {
         let index = self.index_by_id(id)?;
-
-        if self.format.family() != ArchiveFamily::Rar50Plus {
-            return Err(Error::InvalidArgument(
-                "complete file times require RAR5/7 output",
-            ));
-        }
-        if let Some(times) = times {
-            times.encode()?;
-        }
-        let entry = &mut self.entries[index];
-        if times.is_some_and(|times| times.modified.is_some()) {
-            entry.mtime = None;
-        }
-        // Preserve an existing fractional mtime when adding only ctime/atime.
-        let times = if let (Some(mut times), Some(seconds), Some(nanoseconds)) =
-            (times, entry.mtime, entry.mtime_nanoseconds)
-        {
-            times.modified = Some(crate::FileTimestamp::Unix {
-                seconds,
-                nanoseconds,
-            });
-            times.encode()?;
-            entry.mtime = None;
-            Some(times)
+        if self.format.family() == ArchiveFamily::Rar50Plus {
+            let current = rar50_entry_times(&self.entries[index]);
+            let stored = self.store_times(crate::FileTimes {
+                modified: times.modified.or(current.modified),
+                created: times.created.or(current.created),
+                accessed: times.accessed.or(current.accessed),
+            })?;
+            self.entries[index].times = stored;
         } else {
-            times
-        };
-        entry.mtime_nanoseconds = None;
-        entry.file_times = times;
+            let stored = self.store_times(times)?;
+            if stored.mtime.is_some() {
+                let entry = &mut self.entries[index];
+                entry.times.mtime = stored.mtime;
+                entry.times.legacy_extended = None;
+            }
+        }
         Ok(())
     }
 
-    /// Add nanosecond precision to a queued RAR5/7 modification time.
-    /// The member must already have whole seconds; legacy output is unsupported.
-    pub fn set_mtime_nanoseconds(&mut self, name: &[u8], nanoseconds: u32) -> Result<()> {
-        let id = self.entry_id(name)?;
-        self.set_mtime_nanoseconds_by_id(id, nanoseconds)
-    }
-
-    /// Identity-based variant of [`set_mtime_nanoseconds`](Self::set_mtime_nanoseconds).
-    pub fn set_mtime_nanoseconds_by_id(&mut self, id: usize, nanoseconds: u32) -> Result<()> {
+    /// Give a queued member `source`'s times exactly as stored, for copying a
+    /// member into an archive of the same family unchanged.
+    pub fn copy_times_by_id(&mut self, id: usize, source: &crate::ArchiveMember) -> Result<()> {
         let index = self.index_by_id(id)?;
-
-        if self.format.family() != crate::ArchiveFamily::Rar50Plus || nanoseconds >= 1_000_000_000 {
+        if source.meta.family != self.format.family() {
             return Err(Error::InvalidArgument(
-                "nanosecond modification times require RAR5/7 and a fraction below one second",
+                "stored times copy only within one archive family",
             ));
         }
-        let entry = &mut self.entries[index];
-        if entry.mtime.is_none() {
-            return Err(Error::InvalidArgument(
-                "fractional modification time requires whole seconds",
-            ));
+        match &source.detail {
+            crate::ArchiveMemberDetail::Rar50Plus { file_times, .. } => {
+                let entry = &mut self.entries[index];
+                entry.times.mtime = source.meta.file_time;
+                entry.times.mtime_nanoseconds = source
+                    .meta
+                    .mtime_refinement
+                    .map(|detail| detail.nanoseconds)
+                    .filter(|&nanoseconds| nanoseconds != 0);
+                if file_times.is_some() {
+                    attach_time_record(entry, *file_times)?;
+                }
+            }
+            crate::ArchiveMemberDetail::Rar15To40 { extended_times, .. }
+                if !extended_times.is_empty() =>
+            {
+                self.set_legacy_extended_times_by_id(id, Some(extended_times.clone()))?;
+                self.entries[index].times.mtime = source.meta.file_time;
+            }
+            _ => self.entries[index].times.mtime = source.meta.file_time,
         }
-        entry.mtime_nanoseconds = Some(nanoseconds);
         Ok(())
+    }
+
+    /// What `times` become in this builder's format.
+    fn store_times(&self, times: crate::FileTimes) -> Result<StoredTimes> {
+        if self.format.family() == ArchiveFamily::Rar50Plus {
+            if times.created.is_none() && times.accessed.is_none() {
+                match times.modified {
+                    None => return Ok(StoredTimes::default()),
+                    Some(time) => {
+                        if let Some(seconds) = time.unix_seconds_u32() {
+                            return Ok(StoredTimes {
+                                mtime: Some(seconds),
+                                mtime_nanoseconds: Some(time.nanoseconds())
+                                    .filter(|&nanoseconds| nanoseconds != 0),
+                                ..StoredTimes::default()
+                            });
+                        }
+                    }
+                }
+            }
+            let record = crate::file_times::TimeRecord::from_times(times)?;
+            record.encode()?;
+            return Ok(StoredTimes {
+                record: Some(record),
+                ..StoredTimes::default()
+            });
+        }
+        if times.created.is_some() || times.accessed.is_some() {
+            return Err(Error::InvalidArgument(
+                "RAR 1.3–4.x keep only a modification time",
+            ));
+        }
+        let mtime = times
+            .modified
+            .map(|time| {
+                crate::timestamp::dos_time(time).ok_or(Error::InvalidArgument(
+                    "RAR 1.3–4.x store modification times from 1980 to 2107 only",
+                ))
+            })
+            .transpose()?;
+        Ok(StoredTimes {
+            mtime,
+            ..StoredTimes::default()
+        })
+    }
+
+    /// A new member's stored times, from the Unix `mtime` its caller gave.
+    fn stored_mtime(&self, mtime: Option<crate::Timestamp>) -> Result<StoredTimes> {
+        self.store_times(crate::FileTimes {
+            modified: mtime,
+            ..crate::FileTimes::default()
+        })
     }
 
     /// Sets or removes a queued member's comment. Comments follow the entry
@@ -863,6 +998,7 @@ impl Builder {
     /// level below it: a link is a name for someone else's file, and copying
     /// what it points at is not what the caller asked for.
     /// Other special files are refused instead of being silently omitted.
+    /// Each file keeps its modification time where the format can hold it.
     pub fn add_path(&mut self, path: &Path, archive_name: &[u8]) -> Result<()> {
         let link_meta = fs::symlink_metadata(path)?;
         if link_meta.file_type().is_symlink() {
@@ -893,7 +1029,15 @@ impl Builder {
             } else {
                 archive_name.to_vec()
             };
-            self.add_source(name, EntrySource::from_path(path), None, unix_mode(&meta))?;
+            // As the CLI does: whole seconds, and no time where the format
+            // can't store the file's.
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| crate::Timestamp::try_from(time).ok())
+                .map(|time| crate::Timestamp::from_unix_seconds(time.unix_seconds()))
+                .filter(|&time| self.stored_mtime(Some(time)).is_ok());
+            self.add_source(name, EntrySource::from_path(path), mtime, unix_mode(&meta))?;
         } else {
             return Err(
                 Error::InvalidArgument("input path is not a regular file or directory")
@@ -1058,7 +1202,11 @@ impl Builder {
         self.check_single()?;
         if self.streams_rar50() {
             let mut output = Vec::new();
-            self.write_streaming_rar50(&mut output, &WriterResources::default(), progress)?;
+            self.write_rar50(
+                SingleOutput::Stream(&mut output),
+                &WriterResources::default(),
+                progress,
+            )?;
             return Ok(output);
         }
         let mut output = Vec::new();
@@ -1091,9 +1239,13 @@ impl Builder {
     ///
     /// RAR 5 and RAR 7 stream using the supplied workspace and spool policy;
     /// see [`WriterResources`] for its scope and bare-WASM memory limits.
-    /// Legacy families emit headers and members directly, retaining compressed
-    /// members in memory. Stored sources are read twice to prepare and verify
-    /// checksums. Legacy managed-memory quotas are not supported.
+    /// Legacy families emit headers and members directly. A compressed RAR 1.3
+    /// to 4.x member over 64 MiB is coded into a spool in the resources' temp
+    /// directory, so its header can carry the sizes; a smaller one is held in
+    /// memory while it is coded. Legacy stored sources are read twice to
+    /// prepare and verify checksums. [`write_to_path`](Self::write_to_path)
+    /// reads them once and codes large members straight into the file.
+    /// Legacy managed-memory quotas are not supported.
     /// On failure, `output` may contain a partial archive. Use
     /// [`write_to_path`](Self::write_to_path) for atomic file publication.
     pub fn write_to(
@@ -1102,30 +1254,58 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
+        self.write_single(SingleOutput::Stream(output), resources, progress)
+    }
+
+    fn write_single(
+        &self,
+        output: SingleOutput<'_>,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<()> {
         self.check_single()?;
         if self.streams_rar50() {
-            return self.write_streaming_rar50(output, resources, progress);
+            return self.write_rar50(output, resources, progress);
         }
-        if resources.max_preparation_bytes().is_some() || resources.max_memory_bytes().is_some() {
-            return Err(Error::UnsupportedFamilyFeature {
-                family: self.format.family(),
-                feature: if resources.max_memory_bytes().is_some() {
-                    "aggregate managed-memory limit"
-                } else {
-                    "preparation memory quota"
-                },
-            });
-        }
+        crate::write_stream::refuse_managed_memory(resources, self.format.family())?;
         let progress = ResourceProgress::new(resources, progress.map(ProgressReporter));
         let reporting = Some(ProgressReporter(&progress));
         check_cancelled(reporting)?;
-        let mut output = EmissionWriter::new(output, reporting);
-        self.write_legacy_to(&mut output, resources, Some(&progress))?;
-        output.finish()
+        match output {
+            SingleOutput::File(output) if self.format.family() == ArchiveFamily::Rar15To40 => {
+                let mut output = EmissionWriter::new(output, reporting);
+                self.write_rar15_single(
+                    rar15_40::seekable_output(&mut output),
+                    resources,
+                    Some(&progress),
+                )?;
+                output.finish()
+            }
+            SingleOutput::File(output) if self.format.family() == ArchiveFamily::Rar13 => {
+                let mut output = EmissionWriter::new(output, reporting);
+                self.write_rar13_single(
+                    rar13::seekable_output(&mut output),
+                    resources,
+                    Some(&progress),
+                )?;
+                output.finish()
+            }
+            output => {
+                let mut output = EmissionWriter::new(output.writer(), reporting);
+                self.write_legacy_to(&mut output, resources, Some(&progress))?;
+                output.finish()
+            }
+        }
     }
 
     /// Write the archive to `path`, streaming where the format allows it.
-    /// The completed archive replaces the destination only after writing and syncing succeed.
+    /// The completed archive replaces the destination only after writing
+    /// succeeds, and is synced first when it replaces an existing file; a new
+    /// one is not synced.
+    /// Large compressed RAR 1.3 to 4.x members are coded straight
+    /// into the file, and RAR 1.3 to 4.x, RAR 5
+    /// and RAR 7 stored members are read once, as a file can seek back to fill
+    /// in their headers. A RAR 5 or RAR 7 recovery record reads the file back.
     ///
     /// Any spooling the writer needs goes beside the output rather than in the
     /// system temporary directory, which is often a memory-backed filesystem
@@ -1161,8 +1341,8 @@ impl Builder {
         // open files. Declaration order also closes it first during unwinding.
         {
             let mut output = output;
-            self.write_to(&mut output, resources, progress)?;
-            output.sync_all()?;
+            self.write_single(SingleOutput::File(&mut output), resources, progress)?;
+            crate::publish::sync_if_replacing(&output, path)?;
         }
         check_cancelled(progress.map(ProgressReporter))?;
         fs::rename(pending.path.as_ref().unwrap(), path)?;
@@ -1186,25 +1366,11 @@ impl Builder {
         if self.format.family() == ArchiveFamily::Rar50Plus {
             return self.to_volume_output(resources, progress)?.into_vec();
         }
-        if resources.max_memory_bytes().is_some() || resources.max_preparation_bytes().is_some() {
-            return Err(Error::UnsupportedFamilyFeature {
-                family: self.format.family(),
-                feature: "managed writer memory policy",
-            });
-        }
-        let volume_size = self.volume_payload_size()?;
-        let control = ResourceProgress::new(resources, progress.map(ProgressReporter));
-        let progress = Some(&control as &dyn WriteProgress);
-        check_cancelled(progress.map(ProgressReporter))?;
-        self.single_volume_entry()?;
-        let this = self.materialized_volume_input(progress.map(ProgressReporter))?;
-        let result = match self.format.family() {
-            ArchiveFamily::Rar15To40 => this.build_rar15_volumes(volume_size, progress),
-            ArchiveFamily::Rar13 => this.build_rar13_volumes(volume_size, progress),
-            ArchiveFamily::Rar50Plus => unreachable!("modern volume output handled above"),
-        }?;
-        check_cancelled(progress.map(ProgressReporter))?;
-        Ok(result)
+        // Members are read from their sources as the set is written; only the
+        // set itself is held, because it is what this returns.
+        let mut sink = rar50::CollectedVolumes::new();
+        self.write_volumes_to(&mut sink, resources, progress)?;
+        Ok(sink.take())
     }
 
     /// Collect modern volumes, retaining their charges for a binding handoff.
@@ -1224,7 +1390,12 @@ impl Builder {
         sink.finish()
     }
 
-    /// Stream RAR5/7 volumes to a caller-owned sink under the resource policy.
+    /// Stream volumes to a caller-owned sink, each as it fills.
+    ///
+    /// Members are read from their sources as they are packed, so neither
+    /// the input nor the set is held. A RAR 5/7 set runs under the resource
+    /// policy; a legacy one refuses the managed-memory quotas. RAR 1.5-4.x
+    /// sets hold any number of members, a RAR 1.3 set one.
     pub fn write_volumes_to(
         &self,
         sink: &mut dyn rar50::VolumeSink,
@@ -1232,10 +1403,7 @@ impl Builder {
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
         if self.format.family() != ArchiveFamily::Rar50Plus {
-            return Err(Error::UnsupportedFamilyFeature {
-                family: self.format.family(),
-                feature: "streaming managed volume output",
-            });
+            return self.write_legacy_volumes_to(sink, resources, progress);
         }
         let volume_size = self.volume_payload_size()?;
         if self.comment.is_some() {
@@ -1266,7 +1434,7 @@ impl Builder {
             ));
         }
         if self.entries.iter().any(|entry| {
-            entry.legacy_extended_times.is_some() || entry.legacy_unicode_name.is_some()
+            entry.times.legacy_extended.is_some() || entry.legacy_unicode_name.is_some()
         }) {
             return Err(Error::InvalidArgument(
                 "legacy extended timestamps and Unicode names are unsupported in volume output",
@@ -1379,30 +1547,61 @@ impl Builder {
         Ok(())
     }
 
-    /// Legacy volume collection needs its one input as a slice. Borrow an
-    /// inline input; read a source without copying any other member payloads.
-    fn materialized_volume_input(
+    /// Legacy sets go through the writers the CLI uses, reading each member
+    /// from its source as it is packed into the volumes.
+    fn write_legacy_volumes_to(
         &self,
-        progress: Option<ProgressReporter<'_>>,
-    ) -> Result<std::borrow::Cow<'_, Self>> {
-        check_cancelled(progress)?;
-        // The caller has validated the legacy volume path and its one input.
-        if !self.entries.iter().any(|entry| entry.source.is_some()) {
-            return Ok(std::borrow::Cow::Borrowed(self));
+        sink: &mut dyn rar50::VolumeSink,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<()> {
+        if resources.max_memory_bytes().is_some() || resources.max_preparation_bytes().is_some() {
+            return Err(Error::UnsupportedFamilyFeature {
+                family: self.format.family(),
+                feature: "managed writer memory policy",
+            });
         }
-        let mut owned = self.clone();
-        for entry in &mut owned.entries {
-            if let Some(source) = entry.source.take() {
-                entry.data = crate::write_stream::MemberBytes::Source(&source)
-                    .load_with_progress(progress)
-                    .map_err(|error| {
-                        crate::write_stream::member_error(error, &entry.name, "reading source")
-                    })?
-                    .into_owned();
-                source.release();
+        let volume_size = self.volume_payload_size()?;
+        let coding = self.coding();
+        match self.format.family() {
+            ArchiveFamily::Rar15To40 => {
+                if self.comment_password.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "encrypted legacy archive comments are unsupported in volume output",
+                    ));
+                }
+                rar15_40::write_retained_volumes_to(
+                    &self.rar15_entries(),
+                    self.rar15_options(),
+                    coding,
+                    self.comment.as_deref(),
+                    volume_size,
+                    sink,
+                    resources,
+                    progress,
+                )
             }
+            ArchiveFamily::Rar13 => {
+                if self.comment.is_some() {
+                    crate::write_plan::validate_option(
+                        self.format,
+                        crate::write_plan::WriterOption::ArchiveComment,
+                        crate::write_plan::PlanShape::new().volumes(true),
+                    )?;
+                }
+                let entry = self.single_volume_entry()?;
+                rar13::write_volumes_with_source_to(
+                    &self.rar13_entry(entry),
+                    self.rar13_options(),
+                    coding,
+                    volume_size,
+                    sink,
+                    resources,
+                    progress,
+                )
+            }
+            ArchiveFamily::Rar50Plus => unreachable!("RAR 5/7 volumes have their own writer"),
         }
-        Ok(std::borrow::Cow::Owned(owned))
     }
 
     fn write_legacy_to(
@@ -1413,8 +1612,12 @@ impl Builder {
     ) -> Result<()> {
         match self.format.family() {
             ArchiveFamily::Rar50Plus => unreachable!("RAR 5/7 use the streaming writer"),
-            ArchiveFamily::Rar15To40 => self.write_rar15_single(output, resources, progress),
-            ArchiveFamily::Rar13 => self.write_rar13_single(output, resources, progress),
+            ArchiveFamily::Rar15To40 => {
+                self.write_rar15_single(rar15_40::stream_output(output), resources, progress)
+            }
+            ArchiveFamily::Rar13 => {
+                self.write_rar13_single(rar13::stream_output(output), resources, progress)
+            }
         }
     }
 
@@ -1423,6 +1626,7 @@ impl Builder {
         features.solid = self.solid;
         features.header_encryption = self.encrypt_headers;
         features.quick_open = self.quick_open;
+        features.blake2sp = self.blake2sp;
         features
     }
 
@@ -1447,7 +1651,7 @@ impl Builder {
     /// this out for itself, an archive built from bytes came out unfiltered and
     /// larger than the same archive built from files.
     fn rar50_filter_policy(&self) -> rar50::FilterPolicy {
-        if self.solid || self.store {
+        if self.store {
             rar50::FilterPolicy::None
         } else {
             rar50::FilterPolicy::Auto
@@ -1505,15 +1709,15 @@ impl Builder {
         for entry in &self.entries {
             let source = match &entry.source {
                 Some(source) => source.clone(),
-                None => EntrySource::copy_for_writer(&entry.data, resources)?,
+                None => EntrySource::share_with_writer(&entry.data, resources)?,
             };
             let built = rar50::ArchiveEntry::new(entry.name.clone(), source)
                 .with_directory(entry.is_directory)
                 .with_redirection(entry.redirection.clone())
                 .with_redirection_size(entry.redirection_size)
-                .with_mtime(entry.mtime)
-                .with_mtime_nanoseconds(entry.mtime_nanoseconds)
-                .with_file_times(entry.file_times)
+                .with_mtime(entry.times.mtime)
+                .with_mtime_nanoseconds(entry.times.mtime_nanoseconds)
+                .with_file_times(entry.times.record)
                 .with_attributes(entry.rar50_attr())
                 .with_host_os(entry.rar50_host_os());
             let data_password = entry
@@ -1552,9 +1756,9 @@ impl Builder {
         })
     }
 
-    fn write_streaming_rar50(
+    fn write_rar50(
         &self,
-        output: &mut dyn Write,
+        output: SingleOutput<'_>,
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
@@ -1573,14 +1777,24 @@ impl Builder {
             };
         }
         let converted = self.rar50_entries_with_resources(resources)?;
-        rar50::write_streaming_archive_with_progress(
-            &converted.entries,
-            self.rar50_options(),
-            extras,
-            resources,
-            progress,
-            output,
-        )
+        match output {
+            SingleOutput::File(output) => rar50::write_readable_archive_with_progress(
+                &converted.entries,
+                self.rar50_options(),
+                extras,
+                resources,
+                progress,
+                output,
+            ),
+            SingleOutput::Stream(output) => rar50::write_streaming_archive_with_progress(
+                &converted.entries,
+                self.rar50_options(),
+                extras,
+                resources,
+                progress,
+                output,
+            ),
+        }
     }
 
     fn rar15_options(&self) -> rar15_40::WriterOptions {
@@ -1592,48 +1806,58 @@ impl Builder {
         options
     }
 
-    fn write_rar15_single(
-        &self,
-        output: &mut dyn Write,
-        resources: &WriterResources,
-        progress: Option<&dyn WriteProgress>,
-    ) -> Result<()> {
-        let entries: Vec<_> = self
-            .entries
+    fn coding(&self) -> crate::write_plan::MemberCoding {
+        if self.store {
+            crate::write_plan::MemberCoding::Stored
+        } else {
+            crate::write_plan::MemberCoding::Compressed
+        }
+    }
+
+    fn data_password<'a>(&'a self, entry: &'a BuilderEntry) -> Option<&'a [u8]> {
+        entry
+            .encryption
+            .as_ref()
+            .map_or(self.password.as_deref(), |encryption| {
+                encryption.data_password.as_deref()
+            })
+    }
+
+    fn rar15_entries(&self) -> Vec<rar15_40::RetainedFileEntry<'_>> {
+        self.entries
             .iter()
             .map(|entry| rar15_40::RetainedFileEntry {
                 source: entry.source.as_ref(),
                 file: rar15_40::FileEntry {
                     name: &entry.name,
                     data: &entry.data,
-                    file_time: entry.mtime.unwrap_or(0),
+                    file_time: entry.times.mtime.unwrap_or(0),
                     file_attr: entry.rar15_attr(),
                     host_os: entry.rar15_host_os(),
-                    password: entry
-                        .encryption
-                        .as_ref()
-                        .map_or(self.password.as_deref(), |encryption| {
-                            encryption.data_password.as_deref()
-                        }),
+                    password: self.data_password(entry),
                     file_comment: entry.file_comment.as_deref(),
                 },
                 metadata: rar15_40::RetainedMemberMetadata {
                     unicode_name: entry.legacy_unicode_name.as_deref(),
                     unpack_version: self.legacy_unpack_version,
-                    extended_times: entry.legacy_extended_times.as_deref(),
+                    extended_times: entry.times.legacy_extended.as_deref(),
                     is_directory: entry.is_directory,
                     is_symlink: matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000),
                 },
             })
-            .collect();
+            .collect()
+    }
+
+    fn write_rar15_single(
+        &self,
+        output: CallerOutput<'_>,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<()> {
         rar15_40::write_archive_with_retained_metadata(
-            &entries,
+            &self.rar15_entries(),
             self.rar15_options(),
-            if self.store {
-                crate::write_plan::MemberCoding::Stored
-            } else {
-                crate::write_plan::MemberCoding::Compressed
-            },
+            self.coding(),
             self.comment.as_deref(),
             resources,
             progress,
@@ -1653,40 +1877,35 @@ impl Builder {
         options
     }
 
+    fn rar13_entry<'a>(&'a self, entry: &'a BuilderEntry) -> rar13::BorrowedFileEntry<'a> {
+        rar13::BorrowedFileEntry {
+            file: rar13::FileEntry {
+                name: &entry.name,
+                data: &entry.data,
+                file_time: entry.times.mtime.unwrap_or(0),
+                file_attr: entry.rar13_attr(),
+                password: self.data_password(entry),
+                file_comment: entry.file_comment.as_deref(),
+            },
+            source: entry.source.as_ref(),
+        }
+    }
+
     fn write_rar13_single(
         &self,
-        output: &mut dyn Write,
+        output: CallerOutput<'_>,
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
         let entries: Vec<_> = self
             .entries
             .iter()
-            .map(|entry| rar13::BorrowedFileEntry {
-                file: rar13::FileEntry {
-                    name: &entry.name,
-                    data: &entry.data,
-                    file_time: entry.mtime.unwrap_or(0),
-                    file_attr: entry.rar13_attr(),
-                    password: entry
-                        .encryption
-                        .as_ref()
-                        .map_or(self.password.as_deref(), |encryption| {
-                            encryption.data_password.as_deref()
-                        }),
-                    file_comment: entry.file_comment.as_deref(),
-                },
-                source: entry.source.as_ref(),
-            })
+            .map(|entry| self.rar13_entry(entry))
             .collect();
         rar13::write_archive_with_sources(
             &entries,
             self.rar13_options(),
-            if self.store {
-                crate::write_plan::MemberCoding::Stored
-            } else {
-                crate::write_plan::MemberCoding::Compressed
-            },
+            self.coding(),
             self.comment.as_deref(),
             resources,
             progress,
@@ -1694,88 +1913,11 @@ impl Builder {
         )
     }
 
+    /// The RAR 1.3 writer splits one packed payload, so its sets hold one member.
     fn single_volume_entry(&self) -> Result<&BuilderEntry> {
         match self.entries.as_slice() {
             [entry] => Ok(entry),
             _ => Err(Error::InvalidArgument("legacy volumes support one input")),
-        }
-    }
-
-    fn build_rar15_volumes(
-        &self,
-        volume_size: usize,
-        progress: Option<&dyn WriteProgress>,
-    ) -> Result<Vec<Vec<u8>>> {
-        let entry = self.single_volume_entry()?;
-        let options = self.rar15_options();
-        if self.store {
-            rar15_40::write_stored_volumes_with_progress(
-                rar15_40::StoredEntry {
-                    name: &entry.name,
-                    data: &entry.data,
-                    file_time: entry.mtime.unwrap_or(0),
-                    file_attr: entry.rar15_attr(),
-                    host_os: entry.rar15_host_os(),
-                    password: self.password.as_deref(),
-                    file_comment: entry.file_comment.as_deref(),
-                },
-                options,
-                volume_size,
-                progress,
-            )
-        } else {
-            rar15_40::write_compressed_volumes_with_progress(
-                rar15_40::FileEntry {
-                    name: &entry.name,
-                    data: &entry.data,
-                    file_time: entry.mtime.unwrap_or(0),
-                    file_attr: entry.rar15_attr(),
-                    host_os: entry.rar15_host_os(),
-                    password: self.password.as_deref(),
-                    file_comment: entry.file_comment.as_deref(),
-                },
-                options,
-                volume_size,
-                progress,
-            )
-        }
-    }
-
-    fn build_rar13_volumes(
-        &self,
-        volume_size: usize,
-        progress: Option<&dyn WriteProgress>,
-    ) -> Result<Vec<Vec<u8>>> {
-        let entry = self.single_volume_entry()?;
-        let options = self.rar13_options();
-        if self.store {
-            rar13::write_stored_volumes_with_progress(
-                rar13::StoredEntry {
-                    name: &entry.name,
-                    data: &entry.data,
-                    file_time: entry.mtime.unwrap_or(0),
-                    file_attr: entry.rar13_attr(),
-                    password: self.password.as_deref(),
-                    file_comment: entry.file_comment.as_deref(),
-                },
-                options,
-                volume_size,
-                progress,
-            )
-        } else {
-            rar13::write_compressed_volumes_with_progress(
-                rar13::FileEntry {
-                    name: &entry.name,
-                    data: &entry.data,
-                    file_time: entry.mtime.unwrap_or(0),
-                    file_attr: entry.rar13_attr(),
-                    password: self.password.as_deref(),
-                    file_comment: entry.file_comment.as_deref(),
-                },
-                options,
-                volume_size,
-                progress,
-            )
         }
     }
 }
@@ -1797,6 +1939,66 @@ fn unix_mode(_metadata: &fs::Metadata) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_extended_times_are_validated_before_the_archive_is_written() {
+        let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+        builder
+            .add_bytes(
+                b"file".to_vec(),
+                b"payload".to_vec(),
+                Some(crate::Timestamp::from_unix_seconds(1_700_000_000)),
+                None,
+            )
+            .unwrap();
+        let before = builder.to_bytes().unwrap();
+        // No odd-second or fraction control bits may be present without the
+        // corresponding timestamp-present bit, in any of the four legacy slots.
+        for index in 0..4 {
+            for mode in 1..8u16 {
+                let flags = mode << (12 - index * 4);
+                assert_eq!(
+                    builder.set_legacy_extended_times(b"file", Some(flags.to_le_bytes().to_vec())),
+                    Err(Error::InvalidArgument(
+                        "legacy extended timestamps are incomplete or invalid"
+                    ))
+                );
+                assert_eq!(builder.to_bytes().unwrap(), before);
+            }
+        }
+        assert!(builder
+            .set_legacy_extended_times(b"file", Some(vec![0x00, 0x90]))
+            .is_err());
+        assert_eq!(builder.to_bytes().unwrap(), before);
+        builder
+            .set_legacy_extended_times(b"file", Some(vec![0x00, 0x90, 0x01]))
+            .unwrap();
+        let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        assert!(archive
+            .members()
+            .next()
+            .unwrap()
+            .time_record()
+            .unwrap()
+            .is_some());
+
+        let mut old = Builder::new(ArchiveVersion::Rar20).store(true);
+        old.add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+        assert!(old
+            .set_legacy_extended_times(b"file", Some(vec![0x00, 0x90, 0x01]))
+            .is_err());
+
+        let mut volume = Builder::new(ArchiveVersion::Rar29)
+            .store(true)
+            .volume_size(Some(512));
+        volume
+            .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
+            .unwrap();
+        assert!(volume
+            .set_legacy_extended_times(b"file", Some(vec![0x00, 0x90, 0x01]))
+            .is_err());
+    }
+
     #[test]
     fn pending_archive_retries_name_collisions_and_reports_exhaustion() {
         let root = crate::scratch::case("pending-archive-collision");
@@ -1872,6 +2074,44 @@ mod tests {
         );
         drop(converted);
         assert_eq!(resources.managed_memory_in_use(), 0);
+    }
+
+    // #337: the writer shares an `add_bytes` payload instead of copying it,
+    // and a memory quota counts it once.
+    #[test]
+    fn converted_rar50_entries_share_in_memory_payloads() {
+        const PAYLOAD: usize = 64 << 10;
+        let builder_with = |payload: Vec<u8>| {
+            let mut builder = crate::Builder::new(crate::ArchiveVersion::Rar50);
+            builder
+                .add_bytes(b"file".to_vec(), payload, None, None)
+                .unwrap();
+            builder
+        };
+        let empty = builder_with(Vec::new());
+        let builder = builder_with(vec![42; PAYLOAD]);
+        let payload = &builder.entries[0].data;
+        for resources in [
+            crate::WriterResources::default(),
+            crate::WriterResources::default().with_max_memory_bytes(1 << 20),
+        ] {
+            let baseline = empty.rar50_entries_with_resources(&resources).unwrap();
+            let baseline_charge = resources.managed_memory_in_use();
+            drop(baseline);
+
+            assert_eq!(Arc::strong_count(payload), 1);
+            let converted = builder.rar50_entries_with_resources(&resources).unwrap();
+            assert_eq!(Arc::strong_count(payload), 2);
+            if resources.max_memory_bytes().is_some() {
+                assert_eq!(
+                    resources.managed_memory_in_use() - baseline_charge,
+                    PAYLOAD as u64
+                );
+            }
+            drop(converted);
+            assert_eq!(Arc::strong_count(payload), 1);
+            assert_eq!(resources.managed_memory_in_use(), 0);
+        }
     }
 
     #[test]
@@ -2088,7 +2328,12 @@ mod tests {
         use crate::{ArchiveReader, ArchiveVersion, Builder, EntrySource, ErrorKind};
         let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
         builder
-            .add_bytes(b"file".to_vec(), b"old".to_vec(), Some(123), Some(0o640))
+            .add_bytes(
+                b"file".to_vec(),
+                b"old".to_vec(),
+                Some(crate::Timestamp::from_unix_seconds(123)),
+                Some(0o640),
+            )
             .unwrap();
         builder
             .set_file_comment(b"file", Some(b"comment".to_vec()))
@@ -2139,10 +2384,10 @@ mod tests {
     fn legacy_directory_metadata_and_link_payloads_survive_solid_output() {
         let mut builder = Builder::new(ArchiveVersion::Rar29).solid(true);
         builder
-            .add_bytes(b"file".to_vec(), b"payload".repeat(100), Some(0), None)
+            .add_bytes(b"file".to_vec(), b"payload".repeat(100), None, None)
             .unwrap();
         builder
-            .add_directory(b"directory".to_vec(), Some(0), Some(0o2750))
+            .add_directory(b"directory".to_vec(), None, Some(0o2750))
             .unwrap();
         builder
             .set_file_comment(b"directory", Some(b"comment".to_vec()))
@@ -2151,10 +2396,10 @@ mod tests {
             .set_legacy_extended_times(b"directory", Some(vec![0, 0xb0, 1, 2, 3]))
             .unwrap();
         builder
-            .add_unix_symlink(b"link".to_vec(), b"file".to_vec(), false, Some(0), None)
+            .add_unix_symlink(b"link".to_vec(), b"file".to_vec(), false, None, None)
             .unwrap();
         builder
-            .add_bytes(b"last".to_vec(), b"payload".repeat(100), Some(0), None)
+            .add_bytes(b"last".to_vec(), b"payload".repeat(100), None, None)
             .unwrap();
         let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
         assert!(archive.rewrite_preservation_issues().is_empty());
@@ -2193,16 +2438,16 @@ mod tests {
         ] {
             let mut builder = Builder::new(target).solid(true);
             builder
-                .add_directory(b"first".to_vec(), Some(0), None)
+                .add_directory(b"first".to_vec(), None, None)
                 .unwrap();
             builder
-                .add_bytes(b"first/a".to_vec(), text.clone(), Some(0), None)
+                .add_bytes(b"first/a".to_vec(), text.clone(), None, None)
                 .unwrap();
             builder
-                .add_directory(b"second".to_vec(), Some(0), None)
+                .add_directory(b"second".to_vec(), None, None)
                 .unwrap();
             builder
-                .add_bytes(b"second/b".to_vec(), text.clone(), Some(0), None)
+                .add_bytes(b"second/b".to_vec(), text.clone(), None, None)
                 .unwrap();
             let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
             let flags: Vec<_> = archive
@@ -2233,7 +2478,7 @@ mod tests {
             .password(Some(b"secret".to_vec()))
             .comment(Some(b"archive".to_vec()));
         builder
-            .add_bytes(b"file".to_vec(), b"payload".to_vec(), Some(0), None)
+            .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
             .unwrap();
         builder
             .set_file_comment(b"file", Some(b"comment".to_vec()))
@@ -2273,11 +2518,11 @@ mod tests {
             .password(Some(b"secret".to_vec()))
             .header_encryption(true);
         builder
-            .add_bytes(b"plain".to_vec(), b"public".to_vec(), Some(0), None)
+            .add_bytes(b"plain".to_vec(), b"public".to_vec(), None, None)
             .unwrap();
         builder.set_entry_encryption(b"plain", None, None).unwrap();
         builder
-            .add_bytes(b"encrypted".to_vec(), b"private".to_vec(), Some(0), None)
+            .add_bytes(b"encrypted".to_vec(), b"private".to_vec(), None, None)
             .unwrap();
         // Salt and native extended times must coexist in encrypted file headers.
         builder
@@ -2351,7 +2596,7 @@ mod tests {
         for store in [true, false] {
             let mut builder = Builder::new(ArchiveVersion::Rar40).store(store);
             builder
-                .add_bytes(b"file".to_vec(), b"payload".to_vec(), Some(0), None)
+                .add_bytes(b"file".to_vec(), b"payload".to_vec(), None, None)
                 .unwrap();
             builder
                 .set_legacy_extended_times(b"file", Some(raw.clone()))

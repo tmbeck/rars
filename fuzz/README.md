@@ -1,9 +1,10 @@
 # Local fuzzing
 
-This is a separate Cargo workspace; normal workspace checks do not build these
-targets. CI and the release gate compile every harness with
-`cargo check --manifest-path fuzz/Cargo.toml --bins --locked`, but neither runs
-a random campaign. Run fuzzing locally or in explicitly scheduled jobs.
+This is a separate Cargo workspace, so normal workspace checks don't build
+these targets. CI and the release gate compile every harness with
+`RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --bins --locked`,
+but neither runs a random campaign. Run fuzzing locally or in explicitly
+scheduled jobs.
 
 From the repository root, install the tooling once:
 
@@ -15,10 +16,12 @@ cargo +nightly fuzz list
 cargo +nightly fuzz build
 ```
 
-Builds, corpora and artifacts stay on disk under the repository, rather than
-putting large working data in a potentially RAM-backed `/tmp`. After a rars
-version/dependency change, refresh this workspace's lockfile with
-`cargo check --manifest-path fuzz/Cargo.toml --bins`, then commit `fuzz/Cargo.lock`.
+Builds, corpora and artifacts stay under the repository, not in a possibly
+RAM-backed `/tmp`. After a rars version or dependency change, refresh
+`fuzz/Cargo.lock` with
+`RUSTFLAGS="--cfg fuzzing" cargo check --manifest-path fuzz/Cargo.toml --bins`.
+`--cfg fuzzing`, which `cargo fuzz` sets itself, exposes the RAR 3 VM to
+`rarvm_parse_execute`.
 
 ## Targets
 
@@ -30,10 +33,30 @@ version/dependency change, refresh this workspace's lockfile with
   sanitizer failures are not. Passwords and multi-volume assembly are not covered.
 - `unpack29_decode`, `ppmd_decode`, `unpack50_decode`: decoder primitives.
 - `rarvm_parse_execute`: VM parsing and execution. Small programs can still loop.
+  The decoder and archive targets enable non-standard RAR 3 VM programs, which
+  readers refuse by default.
 - `unpack15_round_trip`: encoder/decoder agreement across encoding options.
 - `rar3_recovery`, `rar5_recovery`: recovery records and reconstruction.
 - `rar30_crypto`, `rar50_crypto`: crypto primitives. The RAR5 target limits KDF
   rounds to keep individual cases useful for fuzzing throughput.
+- `salvage_extract`: parse, test (on two threads) and extract a single archive
+  with a member error handler that always carries on, as `rars test` and `rars x`
+  do. A file cut through a member parses up to the cut, and a solid member after
+  a failed one decodes from the state the failed one left.
+- `salvage_volumes`: the same for one to three volumes taken from the input,
+  after `drop_incomplete_members`. The input layout is in the target's header.
+
+`salvage_seeds.py` writes seed corpora for the two salvage targets with a rars
+binary, and `salvage.dict` is a dictionary for them:
+
+```sh
+cargo build --release -p rars-cli
+python3 fuzz/salvage_seeds.py target/release/rars fuzz/corpus
+cargo +nightly fuzz run salvage_extract -- -dict=fuzz/salvage.dict -timeout=10 -rss_limit_mb=2048
+```
+
+Set `RAYON_NUM_THREADS` to a small number when running many jobs, since each
+process starts a thread pool the size of the machine.
 
 ## Smoke checks and longer runs
 
@@ -54,16 +77,8 @@ cp crates/rars/tests/fixtures/rar50/filter_e8e9.rar fuzz/corpus/archive_extract/
 timeout --kill-after=5s 70s cargo +nightly fuzz run archive_extract -- -max_total_time=60 -timeout=10 -rss_limit_mb=1024 -max_len=1048576
 ```
 
-The outer `timeout` command is available on Linux. It covers the whole command,
-so build first. Adjust durations explicitly for longer runs. Other targets use
-the same runner flags, with input sizes suited to their individual harnesses.
+Other targets take the same flags. `-rss_limit_mb` is sampled, not a hard
+ceiling; use a cgroup when you need one.
 
-Logical output and dictionary admission are not an aggregate RAM/CPU budget.
-Keep the per-input timeout and process RSS guard even with reader limits;
-libFuzzer's RSS guard is sampled, not a strict OS memory ceiling. Use a dedicated
-container/cgroup when a hard machine-wide resource ceiling is required. Reader
-cancellation cannot preempt blocked I/O, allocations or every library primitive.
-
-Crashes/timeouts are saved under `fuzz/artifacts/<target>/`. Triage them locally
-and turn confirmed bugs into small deterministic regression tests. A successful
-smoke replay verifies the harness, not the robustness of the parser or codecs.
+Crashes and timeouts land in `fuzz/artifacts/<target>/`. Turn confirmed bugs
+into small deterministic regression tests.

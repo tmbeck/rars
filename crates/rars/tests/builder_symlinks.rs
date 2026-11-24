@@ -1,5 +1,7 @@
 #![cfg(feature = "write")]
 
+#[cfg(feature = "encryption")]
+use rars::{ArchiveReadOptions, ErrorKind, ReadCancellation};
 use rars::{ArchiveReader, ArchiveVersion, Builder};
 
 #[test]
@@ -12,7 +14,7 @@ fn unix_symlinks_round_trip_without_resolving_targets() {
                     b"link".to_vec(),
                     b"../missing".to_vec(),
                     false,
-                    Some(123),
+                    Some(rars::Timestamp::from_unix_seconds(123)),
                     Some(0o750),
                 )
                 .unwrap();
@@ -40,7 +42,10 @@ fn unix_symlinks_round_trip_without_resolving_targets() {
                 b"../missing"
             );
             assert_eq!(members[0].meta.file_attr, 0o120750);
-            assert_eq!(members[0].meta.file_time, Some(123));
+            assert_eq!(
+                members[0].meta.modification_time(),
+                Some(rars::Timestamp::from_unix_seconds(123))
+            );
             assert_eq!(members[1].unix_symlink().unwrap().flags, 1);
             assert!(!members[1].meta.is_directory);
             assert_eq!(archive.read_member_at(0, None).unwrap(), None);
@@ -67,7 +72,7 @@ fn archive_redirection_retains_unix_symlink_attributes() {
         b"link".to_vec(),
         b"missing".to_vec(),
         false,
-        Some(123),
+        Some(rars::Timestamp::from_unix_seconds(123)),
         Some(0o750),
     )
     .unwrap();
@@ -80,7 +85,10 @@ fn archive_redirection_retains_unix_symlink_attributes() {
     assert_eq!(link.unix_symlink().unwrap().target_name, b"missing");
     assert_eq!(link.meta.host_os, Some(1));
     assert_eq!(link.meta.file_attr, 0o120750);
-    assert_eq!(link.meta.file_time, Some(123));
+    assert_eq!(
+        link.meta.modification_time(),
+        Some(rars::Timestamp::from_unix_seconds(123))
+    );
 }
 
 #[test]
@@ -181,6 +189,7 @@ fn zero_size_rar5_unix_link_header_preserves_its_target() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn links_survive_solid_and_encrypted_output_and_unix_byte_mapping() {
     for solid in [false, true] {
         let mut builder = Builder::new(ArchiveVersion::Rar50)
@@ -323,6 +332,7 @@ fn link_setters_refuse_shapes_the_target_format_cannot_write() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn legacy_link_payloads_are_decoded_with_integrity_and_password_checks() {
     for format in [ArchiveVersion::Rar29, ArchiveVersion::Rar40] {
         let mut builder = Builder::new(format).password(Some(b"secret".to_vec()));
@@ -468,4 +478,37 @@ fn batch_link_targets_reject_invalid_targets_and_corrupt_dependencies() {
             );
         }
     }
+}
+
+#[test]
+#[cfg(feature = "encryption")]
+fn legacy_link_targets_apply_per_call_password_limits_and_cancellation() {
+    let mut builder = Builder::new(ArchiveVersion::Rar40).password(Some(b"secret".to_vec()));
+    builder
+        .add_bytes(b"link".to_vec(), b"target".to_vec(), None, Some(0o120750))
+        .unwrap();
+    let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let password = ArchiveReadOptions::with_password(b"secret");
+    assert_eq!(
+        archive
+            .legacy_symlink_target_at_with_options(0, password.with_max_member_output_bytes(6))
+            .unwrap(),
+        Some(b"target".to_vec())
+    );
+    assert_eq!(
+        archive
+            .legacy_symlink_target_at_with_options(0, password.with_max_member_output_bytes(5))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    let token = ReadCancellation::new();
+    token.cancel();
+    assert_eq!(
+        archive
+            .legacy_symlink_target_at_with_options(0, password.with_cancellation(&token))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Cancelled
+    );
 }

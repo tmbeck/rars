@@ -1,18 +1,19 @@
 #[cfg(feature = "write")]
 mod encoder;
 #[cfg(feature = "write")]
-pub(crate) use encoder::unpack15_encode_with_options_and_progress;
-#[cfg(feature = "write")]
 pub use encoder::{
     find_long_lz, unpack15_encode, unpack15_encode_with_options, EncodeOptions, LongLz,
     Unpack15Encoder,
 };
+#[cfg(feature = "write")]
+pub(crate) use encoder::{unpack15_encode_with_options_and_progress, ENCODER_WORKSPACE};
 
 #[cfg(all(test, feature = "write"))]
 mod streaming_tests;
 
-use super::workspace::{Allowance, Budget, Buffer};
-use super::{Error, Result};
+use super::packed_window::DRAINED;
+use super::workspace::{Allowance, Boxed, Budget, Buffer};
+use super::{Error, Result, RAR15_ENDED_EARLY};
 use std::io::{Read, Write};
 
 const DEC_L1: &[u16] = &[
@@ -111,6 +112,11 @@ pub(crate) struct Reader15State<B: Budget> {
     bits: ReaderBits<B>,
     target: usize,
     output_written: usize,
+    // Where the last step began, to drop a step that ran past the end of a
+    // member the file is cut through.
+    step_start: usize,
+    /// Set for a member the file ends partway through, under salvage.
+    pub(crate) input_cut: bool,
     window: Buffer<u8, B>,
     unp_ptr: usize,
     prev_ptr: usize,
@@ -142,6 +148,9 @@ pub(crate) struct Reader15State<B: Budget> {
     old_dist_ptr: usize,
     last_dist: u32,
     last_length: u32,
+    /// The state from where only the zero bits padding the packed data's
+    /// last byte were left, to go back to if the member runs out there.
+    tail: Option<Boxed<Reader15State<B>, B>>,
     #[cfg(all(test, feature = "write"))]
     token_stats: DecodeTokenStats,
     #[cfg(all(test, feature = "write"))]
@@ -195,6 +204,8 @@ impl<B: Budget> Reader15State<B> {
             bits: ReaderBits::with_allowance(&[], allowance)?,
             target: 0,
             output_written: 0,
+            step_start: 0,
+            input_cut: false,
             window: Buffer::filled(0x10000, 0, allowance)?,
             unp_ptr: 0,
             prev_ptr: 0,
@@ -224,6 +235,7 @@ impl<B: Budget> Reader15State<B> {
             old_dist_ptr: 0,
             last_dist: 0,
             last_length: 0,
+            tail: None,
             #[cfg(all(test, feature = "write"))]
             token_stats: DecodeTokenStats::default(),
             #[cfg(all(test, feature = "write"))]
@@ -239,6 +251,8 @@ impl<B: Budget> Reader15State<B> {
             bits: self.bits.try_clone()?,
             target: self.target,
             output_written: self.output_written,
+            step_start: self.step_start,
+            input_cut: self.input_cut,
             window: Buffer::copied(&self.window, &self.window.allowance())?,
             unp_ptr: self.unp_ptr,
             prev_ptr: self.prev_ptr,
@@ -268,6 +282,7 @@ impl<B: Budget> Reader15State<B> {
             old_dist_ptr: self.old_dist_ptr,
             last_dist: self.last_dist,
             last_length: self.last_length,
+            tail: None,
             #[cfg(all(test, feature = "write"))]
             token_stats: self.token_stats,
             #[cfg(all(test, feature = "write"))]
@@ -312,8 +327,9 @@ impl<B: Budget> Reader15State<B> {
         const OUTPUT_CHUNK: usize = 64 * 1024;
 
         self.init_member(target, solid);
-        self.bits = ReaderBits::with_allowance(&[], &self.window.allowance())?;
-        self.bits.input.read_to_end(input)?;
+        self.bits = ReaderBits::streaming(&self.window.allowance());
+        // Read even for an empty member, so a failing source still surfaces.
+        self.bits.top_up(input)?;
 
         let allowance = self.window.allowance();
         let mut chunk = Buffer::new(&allowance);
@@ -330,11 +346,91 @@ impl<B: Budget> Reader15State<B> {
                 drop(chunk);
                 chunk = Buffer::with_capacity(capacity, &allowance)?;
             }
-            self.decode_loop_until(chunk_target, &mut chunk)?;
+            let chunk_start = self.output_written;
+            if let Err(error) = self.decode_loop_until(chunk_target, &mut chunk, input) {
+                if error == RAR15_ENDED_EARLY {
+                    // The packed data holds no more of this member. Write
+                    // what it did hold, for its CRC to say whether that is
+                    // the whole file and only the declared size is wrong.
+                    if self.tail.is_none() && self.input_cut && self.bits.read_past_end() {
+                        // The last step ran on past the bytes there are.
+                        chunk.truncate(self.step_start.saturating_sub(chunk_start));
+                    }
+                    self.roll_back_to_tail(&mut chunk, chunk_start);
+                    out.write_all(&chunk).map_err(Error::from)?;
+                } else if self.read_control.salvage() {
+                    // Salvage delivers what decoded before the failure.
+                    chunk.truncate(chunk_target - chunk_start);
+                    out.write_all(&chunk).map_err(Error::from)?;
+                }
+                return Err(error);
+            }
             out.write_all(&chunk).map_err(Error::from)?;
             chunk.clear();
         }
+        self.tail = None;
         Ok(())
+    }
+
+    /// Goes back to the state kept where only padding was left, for a member
+    /// whose packed data ran out before its declared size: the steps after it
+    /// decoded the padding, and the zeros read past the end, as if they were
+    /// data. Unless the bytes they wrote have already been flushed.
+    fn roll_back_to_tail(&mut self, chunk: &mut Buffer<u8, B>, chunk_start: usize) {
+        let Some(mut tail) = self.tail.take() else {
+            return;
+        };
+        let Some(keep) = tail.output_written.checked_sub(chunk_start) else {
+            return;
+        };
+        chunk.truncate(keep);
+        std::mem::swap(&mut *tail, self);
+        std::mem::swap(&mut tail.bits, &mut self.bits);
+    }
+
+    /// A copy of the state without its packed input, or none if the
+    /// workspace refuses it.
+    fn checkpoint(&mut self) -> Option<Boxed<Self, B>> {
+        let allowance = self.window.allowance();
+        let bits = std::mem::replace(&mut self.bits, ReaderBits::streaming(&allowance));
+        let saved = Boxed::try_new(|| self.try_clone(), &allowance).ok();
+        self.bits = bits;
+        saved
+    }
+
+    /// Decodes the rest of a failed member's packed data into the window
+    /// only. RAR 1.5 has no end-of-file marker, so a member whose declared
+    /// size is short of its stream would otherwise leave a solid successor
+    /// starting from the middle of it.
+    ///
+    /// The run-on is kept only if it ends cleanly, where only the zero bits
+    /// that pad the last byte are left. Damage that has thrown the decoder
+    /// out of step with the stream usually ends some other way, and then the
+    /// declared size is the better guess at where the next member starts.
+    ///
+    /// Returns whether the stream went on cleanly past the declared size.
+    pub(crate) fn run_on(&mut self, input: &mut impl Read) -> bool {
+        let saved = self.checkpoint();
+        let control = self.read_control.clone();
+        let src = &mut control.reader(input);
+        let mut sink = std::io::sink();
+        let mut decoded = false;
+        let clean = loop {
+            if self.bits.top_up(src).is_err() || self.bits.read_past_end() {
+                break false;
+            }
+            if self.bits.only_zero_padding_left() {
+                break true;
+            }
+            if self.decode_step(&mut sink).is_err() {
+                break false;
+            }
+            decoded = true;
+        };
+        if let Some(mut saved) = saved.filter(|_| !clean) {
+            std::mem::swap(&mut *saved, self);
+        }
+        clean && decoded
     }
 
     fn init_member(&mut self, target: usize, solid: bool) {
@@ -344,6 +440,7 @@ impl<B: Budget> Reader15State<B> {
         self.flag_buf = 0;
         self.st_mode = false;
         self.l_count = 0;
+        self.tail = None;
 
         if !solid {
             self.reset_non_solid();
@@ -355,16 +452,41 @@ impl<B: Budget> Reader15State<B> {
             return Ok(());
         }
 
-        self.decode_loop_until(self.target, out)
+        self.decode_loop_until(self.target, out, &mut std::io::empty())
     }
 
-    fn decode_loop_until(&mut self, target: usize, out: &mut impl Write) -> Result<()> {
+    fn decode_loop_until(
+        &mut self,
+        target: usize,
+        out: &mut impl Write,
+        src: &mut dyn Read,
+    ) -> Result<()> {
         let mut poller = self.read_control.poller();
         while self.output_written < target {
             poller.check_codec(self.output_written)?;
+            // Bits past the end read as zeros, so the window must be topped
+            // up before every step, not only when a read runs short.
+            self.bits.top_up(src)?;
+            // A step may finish in those zeros, but not start in them: that
+            // would decode bytes the packed data does not hold, and leave a
+            // solid successor out of step.
+            if self.bits.exhausted() {
+                return Err(RAR15_ENDED_EARLY);
+            }
+            // From here the steps decode only zero bits: the padding, unless
+            // the member's last steps are all zeros too. Only running out
+            // before the declared size tells them apart.
+            if self.tail.is_none() && self.bits.only_zero_padding_left() {
+                self.tail = self.checkpoint();
+            }
+            self.step_start = self.output_written;
             self.decode_step(out)?;
         }
-
+        if self.output_written == self.target && self.bits.read_past_end() {
+            // The declared size was reached only by decoding zeros past the
+            // end of the packed data.
+            return Err(RAR15_ENDED_EARLY);
+        }
         Ok(())
     }
 
@@ -733,7 +855,12 @@ impl<B: Budget> Reader15State<B> {
         } else {
             self.token_stats.literals += 1;
         }
-        self.put_byte(byte, out)?;
+        if self.output_written < self.target {
+            self.put_byte(byte, out)?;
+        } else {
+            // Past the declared size, kept only for the next solid member.
+            self.push_window(byte);
+        }
 
         let idx = byte_place as usize;
         let mut cur_byte;
@@ -802,21 +929,20 @@ impl<B: Budget> Reader15State<B> {
     }
 
     fn copy_string(&mut self, distance: u32, length: u32, out: &mut impl Write) -> Result<()> {
-        if self.output_written + length as usize > self.target {
-            return Err(Error::InvalidData("RAR 1.3 match exceeds output size"));
-        }
-
-        if (!self.first_win_done && distance as usize > self.unp_ptr)
+        let zero_fill = (!self.first_win_done && distance as usize > self.unp_ptr)
             || distance as usize > 0x10000
-            || distance == 0
-        {
-            for _ in 0..length {
-                self.put_byte(0, out)?;
-            }
-        } else {
-            for _ in 0..length {
-                let byte = self.window[(self.unp_ptr.wrapping_sub(distance as usize)) & 0xffff];
+            || distance == 0;
+        for _ in 0..length {
+            let byte = if zero_fill {
+                0
+            } else {
+                self.window[(self.unp_ptr.wrapping_sub(distance as usize)) & 0xffff]
+            };
+            if self.output_written < self.target {
                 self.put_byte(byte, out)?;
+            } else {
+                // Past the declared size, kept only for the next solid member.
+                self.push_window(byte);
             }
         }
         Ok(())
@@ -826,11 +952,15 @@ impl<B: Budget> Reader15State<B> {
         if self.output_written >= self.target {
             return Err(Error::InvalidData("RAR 1.3 literal exceeds output size"));
         }
-        self.window[self.unp_ptr] = byte;
-        self.unp_ptr = (self.unp_ptr + 1) & 0xffff;
+        self.push_window(byte);
         out.write_all(&[byte]).map_err(Error::from)?;
         self.output_written += 1;
         Ok(())
+    }
+
+    fn push_window(&mut self, byte: u8) {
+        self.window[self.unp_ptr] = byte;
+        self.unp_ptr = (self.unp_ptr + 1) & 0xffff;
     }
 
     fn remember_match(&mut self, distance: u32, length: u32) {
@@ -893,6 +1023,8 @@ fn corr_huff(char_set: &mut [u16; 256], num_to_place: &mut [u8; 256]) {
 struct ReaderBits<B: Budget> {
     input: Buffer<u8, B>,
     bit_pos: usize,
+    // Bit position to refill the window at; `DRAINED` once the source is.
+    refill_at: usize,
 }
 
 impl<B: Budget> ReaderBits<B> {
@@ -900,12 +1032,30 @@ impl<B: Budget> ReaderBits<B> {
         Ok(Self {
             input: Buffer::copied(input, allowance)?,
             bit_pos: 0,
+            refill_at: DRAINED,
         })
+    }
+
+    fn streaming(allowance: &B) -> Self {
+        Self {
+            input: Buffer::new(allowance),
+            bit_pos: 0,
+            refill_at: 0,
+        }
+    }
+
+    #[inline]
+    fn top_up(&mut self, src: &mut dyn Read) -> Result<()> {
+        if self.bit_pos >= self.refill_at {
+            self.refill_at = super::packed_window::refill(&mut self.input, &mut self.bit_pos, src)?;
+        }
+        Ok(())
     }
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             input: Buffer::copied(&self.input, &self.input.allowance())?,
             bit_pos: self.bit_pos,
+            refill_at: self.refill_at,
         })
     }
 
@@ -922,6 +1072,23 @@ impl<B: Budget> ReaderBits<B> {
 
     fn add_bits(&mut self, count: usize) {
         self.bit_pos += count;
+    }
+
+    /// Whether every bit of the packed data has been read.
+    fn exhausted(&self) -> bool {
+        self.refill_at == DRAINED && self.bit_pos >= self.input.len() * 8
+    }
+
+    /// Whether a step has read zeros past the end of the packed data.
+    fn read_past_end(&self) -> bool {
+        self.refill_at == DRAINED && self.bit_pos > self.input.len() * 8
+    }
+
+    /// Whether all that is left of the packed data is the zero bits that pad
+    /// its last byte.
+    fn only_zero_padding_left(&self) -> bool {
+        let left = (self.input.len() * 8).saturating_sub(self.bit_pos);
+        self.refill_at == DRAINED && left < 8 && self.get_bits() >> (16 - left) == 0
     }
 }
 

@@ -26,6 +26,10 @@ mod scratch;
 #[cfg(test)]
 mod test_features;
 
+#[cfg(all(test, feature = "write"))]
+#[path = "../tests/support/volume_size.rs"]
+mod volume_test_support;
+
 #[cfg(all(test, feature = "write", feature = "encryption"))]
 #[path = "../tests/support/read_errors.rs"]
 mod read_errors;
@@ -47,23 +51,46 @@ pub mod error;
 pub mod features;
 pub mod filename;
 pub mod filter;
+mod header_damage;
+mod resync;
+pub use header_damage::{HeaderDamage, HeaderDamageKind};
 #[cfg(feature = "write")]
 mod filter_search;
+#[cfg(feature = "write")]
+mod incompressible;
 mod io_util;
+mod key_cache;
 mod member;
+mod member_batches;
 pub use member::{ArchiveIndex, ArchiveMemberRef, ArchiveMemberRefs};
 mod member_read;
 pub use member_read::{read_volume_members_at, read_volume_members_at_with_options};
 mod output_limit;
+#[doc(hidden)]
+pub mod output_links;
+#[doc(hidden)]
+pub mod output_staging;
+#[doc(hidden)]
+pub mod output_times;
+#[doc(hidden)]
+pub mod output_tree;
 mod parallel;
 mod parse_budget;
+mod partial_volumes;
+pub use partial_volumes::{drop_incomplete_members, IncompleteMember, MissingPart};
+#[doc(hidden)]
+pub mod password_check;
 #[cfg(any(feature = "write", feature = "recovery"))]
 mod pending_archive;
 #[cfg(feature = "write")]
 mod producer;
 #[cfg(any(feature = "write", feature = "recovery"))]
 mod progress;
+#[doc(hidden)]
+pub mod publish;
 mod read_control;
+#[doc(hidden)]
+pub mod read_session;
 pub use read_control::ReadCancellation;
 mod read_at;
 pub use read_at::{apply_overlay, ReadAt, RepairedReadAt, SeekReader};
@@ -79,18 +106,32 @@ pub mod recovery;
 #[cfg(feature = "write")]
 mod rewrite;
 #[cfg(feature = "write")]
+mod rewrite_plan;
+#[cfg(feature = "write")]
+pub use rewrite_plan::{rewrite_payload_bytes, RewritePayload};
+#[cfg(feature = "write")]
 mod rewrite_staging;
 #[cfg(feature = "write")]
 pub use rewrite_staging::RewriteStaging;
+mod memory_limit;
+mod output_pipeline;
+mod simd;
 mod source;
+mod stored_copy;
 #[cfg(feature = "write")]
 mod streaming;
 mod temp_file;
 pub mod timestamp;
-pub use file_times::{FileTimes, FileTimestamp};
+mod truncation;
+#[doc(hidden)]
+pub mod volume_order;
+pub use file_times::{FileTimes, Timestamp};
 mod tzif;
 pub mod version;
 mod volume_extract;
+pub mod volume_name;
+#[cfg(feature = "write")]
+mod volume_sink;
 #[cfg(feature = "write")]
 pub mod write_plan;
 #[cfg(feature = "write")]
@@ -115,16 +156,20 @@ pub use filter::{
 };
 #[cfg(any(feature = "write", feature = "recovery"))]
 pub use progress::{WriteOperation, WriteProgress, WriteProgressEvent};
+pub use rar15_40::SkippedBlock;
 pub use reader_scratch::Rar50Scratch;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 #[cfg(feature = "write")]
 pub use streaming::output::{WriterOutput, WriterVolumes};
 #[cfg(feature = "write")]
 pub use streaming::{
-    EntryReader, EntrySource, WriteCancellation, WriterResources, DEFAULT_WRITER_MEMORY_LIMIT,
+    default_writer_memory_limit, EntryReader, EntrySource, WriteCancellation, WriterResources,
+    DEFAULT_WRITER_MEMORY_LIMIT, DEFAULT_WRITER_MEMORY_PER_THREAD,
 };
 pub use timestamp::StoredTimestamp;
+pub use truncation::{TruncatedBlock, Truncation};
 pub use version::{ArchiveFamily, ArchiveVersion};
 #[cfg(feature = "write")]
 pub use write_plan::{formats_supporting, supported_features, supports, MemberCoding, PlanShape};
@@ -164,7 +209,8 @@ pub struct ArchiveReadOptions<'a> {
     /// returned on refusal. Existing end-record and tolerant-tail handling stays.
     pub max_header_bytes: Option<u64>,
     /// Optional RAR 5 whole-member buffered decode limit, including logical
-    /// members split across volumes. This does not bound decoder dictionaries.
+    /// members split across volumes; 16 MiB when unset. This does not bound
+    /// decoder dictionaries.
     ///
     /// Compressed members above this limit use the streaming path, which holds
     /// each filtered block in the reader workspace until it is complete and then
@@ -191,6 +237,23 @@ pub struct ArchiveReadOptions<'a> {
     /// codec calls are outside its scope. Earlier members may already be emitted
     /// when a later member exceeds the limit; its output callback is not opened.
     pub rar50_dictionary_size_limit: Option<u64>,
+    /// The most pool threads that decode one streamed RAR5/7 member's blocks
+    /// ahead of its output; zero decodes on the calling thread alone. Unset
+    /// uses one fewer than the pool's threads, at most eight.
+    ///
+    /// Output, errors and the point where a damaged member stops are the same
+    /// at every setting. Each worker holds one batch of blocks, about 256 KiB
+    /// packed (a single larger block is at most 16 MiB), and up to 8 MiB of
+    /// decoded operations; about 32 MiB of packed input is read ahead at most.
+    /// Members at or below `rar50_buffered_decode_limit`, readers with
+    /// `max_reader_workspace_bytes` and calls made from inside the thread pool
+    /// decode serially. Needs the `parallel` feature.
+    pub rar50_decode_workers: Option<usize>,
+    /// Caps one extraction or test's members decoded side by side, and a large
+    /// RAR5/7 member's block decoders (see `rar50_decode_workers`). 0 or 1 keeps
+    /// the whole call on the calling thread. Unset follows the thread pool's
+    /// size. Needs the `parallel` feature.
+    pub threads: Option<usize>,
     /// Inclusive logical member output ceiling for every archive family, independent of RAM usage.
     /// None preserves defaults; zero permits empty output. Apply to extraction,
     /// not parsing. Known oversized members and unsupported unknown-size members
@@ -219,6 +282,20 @@ pub struct ArchiveReadOptions<'a> {
     /// recovery helpers keep defaults. Each extraction starts a new budget.
     /// Options-aware comment decoding starts a separate single-comment budget.
     pub max_total_output_bytes: Option<u64>,
+    /// Bytes a controlled extraction may decode only to throw away, so it can
+    /// skip a member of a solid archive. None, the default, refuses such a
+    /// skip with [`Error::CannotSkipSolidMember`].
+    ///
+    /// With a budget, a solid member the selector skips is decoded into a sink:
+    /// later members need its history. It must still be readable (a password,
+    /// for one that is encrypted), and a failure decoding it is as fatal as
+    /// for any solid member. Its bytes charge this budget, cumulatively across
+    /// the extraction, instead of [`Self::max_member_output_bytes`] and
+    /// [`Self::max_total_output_bytes`]. A member whose declared size, or whose
+    /// decoded output, would exceed what is left stops the extraction with
+    /// [`Error::SolidSkipBudgetExceeded`]. Memory is that of extracting to a
+    /// sink; bound the time with [`Self::cancellation`].
+    pub solid_skip_budget: Option<u64>,
     /// Aggregate capacity ceiling for reader-owned payload workspace in one
     /// extraction or options-aware comment call, across all members and volumes.
     /// Includes decoder/model state, packed and cipher staging, filter scratch,
@@ -234,6 +311,36 @@ pub struct ArchiveReadOptions<'a> {
     /// Whether to automatically repair damaged sectors/shards using recovery records
     /// during parsing or extraction, without rewriting the archive file.
     pub auto_repair: bool,
+    /// Run RAR 2.9-4.x filter programs other than the six standard ones
+    /// (E8, E8E9, Itanium, Delta, RGB and Audio). Off by default.
+    ///
+    /// The standard filters always run, as native code. Any other program is
+    /// arbitrary RARVM bytecode from the archive. It runs in a sandbox with no
+    /// I/O. One run may execute up to 25 million instructions. All the runs in
+    /// a member may execute 512 for each byte they filter plus about a
+    /// million, and all those in one extraction 512 a byte plus about four
+    /// million. A run that would go past either fails its member as invalid
+    /// data; under [`Self::salvage`] it is skipped instead, leaving its bytes
+    /// unfiltered, and the member is reported once it has decoded. Even so, an
+    /// untrusted archive can cost far more CPU time than one using only the
+    /// standard filters. When this is off, a member that defines such a
+    /// program fails with [`Error::Rar3VmProgramRefused`], whose
+    /// [`ErrorKind`] is `UnsupportedFeature`. Current WinRAR and unrar do not
+    /// run these programs either; WinRAR 3.x did. Enable this for trusted
+    /// archives that need them. Parsing does not retain it.
+    pub allow_rar3_vm_programs: bool,
+    /// Fail a member whose stream ends before its declared size with
+    /// [`Error::MemberEndedEarly`], even when the bytes it produced match its
+    /// checksum. Off by default: such a member passes, since its data is whole
+    /// and only the declared size is wrong. Either way the next member of a
+    /// solid archive continues from where the stream ended. `rars test` turns
+    /// this on to report such members.
+    pub strict_member_sizes: bool,
+    /// Read a damaged archive for what it still holds. Off by default; see
+    /// [`Self::with_salvage`].
+    pub salvage: bool,
+    /// Set by [`Self::with_member_error_handler`].
+    pub(crate) member_errors: Option<extraction_control::MemberErrorHandler<'a>>,
 }
 
 impl<'a> ArchiveReadOptions<'a> {
@@ -303,9 +410,28 @@ impl<'a> ArchiveReadOptions<'a> {
         self
     }
 
+    /// Lets a controlled extraction skip solid members by decoding and
+    /// discarding up to `bytes` of them; see [`Self::solid_skip_budget`].
+    pub fn with_solid_skip_budget(mut self, bytes: u64) -> Self {
+        self.solid_skip_budget = Some(bytes);
+        self
+    }
+
     /// Sets the RAR5/7 declared dictionary-size ceiling for member extraction.
     pub fn with_rar50_dictionary_size_limit(mut self, limit: u64) -> Self {
         self.rar50_dictionary_size_limit = Some(limit);
+        self
+    }
+
+    /// Caps the threads decoding one RAR5/7 member's blocks; zero is serial.
+    pub fn with_rar50_decode_workers(mut self, workers: usize) -> Self {
+        self.rar50_decode_workers = Some(workers);
+        self
+    }
+
+    /// Caps one extraction or test's parallelism; 0 or 1 keeps it on the calling thread.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads);
         self
     }
 
@@ -320,10 +446,124 @@ impl<'a> ArchiveReadOptions<'a> {
         self.rar50_scratch = Some(scratch);
         self
     }
-
     /// Enables or disables transparent in-memory recovery record repair.
     pub fn with_auto_repair(mut self, enabled: bool) -> Self {
         self.auto_repair = enabled;
+        self
+    }
+
+    /// Reads past damaged members instead of stopping at the first one.
+    ///
+    /// When a test or extraction fails on a member, `handler` is called with
+    /// the member and the error, on the calling thread and in archive order,
+    /// before any later member is opened. [`ExtractionErrorAction::Continue`]
+    /// carries on with the next member and `Abort` returns the error. The
+    /// call then succeeds once it has been through every member, so the
+    /// handler is the only record of which ones failed. The failed member's
+    /// writer may already hold some of its bytes.
+    ///
+    /// In a solid archive the members after a failed one need its output.
+    /// They are still decoded, from the decoder state the failed member left,
+    /// as unrar does, and may fail too. A non-solid member's output, dictionary,
+    /// buffered-decode, scratch, filter-memory or reader-workspace limit is
+    /// offered to the handler. Cancellation, operation-wide or unknown limits
+    /// and every solid-member limit still stop the call. So does a member split
+    /// across volumes, except when the volume holding the member's end can
+    /// still be read: its remaining volumes are read past, and the handler can
+    /// carry on to the members after it.
+    ///
+    /// Parsing with a handler also reads an archive whose file is cut short
+    /// inside a member's data or file header, up to that member, and records
+    /// the cut in [`Archive::truncation`] as [`TruncatedBlock::Member`]
+    /// where it would otherwise fail with [`Error::TooShort`].
+    pub fn with_member_error_handler<F>(mut self, handler: &'a F) -> Self
+    where
+        F: Fn(&ArchiveMember, &Error) -> Result<ExtractionErrorAction> + Sync,
+    {
+        self.member_errors = Some(extraction_control::MemberErrorHandler(handler));
+        self
+    }
+
+    /// Whether a member error handler or salvage is set, so parsing reads up
+    /// to a cut member.
+    pub(crate) fn salvages(&self) -> bool {
+        self.member_errors.is_some() || self.salvage
+    }
+
+    /// Allows RAR 2.9-4.x filter programs other than the six standard ones to
+    /// run. See [`ArchiveReadOptions::allow_rar3_vm_programs`].
+    pub fn with_rar3_vm_programs(mut self, allow: bool) -> Self {
+        self.allow_rar3_vm_programs = allow;
+        self
+    }
+
+    /// Fails members whose stream ends before their declared size. See
+    /// [`ArchiveReadOptions::strict_member_sizes`].
+    pub fn with_strict_member_sizes(mut self, strict: bool) -> Self {
+        self.strict_member_sizes = strict;
+        self
+    }
+
+    /// Reads a damaged archive for what it still holds, rather than refusing
+    /// what fails a check. Off by default.
+    ///
+    /// Pass the same options to parsing and to the test or extraction call.
+    /// Parsing then reads past header damage and records it in
+    /// [`Archive::header_damage`]:
+    ///
+    /// - a header whose checksum fails is read as it is stored, if it still
+    ///   parses ([`HeaderDamageKind::Checksum`]);
+    /// - a malformed optional record, such as a RAR 5 redirection or hash
+    ///   record, is dropped and the rest of its header kept
+    ///   ([`HeaderDamageKind::DroppedRecord`]);
+    /// - a plaintext block header that doesn't parse, or a damaged one that
+    ///   sends the walk astray, is resynced past: the walk scans on for the
+    ///   next header whose checksum and fields check out, and carries on there
+    ///   ([`HeaderDamageKind::Resynced`]). With nothing to resync to, the walk
+    ///   ends there ([`HeaderDamageKind::Unreadable`]). A RAR 5 main header
+    ///   that doesn't parse is resynced past as well, and the archive read as
+    ///   a plain one;
+    /// - when members were lost that way, a RAR 5 member whose header is in
+    ///   the quick-open block is read from that copy
+    ///   ([`HeaderDamageKind::QuickOpenCopy`]). The copies are never read
+    ///   otherwise.
+    ///
+    /// Testing and extraction deliver each member's bytes even when it fails:
+    ///
+    /// - a member whose checksum fails is written whole, then its error is
+    ///   reported;
+    /// - a member that fails partway through gets every byte decoded before
+    ///   the failure, then the error;
+    /// - a member the file ends partway through, unless it is split across
+    ///   volumes, is listed, and gets what decodes from the bytes there are,
+    ///   then [`Error::MemberCutShort`]; [`Archive::truncation`] names it;
+    /// - a member split across volumes, one of which is missing or refused,
+    ///   gets what decodes from the volumes before it, then that volume's
+    ///   error;
+    /// - a member whose stream decodes past its declared size gets its
+    ///   declared bytes, and [`Error::MemberRanPastDeclaredSize`]. The rest
+    ///   of the stream is decoded into the window only, so that a solid
+    ///   successor starts where the stream ends. For RAR 5 that run-on stops
+    ///   at [`Self::max_member_output_bytes`] in all, if it is set; bound the
+    ///   time with [`Self::cancellation`] otherwise;
+    /// - a solid member after members of its stream were lost to header
+    ///   damage gets what decodes without their history, then
+    ///   [`Error::SolidHistoryLost`], even if it passed its checksum.
+    ///
+    /// The error goes where it always does: to the
+    /// [`Self::with_member_error_handler`] handler, which can carry on to the
+    /// next member, or else it ends the call. So a member is complete and
+    /// verified when its output was opened and the handler was not called for
+    /// it, and salvaged when the handler was called after its output was
+    /// opened. A member that fails before any of it is decoded, such as one
+    /// needing a password or above a limit, gets no bytes, as before.
+    ///
+    /// Bytes past the point of damage are whatever the decoder made of the
+    /// damaged stream; only the bytes before it are the member's own. Test
+    /// and extraction run members one at a time on the calling thread under
+    /// this option, so the bytes a failed member gets don't depend on timing.
+    pub fn with_salvage(mut self, salvage: bool) -> Self {
+        self.salvage = salvage;
         self
     }
 }
@@ -348,35 +588,31 @@ pub struct ExtractedEntryMeta {
     pub name_is_unicode: bool,
     /// Raw entry name bytes as stored by the archive family.
     pub name: Vec<u8>,
-    /// Stored modification time: DOS/FAT for legacy RAR, Unix seconds for RAR5.
-    /// `None` means absent; `Some(0)` is a valid RAR5 Unix epoch timestamp.
-    pub file_time: Option<u32>,
+    /// Modification time in Unix time, with any odd second or fraction the
+    /// archive keeps. `None` when the entry has no usable time.
+    pub modified: Option<Timestamp>,
     /// File attributes widened to a common integer type, exactly as stored.
     pub file_attr: u64,
     /// How to read `file_attr`, from the host OS the entry records.
     pub attr_source: AttrSource,
-    /// Detail `file_time` is too coarse to hold, when the archive carries it.
-    pub mtime_refinement: Option<TimeRefinement>,
     /// Whether the entry is a directory.
     pub is_directory: bool,
 }
 
 impl ExtractedEntryMeta {
     /// Creates common metadata for extraction callbacks.
-    /// Pass `None` for an absent timestamp; a numeric value means it is present.
     pub fn new(
         name: Vec<u8>,
-        file_time: impl Into<Option<u32>>,
+        modified: Option<Timestamp>,
         file_attr: u64,
         is_directory: bool,
     ) -> Self {
         Self {
             name_is_unicode: false,
             name,
-            file_time: file_time.into(),
+            modified,
             file_attr,
             attr_source: AttrSource::Unknown,
-            mtime_refinement: None,
             is_directory,
         }
     }
@@ -385,13 +621,6 @@ impl ExtractedEntryMeta {
     #[must_use]
     pub fn with_attr_source(mut self, attr_source: AttrSource) -> Self {
         self.attr_source = attr_source;
-        self
-    }
-
-    /// Records detail `file_time` is too coarse to hold.
-    #[must_use]
-    pub fn with_mtime_refinement(mut self, refinement: Option<TimeRefinement>) -> Self {
-        self.mtime_refinement = refinement;
         self
     }
 
@@ -419,6 +648,30 @@ pub struct ArchiveMember {
 }
 
 impl ArchiveMember {
+    /// The member's times in Unix time, from whichever records its format
+    /// keeps. Legacy DOS fields use the established local-zone policy.
+    pub fn times(&self) -> crate::Result<crate::FileTimes> {
+        let mut times = self
+            .time_record()?
+            .map(crate::file_times::TimeRecord::times)
+            .unwrap_or_default();
+        if times.modified.is_none() {
+            times.modified = self.meta.modification_time();
+        }
+        Ok(times)
+    }
+
+    /// The times as RAR5 records them: legacy extended times are converted.
+    pub(crate) fn time_record(&self) -> crate::Result<Option<crate::file_times::TimeRecord>> {
+        match &self.detail {
+            crate::ArchiveMemberDetail::Rar50Plus { file_times, .. } => Ok(*file_times),
+            crate::ArchiveMemberDetail::Rar15To40 { extended_times, .. } => {
+                crate::file_times::TimeRecord::legacy(extended_times, self.meta.file_time)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Whether this member declares a dependency on preceding decoded history.
     /// RAR 1.3 has no member-level solid flag; consult its archive main header.
     pub fn is_solid(&self) -> bool {
@@ -444,7 +697,9 @@ impl ArchiveMember {
     pub fn name_is_unicode(&self) -> bool {
         match &self.detail {
             ArchiveMemberDetail::Rar13 { .. } => false,
-            ArchiveMemberDetail::Rar15To40 { unicode_name, .. } => unicode_name.is_some(),
+            ArchiveMemberDetail::Rar15To40 { unicode_name, .. } => unicode_name
+                .as_deref()
+                .is_some_and(rar15_40::unicode_field_decodes),
             _ => true,
         }
     }
@@ -467,12 +722,13 @@ pub struct ArchiveMemberMeta {
     /// This is `None` for RAR5 members whose header marks the size unknown;
     /// `unpacked_size` retains the format-level value for compatibility.
     pub expected_unpacked_size: Option<u64>,
-    /// DOS local wall-clock fields for RAR 1.3-4.x, or Unix seconds for RAR5.
-    /// RAR5 includes the extended modification-time fallback; `None` is distinct
-    /// from an explicitly stored Unix epoch (`Some(0)`).
-    pub file_time: Option<u32>,
+    /// The stored modification time: DOS local wall-clock fields for RAR
+    /// 1.3-4.x, Unix seconds for RAR5, including the extended modification-time
+    /// fallback. Read it through [`Self::modification_time`] or
+    /// [`Self::stored_modification_time`].
+    pub(crate) file_time: Option<u32>,
     /// Odd-second and subsecond detail, kept separate from the raw time field.
-    pub mtime_refinement: Option<TimeRefinement>,
+    pub(crate) mtime_refinement: Option<TimeRefinement>,
     /// File attributes widened to a common integer type.
     pub file_attr: u64,
     /// Host OS discriminator when present in the archive format.
@@ -503,16 +759,10 @@ impl ArchiveMemberMeta {
             .map(|raw| StoredTimestamp::from_family(self.family, raw))
     }
 
-    /// Modification time as an instant. Legacy DOS values use the same local
+    /// Modification time in Unix time. Legacy DOS values use the same local
     /// zone and refinement policy as CLI extraction; RAR5 values are absolute.
-    pub fn modification_time(&self) -> Option<std::time::SystemTime> {
-        let raw = self.file_time?;
-        if self.family == ArchiveFamily::Rar50Plus {
-            let nanos = self.mtime_refinement.map_or(0, |detail| detail.nanoseconds);
-            return std::time::UNIX_EPOCH
-                .checked_add(std::time::Duration::new(u64::from(raw), nanos));
-        }
-        timestamp::extracted_system_time(self.family, Some(raw), self.mtime_refinement)
+    pub fn modification_time(&self) -> Option<Timestamp> {
+        timestamp::stored_to_unix(self.family, self.file_time, self.mtime_refinement)
     }
 
     /// How to interpret this member's attributes, using the archive family's
@@ -602,7 +852,7 @@ pub enum ArchiveMemberDetail {
         /// RAR5 UOWNER metadata, when present.
         owner: Option<rar50::UnixOwner>,
         /// Complete supported RAR5 high-precision file times.
-        file_times: Option<FileTimes>,
+        file_times: Option<file_times::TimeRecord>,
         /// RAR5 creation time, when present.
         ctime: Option<UnixTimestamp>,
         /// RAR5 access time, when present.
@@ -682,6 +932,108 @@ impl Archive {
         }
     }
 
+    /// Where the file ends early, when it is cut short after its last whole
+    /// member, such as inside the recovery record. The members before the cut
+    /// still test and extract. For RAR 1.3, which has no blocks after its
+    /// members, only a cut member is recorded, and only when parsing with a
+    /// member error handler.
+    pub fn truncation(&self) -> Option<&Truncation> {
+        match self {
+            Self::Rar13(archive) => archive.truncation(),
+            Self::Rar15To40(archive) => archive.truncation(),
+            Self::Rar50Plus(archive) => archive.truncation(),
+        }
+    }
+
+    /// The header damage that parsing with
+    /// [`ArchiveReadOptions::with_salvage`] read past, in file order. Empty
+    /// for an archive whose headers are whole, and always without salvage,
+    /// which fails on such damage instead.
+    pub fn header_damage(&self) -> &[HeaderDamage] {
+        match self {
+            Self::Rar13(_) => &[],
+            Self::Rar15To40(archive) => archive.header_damage(),
+            Self::Rar50Plus(archive) => archive.header_damage(),
+        }
+    }
+
+    /// The malformed optional blocks the reader passed over, in file order.
+    /// Only RAR 1.5 to 4.x archives have any: old authenticity, recovery and
+    /// signature blocks, which no member needs.
+    pub fn skipped_blocks(&self) -> &[rar15_40::SkippedBlock] {
+        match self {
+            Self::Rar15To40(archive) => archive.skipped_blocks(),
+            Self::Rar13(_) | Self::Rar50Plus(_) => &[],
+        }
+    }
+
+    /// Whether this archive is one volume of a set.
+    pub fn is_volume(&self) -> bool {
+        match self {
+            Self::Rar13(archive) => archive.main.is_volume(),
+            Self::Rar15To40(archive) => archive.main.is_volume(),
+            Self::Rar50Plus(archive) => archive.main.is_volume(),
+        }
+    }
+
+    /// This volume's place in its set, counting the first as 0, as the headers
+    /// store it; None when they don't record it.
+    pub fn volume_index(&self) -> Option<u64> {
+        if !self.is_volume() {
+            return Some(0);
+        }
+        match self {
+            Self::Rar13(_) => None,
+            // WinRAR 3.00 marks every part-named volume first, so a continued member overrules the flag.
+            Self::Rar15To40(archive) => archive.end_volume_number().map(u64::from).or_else(|| {
+                (archive.main.is_first_volume() && !self.first_member_continues()).then_some(0)
+            }),
+            Self::Rar50Plus(archive) => Some(archive.main.volume_number.unwrap_or(0)),
+        }
+    }
+
+    /// Whether this volume starts its set, or None when its headers can't tell.
+    pub fn is_first_volume(&self) -> Option<bool> {
+        match self.volume_index() {
+            Some(index) => Some(index == 0),
+            None => self.first_member_continues().then_some(false),
+        }
+    }
+
+    /// Read from the headers, since an obfuscated file name no longer says.
+    pub fn volume_naming(&self) -> volume_name::VolumeNaming {
+        match self {
+            Self::Rar15To40(archive) if archive.main.uses_new_numbering() => {
+                volume_name::VolumeNaming::Part
+            }
+            Self::Rar50Plus(_) => volume_name::VolumeNaming::Part,
+            Self::Rar13(_) | Self::Rar15To40(_) => volume_name::VolumeNaming::Old,
+        }
+    }
+
+    fn first_member_continues(&self) -> bool {
+        self.member_refs()
+            .next()
+            .is_some_and(|member| member.is_split_before())
+    }
+
+    /// Volume `index` of the set this first volume begins, named as RAR names it beside `first_path`.
+    pub fn volume_path(&self, first_path: &Path, index: usize) -> Option<std::path::PathBuf> {
+        let part_names = match self {
+            Self::Rar13(_) => false,
+            // Only RAR 3.0 and later mark the first volume, and only they name volumes by part.
+            Self::Rar15To40(archive) => {
+                archive.main.uses_new_numbering() && archive.main.is_first_volume()
+            }
+            Self::Rar50Plus(_) => true,
+        };
+        if index == 0 || !part_names {
+            return volume_name::old_style(first_path, index);
+        }
+        let width = volume_name::part_width(first_path).unwrap_or(2);
+        volume_name::part_style(first_path, index, width)
+    }
+
     /// Returns the byte offset where the RAR archive begins after any SFX stub.
     pub fn sfx_offset(&self) -> usize {
         match self {
@@ -749,6 +1101,7 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
         match self {
             Self::Rar13(archive) => {
@@ -786,6 +1139,118 @@ impl Archive {
         }
     }
 
+    /// Extracts the volume set this first volume begins, pulling each later
+    /// volume from `volumes` only when extraction reaches it.
+    ///
+    /// `volumes` yields the second volume onwards, in order, and is advanced
+    /// once per volume. It may block until that volume is complete. Running out
+    /// is an error while the set still needs a volume. It is not advanced past
+    /// a volume marked as the last; RAR 1.3 to 2.0 volumes carry no such mark,
+    /// so it is advanced once more there and must end rather than wait.
+    /// Volumes are read front to back: once volume N+1 is pulled, nothing reads
+    /// volume N again, except to name a damaged volume after a member has
+    /// already failed. The exception is a RAR 5 member whose earlier parts do not
+    /// record its size; its later volumes are pulled before it is decoded.
+    /// It may be advanced from a worker thread, and cancellation cannot
+    /// interrupt it while it blocks.
+    ///
+    /// A split member's writer opens at its first part, so a later volume that
+    /// turns out wrong leaves partial output, as with [`Self::extract_to`].
+    pub fn extract_with_volumes<V, F>(
+        &self,
+        volumes: V,
+        options: ArchiveReadOptions<'_>,
+        mut open: F,
+    ) -> Result<()>
+    where
+        V: IntoIterator<Item = Result<Archive>>,
+        V::IntoIter: Send,
+        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    {
+        self.extract_arriving(volumes, options, &mut open, None)
+    }
+
+    pub(crate) fn extract_arriving<V>(
+        &self,
+        volumes: V,
+        options: ArchiveReadOptions<'_>,
+        open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+        mut link: Option<&mut extraction_links::ArchiveLink<'_>>,
+    ) -> Result<()>
+    where
+        V: IntoIterator<Item = Result<Archive>>,
+        V::IntoIter: Send,
+    {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
+        let mut volumes = volumes.into_iter();
+        options.check_cancelled()?;
+        match self {
+            Self::Rar13(first) => {
+                let mut set = with_later_volumes(first, &mut volumes, |volume| match volume {
+                    Self::Rar13(volume) => Some(volume),
+                    _ => None,
+                });
+                let mut feed = volume_extract::VolumeFeed::arriving(&mut set, options);
+                rar13::extract_from_feed(&mut feed, options, |meta| open(&rar13_meta(meta)))
+                    .map_err(|error| error.in_member_volume(feed.current_index()))
+            }
+            Self::Rar15To40(first) => {
+                let mut set = with_later_volumes(first, &mut volumes, |volume| match volume {
+                    Self::Rar15To40(volume) => Some(volume),
+                    _ => None,
+                });
+                let mut feed = volume_extract::VolumeFeed::arriving(&mut set, options);
+                let mut legacy = link.map(|link| {
+                    move |meta: &rar15_40::ExtractedEntryMeta, target: &[u8]| {
+                        link(
+                            &rar15_40_meta(meta),
+                            ExtractedLink::Symlink {
+                                target,
+                                directory: false,
+                            },
+                        )
+                    }
+                });
+                rar15_40::extract_from_feed(
+                    &mut feed,
+                    options,
+                    |meta| open(&rar15_40_meta(meta)),
+                    legacy
+                        .as_mut()
+                        .map(|link| link as &mut extraction_links::LegacyLink<'_>),
+                )
+                .map_err(|error| error.in_member_volume(feed.current_index()))
+            }
+            Self::Rar50Plus(first) => {
+                let mut order = volume_order::VolumeOrder::after(self);
+                let mut checked = volumes.by_ref().enumerate().map(|(index, volume)| {
+                    let volume = volume?;
+                    order.next(&volume).map_err(|error| Error::InVolume {
+                        index: index + 1,
+                        source: Box::new(error),
+                    })?;
+                    Ok(volume)
+                });
+                let mut set = with_later_volumes(first, &mut checked, |volume| match volume {
+                    Self::Rar50Plus(volume) => Some(volume),
+                    _ => None,
+                });
+                let mut feed = volume_extract::VolumeFeed::arriving(&mut set, options);
+                let emit = link.is_some();
+                rar50::extract_from_feed(
+                    &mut feed,
+                    options,
+                    &mut |meta| open(&rar50_meta(meta)),
+                    &mut |meta, redirection| match link.as_mut() {
+                        Some(link) => extraction_links::emit_rar50_link(meta, redirection, link),
+                        None => Ok(()),
+                    },
+                    rar50::Redirections::emit(emit),
+                )
+                .map_err(|error| error.in_member_volume(feed.current_index()))
+            }
+        }
+    }
     /// Visits members in archive order, choosing whether to extract, skip or stop.
     ///
     /// The callback receives full metadata before payload limits, dictionary
@@ -801,10 +1266,13 @@ impl Archive {
     /// `Stop` returns [`ExtractionOutcome::Stopped`], distinct from reaching the end.
     /// Cancellation takes precedence over a successful callback decision.
     ///
-    /// Skipping file data is conservatively refused in any solid archive with
-    /// [`Error::CannotSkipSolidMember`]. To discard solid output while retaining
-    /// history, return `Extract(Box::new(std::io::sink()))`; this still decodes,
-    /// verifies, requires passwords and counts against output quotas.
+    /// Skipping file data in a solid archive is refused with
+    /// [`Error::CannotSkipSolidMember`] unless
+    /// [`ArchiveReadOptions::solid_skip_budget`] is set, in which case the
+    /// member is decoded and discarded, charging that budget instead of the
+    /// output quotas. Returning `Extract(Box::new(std::io::sink()))` also
+    /// discards solid output while retaining history, but counts against output
+    /// quotas.
     /// Directories can be skipped. RAR5 redirections can be skipped or stop the
     /// scan but cannot be extracted through this writer-only callback.
     /// This sequential API handles a single physical archive; extracting split
@@ -831,6 +1299,7 @@ impl Archive {
     where
         F: FnMut(&ArchiveMember) -> Result<ExtractionDecision>,
     {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         match self {
             Self::Rar13(archive) => archive.extract_controlled(options, &mut decide, None),
             Self::Rar15To40(archive) => archive.extract_controlled(options, &mut decide, None),
@@ -857,6 +1326,7 @@ impl Archive {
         F: FnMut(&ArchiveMember) -> Result<ExtractionDecision>,
         E: FnMut(&ArchiveMember, &Error) -> Result<ExtractionErrorAction>,
     {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         match self {
             Self::Rar13(archive) => {
                 archive.extract_controlled(options, &mut decide, Some(&mut on_error))
@@ -896,6 +1366,7 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
         let archive = if options.auto_repair && !self.is_overlaid() && self.has_recovery_record() {
             self.auto_repaired(options)?
@@ -938,6 +1409,7 @@ impl Archive {
         name: &[u8],
         options: ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
         let index = self
             .member_refs()
@@ -973,6 +1445,7 @@ impl Archive {
         index: usize,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Option<Vec<u8>>> {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
         let Some(member) = self.member_refs().nth(index) else {
             return Ok(None);
@@ -1020,13 +1493,17 @@ impl Archive {
     /// Verify all member payloads with cancellation and extraction resource policies.
     /// Discarding output does not exempt it from member or total output limits.
     /// Parsing-only limits are not reapplied; comments and recovery are outside
-    /// this payload test. Each call starts fresh output budgets.
+    /// this payload test ([`Self::test_comment_with_options`] checks the archive
+    /// comment). Each call starts fresh output budgets.
     pub fn test_with_options(&self, options: ArchiveReadOptions<'_>) -> Result<()> {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         self.test_with_options_and_callback(options, |_| Ok(()))
     }
 
     /// Verifies payloads and reports regular entries and directories once, in
-    /// archive order. Redirections are skipped, as in ordinary extraction.
+    /// archive order. Redirections are skipped, as in ordinary extraction,
+    /// except that a RAR 5 redirection carrying a data area has that data
+    /// checked, and is reported like a regular entry.
     ///
     /// Callbacks do not receive payload bytes. A callback can precede that
     /// member's verification; earlier callbacks can have run when the call fails.
@@ -1045,9 +1522,16 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<()>,
     {
+        let _cap = crate::parallel::ThreadCap::set(options.threads);
         options.check_cancelled()?;
-        if let Self::Rar50Plus(archive) = self {
-            return archive.test_to(options, |meta| tested(&rar50_meta(meta)));
+        match self {
+            Self::Rar50Plus(archive) => {
+                return archive.test_to(options, |meta| tested(&rar50_meta(meta)));
+            }
+            Self::Rar15To40(archive) => {
+                return archive.test_to(options, |meta| tested(&rar15_40_meta(meta)));
+            }
+            Self::Rar13(_) => {}
         }
         self.extract_to_parallel_buffered_with_options(options, |meta| {
             tested(meta)?;
@@ -1084,6 +1568,18 @@ impl Archive {
             Self::Rar13(archive) => archive.archive_comment_with_options(options),
             Self::Rar15To40(archive) => archive.archive_comment_with_options(options),
             Self::Rar50Plus(archive) => archive.archive_comment_with_options(options),
+        }
+    }
+
+    /// Decodes the archive comment, if there is one, and checks it as far as
+    /// the format allows, as [`Self::test_with_options`] does for members.
+    /// [`Self::comment_with_options`] already checks RAR 1.5-4 comments; this
+    /// also checks a RAR 5 comment's checksum, which it skips. A RAR 1.3
+    /// comment has no checksum, so only its decoding is checked.
+    pub fn test_comment_with_options(&self, options: ArchiveReadOptions<'_>) -> Result<()> {
+        match self {
+            Self::Rar50Plus(archive) => archive.test_archive_comment_with_options(options),
+            _ => self.comment_with_options(options).map(drop),
         }
     }
 
@@ -1146,9 +1642,7 @@ impl Archive {
         }
         match self {
             Self::Rar15To40(archive) => {
-                let repaired = archive.repair_protect_head_with_report()?;
-                writer.write_all(&repaired.data)?;
-                Ok(repaired.report)
+                archive.repair_protect_head_to_with_options(writer, ArchiveReadOptions::new())
             }
             Self::Rar50Plus(archive) => archive.repair_recovery_to_with_report(writer, password),
             Self::Rar13(_) => Err(Error::UnsupportedFamilyFeature {
@@ -1226,6 +1720,57 @@ impl Archive {
         }
     }
 
+    /// Repairs into `path`, published as [`RecoveryRepairResult::write_to_path`]
+    /// publishes: written beside it, synced if it replaces an existing file,
+    /// and renamed over it only once the repair succeeds and a final
+    /// cancellation check passes. The destination
+    /// is untouched on failure. Only password and cancellation apply from the
+    /// read options.
+    ///
+    /// The repair streams through, so an archive opened from a path or reader
+    /// is held neither whole nor as its repaired copy. A RAR 5 archive that
+    /// ends at its recovery record, whose end-of-archive header has to be
+    /// framed from the repaired bytes, is still read whole.
+    pub fn repair_recovery_to_path_with_options(
+        &self,
+        path: &Path,
+        options: ArchiveReadOptions<'_>,
+    ) -> Result<RecoveryRepairReport> {
+        #[cfg(not(feature = "recovery"))]
+        {
+            let _ = (self, path, options);
+            Err(Error::FeatureDisabled {
+                feature: "recovery",
+            })
+        }
+        #[cfg(feature = "recovery")]
+        {
+            options.check_cancelled()?;
+            if let Self::Rar13(_) = self {
+                return Err(Error::UnsupportedFamilyFeature {
+                    family: ArchiveFamily::Rar13,
+                    feature: "recovery repair for RAR 1.3/1.4 archives",
+                });
+            }
+            let control = crate::read_control::ReadControl::for_options(&options);
+            let (mut pending, mut output) = crate::pending_archive::PendingArchive::create(path)?;
+            let report = match self {
+                Self::Rar50Plus(archive) => {
+                    archive.repair_recovery_to_with_options(&mut output, options)?
+                }
+                Self::Rar15To40(archive) => {
+                    archive.repair_protect_head_to_with_options(&mut output, options)?
+                }
+                Self::Rar13(_) => unreachable!("refused above"),
+            };
+            crate::publish::sync_if_replacing(&output, path)?;
+            drop(output);
+            control.check()?;
+            std::fs::rename(pending.path.as_ref().unwrap(), path)?;
+            pending.path = None;
+            Ok(report)
+        }
+    }
     /// Returns the concrete RAR 1.3/1.4 archive when this archive has that family.
     pub fn as_rar13(&self) -> Option<&rar13::Archive> {
         match self {
@@ -1397,7 +1942,8 @@ pub struct RecoveryRepairResult {
 #[cfg(feature = "recovery")]
 impl RecoveryRepairResult {
     /// Publishes repaired bytes beside the destination, replacing it only after
-    /// writing, syncing and a final cancellation check succeed. Cancellation
+    /// writing and a final cancellation check succeed. The repaired copy is
+    /// synced first when it replaces an existing file. Cancellation
     /// after the final check cannot interrupt the rename. Temporary output is
     /// removed on failure; the destination is untouched until publication.
     pub fn write_to_path(
@@ -1423,7 +1969,7 @@ impl RecoveryRepairResult {
                     .write_all(&mut output, &self.data)
                     .map_err(Error::from),
             )?;
-            output.sync_all()?;
+            crate::publish::sync_if_replacing(&output, path)?;
         }
         control.check()?;
         std::fs::rename(pending.path.as_ref().unwrap(), path)?;
@@ -1471,6 +2017,14 @@ impl ArchiveReader {
         input: Vec<u8>,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Archive> {
+        Self::read_owned_cached(input, options, Arc::default())
+    }
+
+    fn read_owned_cached(
+        input: Vec<u8>,
+        options: ArchiveReadOptions<'_>,
+        key_cache: Arc<crate::key_cache::KeyCache>,
+    ) -> Result<Archive> {
         options.check_cancelled()?;
         let signature =
             find_archive_start(&input, SFX_SCAN_LIMIT).ok_or(Error::UnsupportedSignature)?;
@@ -1479,11 +2033,11 @@ impl ArchiveReader {
                 input, options,
             )?)),
             ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_owned_with_options(input, options)?,
+                rar15_40::Archive::parse_owned_cached(input, options, key_cache)?,
             )),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_owned_with_options(input, options)?,
-            )),
+            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_owned_cached(
+                input, options, key_cache,
+            )?)),
         }
     }
 
@@ -1525,13 +2079,21 @@ impl ArchiveReader {
         reader: R,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Archive> {
+        Self::read_reader_cached(reader, options, Arc::default())
+    }
+
+    fn read_reader_cached<R: Read + std::io::Seek + Send + 'static>(
+        reader: R,
+        options: ArchiveReadOptions<'_>,
+        key_cache: Arc<crate::key_cache::KeyCache>,
+    ) -> Result<Archive> {
         options.check_cancelled()?;
         let reader = crate::source::ReaderSource::new(reader)?;
         let source = crate::source::ArchiveSource::Reader(reader.clone());
         let len = source.len()?;
         let mut cursor = reader.cursor();
         let signature = read_archive_signature(
-            &mut crate::read_control::ReadControl::new(options.cancellation).reader(&mut cursor),
+            &mut crate::read_control::ReadControl::for_options(&options).reader(&mut cursor),
             len.min(SFX_SCAN_LIMIT),
         )?;
         options.check_cancelled()?;
@@ -1544,20 +2106,28 @@ impl ArchiveReader {
                 source,
                 options,
             )?)),
-            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(rar15_40::Archive::parse_seekable(
-                cursor,
-                len as u64,
-                signature.offset,
-                source,
-                options,
-            )?)),
-            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(rar50::Archive::parse_file_backed(
-                &mut cursor,
-                len,
-                signature.offset,
-                source,
-                options,
-            )?)),
+            ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
+                rar15_40::Archive::parse_seekable_cached(
+                    cursor,
+                    len as u64,
+                    signature.offset,
+                    source,
+                    options,
+                    key_cache,
+                )?,
+            )),
+            // The legacy parsers bound headers by the source length; RAR 5
+            // bounds them by the archive's own length, past any SFX prefix.
+            ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
+                rar50::Archive::parse_file_backed_cached(
+                    &mut cursor,
+                    len.checked_sub(signature.offset).ok_or(Error::TooShort)?,
+                    signature.offset,
+                    source,
+                    options,
+                    key_cache,
+                )?,
+            )),
         }
     }
 
@@ -1579,6 +2149,14 @@ impl ArchiveReader {
         path: impl AsRef<Path>,
         options: ArchiveReadOptions<'_>,
     ) -> Result<Archive> {
+        Self::read_path_cached(path, options, Arc::default())
+    }
+
+    fn read_path_cached(
+        path: impl AsRef<Path>,
+        options: ArchiveReadOptions<'_>,
+        key_cache: Arc<crate::key_cache::KeyCache>,
+    ) -> Result<Archive> {
         options.check_cancelled()?;
         let path = path.as_ref();
         let mut file = std::fs::File::open(path)?;
@@ -1591,10 +2169,14 @@ impl ArchiveReader {
                 rar13::Archive::parse_path_with_signature_and_options(path, signature, options)?,
             )),
             ArchiveFamily::Rar15To40 => Ok(Archive::Rar15To40(
-                rar15_40::Archive::parse_path_with_signature(path, signature, options)?,
+                rar15_40::Archive::parse_path_with_signature_cached(
+                    path, signature, options, key_cache,
+                )?,
             )),
             ArchiveFamily::Rar50Plus => Ok(Archive::Rar50Plus(
-                rar50::Archive::parse_path_with_signature(path, signature, options)?,
+                rar50::Archive::parse_path_with_signature_cached(
+                    path, signature, options, key_cache,
+                )?,
             )),
         }
     }
@@ -1627,6 +2209,17 @@ fn read_archive_signature(
 #[path = "reader_signature_tests.rs"]
 mod reader_signature_tests;
 
+/// The first volume, then each later one, refused unless it is the same family.
+fn with_later_volumes<'a, A: Clone + Send + Sync>(
+    first: &'a A,
+    later: &'a mut (impl Iterator<Item = Result<Archive>> + Send),
+    family: fn(Archive) -> Option<A>,
+) -> impl Iterator<Item = Result<A>> + Send + 'a {
+    std::iter::once(Ok(first.clone())).chain(later.map(move |volume| {
+        family(volume?).ok_or(Error::InvalidHeader("mixed archive families in volume set"))
+    }))
+}
+
 fn read_options(password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
     match password {
         Some(password) => ArchiveReadOptions::with_password(password),
@@ -1649,12 +2242,32 @@ where
 pub fn extract_volumes_to_with_options<F>(
     archives: &[Archive],
     options: ArchiveReadOptions<'_>,
-    open: F,
+    mut open: F,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    extract_volumes_to_with_options_and_errors(archives, options, open, |_, err| Err(err.clone()))
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
+    options.check_cancelled()?;
+    let Some(first) = archives.first() else {
+        return Err(Error::InvalidHeader("volume set is empty"));
+    };
+    volume_order::check_set(archives)?;
+
+    match first.family() {
+        ArchiveFamily::Rar13 => {
+            let typed = rar13_volumes(archives)?;
+            rar13::extract_volumes_to_with_options(&typed, options, |meta| open(&rar13_meta(meta)))
+        }
+        ArchiveFamily::Rar15To40 => {
+            let typed = rar15_40_volumes(archives)?;
+            rar15_40::extract_volumes_to(&typed, options, |meta| open(&rar15_40_meta(meta)))
+        }
+        ArchiveFamily::Rar50Plus => {
+            let typed = rar50_volumes(archives)?;
+            rar50::extract_volumes_to(&typed, options, |meta| open(&rar50_meta(meta)))
+        }
+    }
 }
 
 /// Streams a multivolume archive set to caller-provided writers with error callback.
@@ -1682,10 +2295,12 @@ where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     E: FnMut(&ArchiveMember, &Error) -> Result<ExtractionErrorAction>,
 {
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
     let Some(first) = archives.first() else {
         return Err(Error::InvalidHeader("volume set is empty"));
     };
+    volume_order::check_set(archives)?;
 
     match first.family() {
         ArchiveFamily::Rar13 => {
@@ -1719,6 +2334,7 @@ pub fn test_volumes_with_options(
     archives: &[Archive],
     options: ArchiveReadOptions<'_>,
 ) -> Result<()> {
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
     test_volumes_with_options_and_callback(archives, options, |_| Ok(()))
 }
 
@@ -1733,11 +2349,13 @@ pub fn test_volumes_with_options_and_callback<F>(
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<()>,
 {
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
     let Some(first) = archives.first() else {
         return Err(Error::InvalidHeader("volume set is empty"));
     };
     if first.family() == ArchiveFamily::Rar50Plus {
+        volume_order::check_set(archives)?;
         let typed = rar50_volumes(archives)?;
         return rar50::test_volumes_to(&typed, options, |meta| tested(&rar50_meta(meta)));
     }
@@ -1761,6 +2379,7 @@ pub fn volume_members(archives: &[Archive]) -> Result<Vec<ArchiveMember>> {
     {
         return Err(Error::InvalidHeader("mixed archive families in volume set"));
     }
+    volume_order::check_set(archives)?;
 
     let mut members: Vec<ArchiveMember> = Vec::new();
     for archive in archives {
@@ -1804,6 +2423,7 @@ pub fn read_volume_member_at_with_options(
     index: usize,
     options: ArchiveReadOptions<'_>,
 ) -> Result<Option<Vec<u8>>> {
+    let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
     let mut output_indices = member_read::volume_output_indices(archives);
     let collected = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
@@ -1900,12 +2520,11 @@ fn rar13_meta(meta: &rar13::ExtractedEntryMeta) -> ExtractedEntryMeta {
     ExtractedEntryMeta {
         name_is_unicode: false,
         name: meta.name.clone(),
-        file_time: Some(meta.file_time),
+        // RAR 1.3/1.4 predates the extended time field.
+        modified: timestamp::stored_to_unix(ArchiveFamily::Rar13, Some(meta.file_time), None),
         file_attr: u64::from(meta.file_attr),
         // RAR 1.3/1.4 is MS-DOS only.
         attr_source: AttrSource::Dos,
-        // RAR 1.3/1.4 predates the extended time field.
-        mtime_refinement: None,
         is_directory: meta.is_directory,
     }
 }
@@ -1914,10 +2533,13 @@ fn rar15_40_meta(meta: &rar15_40::ExtractedEntryMeta) -> ExtractedEntryMeta {
     ExtractedEntryMeta {
         name_is_unicode: meta.name_is_unicode,
         name: meta.name.clone(),
-        file_time: Some(meta.file_time),
+        modified: timestamp::stored_to_unix(
+            ArchiveFamily::Rar15To40,
+            Some(meta.file_time),
+            meta.mtime_refinement,
+        ),
         file_attr: u64::from(meta.attr),
         attr_source: AttrSource::rar15_40(meta.host_os),
-        mtime_refinement: meta.mtime_refinement,
         is_directory: meta.is_directory,
     }
 }
@@ -1932,10 +2554,13 @@ pub fn rar50_meta(meta: &rar50::ExtractedEntryMeta) -> ExtractedEntryMeta {
     ExtractedEntryMeta {
         name_is_unicode: true,
         name: meta.name.clone(),
-        file_time: meta.file_time,
+        modified: timestamp::stored_to_unix(
+            ArchiveFamily::Rar50Plus,
+            meta.file_time,
+            meta.mtime_refinement,
+        ),
         file_attr: meta.attr,
         attr_source: AttrSource::rar50(meta.host_os),
-        mtime_refinement: meta.mtime_refinement,
         is_directory: meta.is_directory,
     }
 }
@@ -2145,7 +2770,7 @@ mod tests {
     struct CollectedEntry {
         name: Vec<u8>,
         data: Vec<u8>,
-        file_time: u32,
+        modified: Option<Timestamp>,
         file_attr: u64,
         is_directory: bool,
     }
@@ -2194,7 +2819,7 @@ mod tests {
         // A caller building metadata by hand gets no host, and no host means
         // no attribute is applied rather than one guessed at.
         assert_eq!(
-            ExtractedEntryMeta::new(b"x".to_vec(), 0, 0x21, false).attr_source,
+            ExtractedEntryMeta::new(b"x".to_vec(), None, 0x21, false).attr_source,
             AttrSource::Unknown
         );
     }
@@ -2204,10 +2829,9 @@ mod tests {
         let meta = ExtractedEntryMeta {
             name_is_unicode: false,
             name: vec![0xff, b'.', b't', b'x', b't'],
-            file_time: None,
+            modified: None,
             file_attr: 0,
             attr_source: AttrSource::Unknown,
-            mtime_refinement: None,
             is_directory: false,
         };
 
@@ -2239,7 +2863,7 @@ mod tests {
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
                 data: data.borrow().clone(),
-                file_time: meta.file_time.unwrap_or(0),
+                modified: meta.modified,
                 file_attr: meta.file_attr,
                 is_directory: meta.is_directory,
             })
@@ -2259,7 +2883,11 @@ mod tests {
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
                 data: data.borrow().clone(),
-                file_time: meta.file_time,
+                modified: timestamp::stored_to_unix(
+                    ArchiveFamily::Rar15To40,
+                    Some(meta.file_time),
+                    meta.mtime_refinement,
+                ),
                 file_attr: u64::from(meta.attr),
                 is_directory: meta.is_directory,
             })
@@ -2282,7 +2910,11 @@ mod tests {
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
                 data: data.borrow().clone(),
-                file_time: meta.file_time,
+                modified: timestamp::stored_to_unix(
+                    ArchiveFamily::Rar15To40,
+                    Some(meta.file_time),
+                    meta.mtime_refinement,
+                ),
                 file_attr: u64::from(meta.attr),
                 is_directory: meta.is_directory,
             })
@@ -2305,7 +2937,11 @@ mod tests {
             .map(|(meta, data)| CollectedEntry {
                 name: meta.name,
                 data: data.borrow().clone(),
-                file_time: meta.file_time.unwrap_or(0),
+                modified: timestamp::stored_to_unix(
+                    ArchiveFamily::Rar50Plus,
+                    meta.file_time,
+                    meta.mtime_refinement,
+                ),
                 file_attr: meta.attr,
                 is_directory: meta.is_directory,
             })
@@ -2329,7 +2965,11 @@ mod tests {
         Ok(CollectedEntry {
             name: meta.name,
             data,
-            file_time: meta.file_time.unwrap_or(0),
+            modified: timestamp::stored_to_unix(
+                ArchiveFamily::Rar50Plus,
+                meta.file_time,
+                meta.mtime_refinement,
+            ),
             file_attr: meta.attr,
             is_directory: meta.is_directory,
         })
@@ -2369,23 +3009,27 @@ mod tests {
         )
     }
 
+    /// Writes a set whose volumes carry about `payload` bytes of member data
+    /// each, so the tests can force many small volumes.
     fn write_rar50_volume_set(
         entries: &[rar50::ArchiveEntry],
         options: rar50::WriterOptions,
-        max_payload_per_volume: u64,
+        payload: usize,
         recovery_percent: Option<u64>,
     ) -> Vec<Vec<u8>> {
-        let mut sink = rar50::CollectedVolumes::new();
-        rar50::write_streaming_volumes_to(
-            entries,
-            options,
-            rar50::ArchiveExtras::default().with_recovery_percent(recovery_percent),
-            max_payload_per_volume,
-            &mut sink,
-            &WriterResources::default(),
-        )
-        .unwrap();
-        sink.take()
+        crate::volume_test_support::sized_for_payload(payload, |volume_size| {
+            let mut sink = rar50::CollectedVolumes::new();
+            rar50::write_streaming_volumes_to(
+                entries,
+                options,
+                rar50::ArchiveExtras::default().with_recovery_percent(recovery_percent),
+                volume_size as u64,
+                &mut sink,
+                &WriterResources::default(),
+            )?;
+            Ok::<_, Error>(sink.take())
+        })
+        .unwrap()
     }
 
     fn write_rar29_filter(
@@ -3429,7 +4073,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_writer_creates_rar29_old_style_comments() {
+    fn direct_writer_creates_rar29_comments() {
         let archive_features = FeatureSet::store_only();
         let bytes = rar15_40::write_compressed_archive_with_comment(
             &[rar15_40::FileEntry {
@@ -3447,7 +4091,7 @@ mod tests {
         .unwrap();
         let archive = ArchiveReader::read(&bytes).unwrap();
         let raw = archive.as_rar15_40().unwrap();
-        assert!(raw.main.has_archive_comment());
+        assert!(!raw.main.has_archive_comment());
         assert_eq!(
             raw.archive_comment().unwrap().as_deref(),
             Some(b"facade rar29 archive note".as_slice())
@@ -3571,19 +4215,21 @@ mod tests {
 
     #[test]
     fn direct_writer_creates_rar15_stored_volumes() {
-        let parts = rar15_40::write_stored_volumes(
-            rar15_40::StoredEntry {
-                name: b"split.bin",
-                data: b"abcdefghijklmnopqrstuvwxyz0123456789",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            },
-            rar15_options(ArchiveVersion::Rar15),
-            10,
-        )
+        let parts = crate::volume_test_support::sized_for_payload(10, |volume_size| {
+            rar15_40::write_stored_volumes(
+                rar15_40::StoredEntry {
+                    name: b"split.bin",
+                    data: b"abcdefghijklmnopqrstuvwxyz0123456789",
+                    file_time: 0,
+                    file_attr: 0x20,
+                    host_os: 3,
+                    password: None,
+                    file_comment: None,
+                },
+                rar15_options(ArchiveVersion::Rar15),
+                volume_size,
+            )
+        })
         .unwrap();
         let archives: Vec<_> = parts
             .iter()
@@ -3598,19 +4244,21 @@ mod tests {
     #[test]
     fn direct_writer_creates_rar20_compressed_volumes() {
         let data = b"facade rar20 split phrase alpha beta gamma\n".repeat(32);
-        let parts = rar15_40::write_compressed_volumes(
-            rar15_40::FileEntry {
-                name: b"split-rar20.txt",
-                data: &data,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            },
-            rar15_options(ArchiveVersion::Rar20),
-            8,
-        )
+        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
+            rar15_40::write_compressed_volumes(
+                rar15_40::FileEntry {
+                    name: b"split-rar20.txt",
+                    data: &data,
+                    file_time: 0,
+                    file_attr: 0x20,
+                    host_os: 3,
+                    password: None,
+                    file_comment: None,
+                },
+                rar15_options(ArchiveVersion::Rar20),
+                volume_size,
+            )
+        })
         .unwrap();
         let archives: Vec<_> = parts
             .iter()
@@ -3628,19 +4276,21 @@ mod tests {
     #[test]
     fn direct_writer_creates_rar29_compressed_volumes() {
         let data = b"facade rar29 split phrase alpha beta gamma\n".repeat(32);
-        let parts = rar15_40::write_compressed_volumes(
-            rar15_40::FileEntry {
-                name: b"split-rar29.txt",
-                data: &data,
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: None,
-                file_comment: None,
-            },
-            rar15_options(ArchiveVersion::Rar29),
-            8,
-        )
+        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
+            rar15_40::write_compressed_volumes(
+                rar15_40::FileEntry {
+                    name: b"split-rar29.txt",
+                    data: &data,
+                    file_time: 0,
+                    file_attr: 0x20,
+                    host_os: 3,
+                    password: None,
+                    file_comment: None,
+                },
+                rar15_options(ArchiveVersion::Rar29),
+                volume_size,
+            )
+        })
         .unwrap();
         let archives: Vec<_> = parts
             .iter()
@@ -3659,19 +4309,21 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn direct_writer_creates_rar29_encrypted_compressed_volumes() {
         let features = FeatureSet::store_only();
-        let parts = rar15_40::write_compressed_volumes(
-            rar15_40::FileEntry {
-                name: b"split-rar29-secret.txt",
-                data: b"facade rar29 encrypted split facade rar29 encrypted split\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            },
-            rar15_options_with_features(ArchiveVersion::Rar29, features),
-            8,
-        )
+        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
+            rar15_40::write_compressed_volumes(
+                rar15_40::FileEntry {
+                    name: b"split-rar29-secret.txt",
+                    data: b"facade rar29 encrypted split facade rar29 encrypted split\n",
+                    file_time: 0,
+                    file_attr: 0x20,
+                    host_os: 3,
+                    password: Some(b"password"),
+                    file_comment: None,
+                },
+                rar15_options_with_features(ArchiveVersion::Rar29, features),
+                volume_size,
+            )
+        })
         .unwrap();
         let archives: Vec<_> = parts
             .iter()
@@ -3694,19 +4346,21 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn direct_writer_creates_rar15_encrypted_compressed_volumes() {
         let features = FeatureSet::store_only();
-        let parts = rar15_40::write_compressed_volumes(
-            rar15_40::FileEntry {
-                name: b"split-secret.txt",
-                data: b"facade encrypted split facade encrypted split\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            },
-            rar15_options_with_features(ArchiveVersion::Rar15, features),
-            8,
-        )
+        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
+            rar15_40::write_compressed_volumes(
+                rar15_40::FileEntry {
+                    name: b"split-secret.txt",
+                    data: b"facade encrypted split facade encrypted split\n",
+                    file_time: 0,
+                    file_attr: 0x20,
+                    host_os: 3,
+                    password: Some(b"password"),
+                    file_comment: None,
+                },
+                rar15_options_with_features(ArchiveVersion::Rar15, features),
+                volume_size,
+            )
+        })
         .unwrap();
         let archives: Vec<_> = parts
             .iter()
@@ -3729,19 +4383,21 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn direct_writer_creates_rar30_encrypted_compressed_volumes() {
         let features = FeatureSet::store_only();
-        let parts = rar15_40::write_compressed_volumes(
-            rar15_40::FileEntry {
-                name: b"split-rar30-secret.txt",
-                data: b"facade rar30 encrypted split facade rar30 encrypted split\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            },
-            rar15_options_with_features(ArchiveVersion::Rar30, features),
-            8,
-        )
+        let parts = crate::volume_test_support::sized_for_payload(8, |volume_size| {
+            rar15_40::write_compressed_volumes(
+                rar15_40::FileEntry {
+                    name: b"split-rar30-secret.txt",
+                    data: b"facade rar30 encrypted split facade rar30 encrypted split\n",
+                    file_time: 0,
+                    file_attr: 0x20,
+                    host_os: 3,
+                    password: Some(b"password"),
+                    file_comment: None,
+                },
+                rar15_options_with_features(ArchiveVersion::Rar30, features),
+                volume_size,
+            )
+        })
         .unwrap();
         let archives: Vec<_> = parts
             .iter()
@@ -3765,18 +4421,26 @@ mod tests {
     fn direct_writer_creates_rar30_header_encrypted_compressed_volumes() {
         let mut features = FeatureSet::store_only();
         features.header_encryption = true;
-        let parts = rar15_40::write_compressed_volumes(
-            rar15_40::FileEntry {
-                name: b"split-rar30-header-secret.txt",
-                data: b"facade rar30 header encrypted split facade rar30 header encrypted split\n",
-                file_time: 0,
-                file_attr: 0x20,
-                host_os: 3,
-                password: Some(b"password"),
-                file_comment: None,
-            },
-            rar15_options_with_features(ArchiveVersion::Rar30, features),
+        let entry = rar15_40::FileEntry {
+            name: b"split-rar30-header-secret.txt",
+            data: b"facade rar30 header encrypted split facade rar30 header encrypted split\n",
+            file_time: 0,
+            file_attr: 0x20,
+            host_os: 3,
+            password: Some(b"password"),
+            file_comment: None,
+        };
+        let options = rar15_options_with_features(ArchiveVersion::Rar30, features);
+        let parts = crate::volume_test_support::sized_for_payload_probed(
             8,
+            |volume_size| {
+                let probe = rar15_40::FileEntry {
+                    data: &entry.data[..1],
+                    ..entry
+                };
+                rar15_40::write_compressed_volumes(probe, options, volume_size)
+            },
+            |volume_size| rar15_40::write_compressed_volumes(entry, options, volume_size),
         )
         .unwrap();
         assert!(matches!(
@@ -6120,5 +6784,316 @@ mod tests {
             read_volume_members_at(&archives, &[0, 0, usize::MAX], None).unwrap(),
             vec![Some(payload.clone()), Some(payload), None]
         );
+    }
+
+    #[cfg(feature = "encryption")]
+    fn rar50_fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rar50")
+            .join(name)
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn read_session_derives_each_volume_set_key_once() {
+        // WinRAR 7.12 salts a whole set once, so every volume shares one key.
+        for stem in ["encrypted_multivol", "header_encrypted_stored_multivol"] {
+            let before = derivations();
+            let mut session = crate::read_session::ReadSession::new(
+                ArchiveReadOptions::with_password(b"password"),
+            );
+            let volumes = (1..=3)
+                .map(|part| {
+                    session
+                        .read_path(rar50_fixture(&format!("{stem}.part{part}.rar")))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(derivations() - before, 1, "{stem}");
+
+            let mut extracted = 0;
+            extract_volumes_to(&volumes, Some(b"password"), |_| {
+                extracted += 1;
+                Ok(Box::new(std::io::sink()))
+            })
+            .unwrap();
+            assert!(extracted > 0, "{stem}");
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    fn derivations() -> usize {
+        crate::crypto::rar50::DERIVATIONS.with(std::cell::Cell::get)
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn extracting_a_set_parsed_without_its_password_derives_its_key_once() {
+        let mut session = crate::read_session::ReadSession::new(ArchiveReadOptions::new());
+        let volumes = (1..=4)
+            .map(|part| {
+                session
+                    .read_path(rar50_fixture(&format!(
+                        "encrypted_members_multivol.part{part}.rar"
+                    )))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let before = derivations();
+        let outputs = Rc::new(RefCell::new(Vec::new()));
+        extract_volumes_to(&volumes, Some(b"password"), |_| {
+            let output = Rc::new(RefCell::new(Vec::new()));
+            outputs.borrow_mut().push(output.clone());
+            Ok(Box::new(CollectWriter { data: output }))
+        })
+        .unwrap();
+        assert_eq!(derivations() - before, 1);
+        let crcs = outputs
+            .borrow()
+            .iter()
+            .map(|output| crc32fast::hash(&output.borrow()))
+            .collect::<Vec<_>>();
+        assert_eq!(crcs, [0x2d62b28b, 0x9ac9e626, 0xe8045ecc, 0x64c8dbc2]);
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn read_session_reports_a_wrong_password_on_every_volume() {
+        for stem in ["encrypted_multivol", "header_encrypted_stored_multivol"] {
+            let mut session =
+                crate::read_session::ReadSession::new(ArchiveReadOptions::with_password(b"wrong"));
+            for part in 1..=3 {
+                let error = session
+                    .read_path(rar50_fixture(&format!("{stem}.part{part}.rar")))
+                    .unwrap_err();
+                assert!(
+                    matches!(error.root_cause(), Error::WrongPasswordOrCorruptData),
+                    "{stem} part {part}: {error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "encryption"))]
+mod key_cache_extraction_tests {
+    use super::*;
+    use crate::read_session::ReadSession;
+    fn archive() -> Archive {
+        ArchiveReader::read_path(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/rar50/encrypted_members_multivol.part1.rar"),
+        )
+        .unwrap()
+    }
+    fn derivations() -> usize {
+        crate::crypto::rar50::DERIVATIONS.with(std::cell::Cell::get)
+    }
+    #[test]
+    fn skipping_members_does_not_derive_keys() {
+        let archive = archive();
+        let before = derivations();
+        archive
+            .extract_with_control(ArchiveReadOptions::with_password(b"password"), |_| {
+                Ok(ExtractionDecision::Skip)
+            })
+            .unwrap();
+        assert_eq!(derivations() - before, 0);
+    }
+    #[test]
+    fn stopping_before_first_member_does_not_derive_keys() {
+        let archive = archive();
+        let before = derivations();
+        archive
+            .extract_with_control(ArchiveReadOptions::with_password(b"password"), |_| {
+                Ok(ExtractionDecision::Stop)
+            })
+            .unwrap();
+        assert_eq!(derivations() - before, 0);
+    }
+    #[test]
+    fn cancelled_controlled_extraction_does_not_derive_keys() {
+        let archive = archive();
+        let token = ReadCancellation::new();
+        token.cancel();
+        let before = derivations();
+        let error = archive
+            .extract_with_control(
+                ArchiveReadOptions::with_password(b"password").with_cancellation(&token),
+                |_| panic!("cancelled operation called selector"),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+        assert_eq!(derivations() - before, 0);
+    }
+    #[cfg(feature = "write")]
+    fn independent_archive() -> Archive {
+        ArchiveReader::read_owned(independent_bytes()).unwrap()
+    }
+
+    #[cfg(feature = "write")]
+    fn independent_bytes() -> Vec<u8> {
+        let mut builder = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .password(Some(b"password".to_vec()));
+        for name in [b"first".to_vec(), b"second".to_vec()] {
+            builder
+                .add_bytes(name, b"payload".to_vec(), None, None)
+                .unwrap();
+        }
+        builder.to_bytes().unwrap()
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn selection_derives_only_the_selected_members_key() {
+        let archive = independent_archive();
+        let before = derivations();
+        archive
+            .extract_with_control(ArchiveReadOptions::with_password(b"password"), |member| {
+                Ok(if member.meta.name_bytes() == b"first" {
+                    ExtractionDecision::Extract(Box::new(std::io::sink()))
+                } else {
+                    ExtractionDecision::Skip
+                })
+            })
+            .unwrap();
+        assert_eq!(derivations() - before, 1);
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn resource_refusal_does_not_derive_keys() {
+        let archive = independent_archive();
+        let before = derivations();
+        let error = archive
+            .extract_to_with_options(
+                ArchiveReadOptions::with_password(b"password").with_max_member_output_bytes(0),
+                |_| panic!("refused member opened output"),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(derivations() - before, 0);
+    }
+
+    #[cfg(feature = "write")]
+    fn opened_with_password() -> Archive {
+        ArchiveReader::read_owned_with_options(
+            independent_bytes(),
+            ArchiveReadOptions::with_password(b"password"),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn an_archive_reuses_the_keys_it_checked_at_open() {
+        let archive = opened_with_password();
+        let before = derivations();
+        for options in [
+            ArchiveReadOptions::new().with_threads(1),
+            ArchiveReadOptions::with_password(b"password").with_threads(1),
+        ] {
+            for _ in 0..2 {
+                archive.test_with_options(options).unwrap();
+                archive
+                    .extract_to_parallel_buffered_with_options(options, |_| {
+                        Ok(Box::new(std::io::sink()))
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(derivations() - before, 0);
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_call_password_wins_over_the_open_password() {
+        let archive = opened_with_password();
+        let before = derivations();
+        for _ in 0..2 {
+            let error = archive
+                .read_member_at_with_options(0, ArchiveReadOptions::with_password(b"wrong"))
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::BadPassword);
+        }
+        assert_eq!(
+            archive
+                .read_member_at_with_options(0, ArchiveReadOptions::new())
+                .unwrap()
+                .unwrap(),
+            b"payload"
+        );
+        assert_eq!(derivations() - before, 1);
+    }
+
+    #[test]
+    fn a_session_continuing_a_volume_reuses_its_keys() {
+        let fixture = |part| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "tests/fixtures/rar50/encrypted_multivol.part{part}.rar"
+            ))
+        };
+        let options = ArchiveReadOptions::with_password(b"password");
+        let before = derivations();
+        let first = ArchiveReader::read_path_with_options(fixture(1), options).unwrap();
+        let mut session = ReadSession::continuing(&first, options);
+        let volumes = vec![
+            first.clone(),
+            session.read_path(fixture(2)).unwrap(),
+            session
+                .read_owned(std::fs::read(fixture(3)).unwrap())
+                .unwrap(),
+        ];
+        extract_volumes_to(&volumes, Some(b"password"), |_| {
+            Ok(Box::new(std::io::sink()))
+        })
+        .unwrap();
+        assert_eq!(derivations() - before, 1);
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn wrong_password_fails_before_deriving_later_members() {
+        for parallel_fallback in [false, true] {
+            let archive = independent_archive();
+            let before = derivations();
+            let options =
+                ArchiveReadOptions::with_password(b"wrong").with_max_total_output_bytes(100);
+            let error = if parallel_fallback {
+                archive.extract_to_parallel_buffered_with_options(options, |_| {
+                    Ok(Box::new(std::io::sink()))
+                })
+            } else {
+                archive.extract_to_with_options(options, |_| Ok(Box::new(std::io::sink())))
+            }
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::BadPassword);
+            assert_eq!(derivations() - before, 1);
+        }
+    }
+    #[test]
+    fn read_session_debug_does_not_expose_password_bytes() {
+        let session = ReadSession::new(ArchiveReadOptions::with_password(b"secret"));
+        assert_eq!(
+            format!("{session:?}"),
+            "ReadSession { has_password: true, .. }"
+        );
+    }
+
+    #[test]
+    fn cache_distinguishes_passwords_salts_and_kdf_counts() {
+        let cache = crate::key_cache::KeyCache::default();
+        let before = derivations();
+        let first = cache.rar50(b"password", [1; 16], 0).unwrap();
+        let other_salt = cache.rar50(b"password", [2; 16], 0).unwrap();
+        let other_count = cache.rar50(b"password", [1; 16], 1).unwrap();
+        let other_password = cache.rar50(b"other", [1; 16], 0).unwrap();
+        assert_ne!(first, other_salt);
+        assert_ne!(first, other_count);
+        assert_ne!(first, other_password);
+        assert_eq!(first, cache.rar50(b"password", [1; 16], 0).unwrap());
+        assert_eq!(other_password, cache.rar50(b"other", [1; 16], 0).unwrap());
+        assert_eq!(derivations() - before, 4);
     }
 }

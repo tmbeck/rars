@@ -1,6 +1,12 @@
-const FORMATS = Object.freeze([
+const ARCHIVE_VERSIONS = Object.freeze([
   "rar13", "rar14", "rar15", "rar20", "rar29",
   "rar30", "rar40", "rar50", "rar70",
+]);
+
+// Unknown keys are refused, so a misspelt or renamed setting can't be silently ignored.
+const WRITER_OPTIONS = Object.freeze([
+  "version", "level", "solid", "password", "encryptHeaders", "blake2sp", "comment",
+  "recoveryPercent", "maxMemoryBytes", "volumeSize",
 ]);
 
 export function createApi(runtime) {
@@ -34,7 +40,7 @@ export function createApi(runtime) {
       }
       limits.legacyNameEncoding = encoding;
     }
-    for (const key of ["maxHeaderCount", "maxHeaderBytes", "maxMemberOutputBytes", "maxTotalOutputBytes", "maxReaderWorkspaceBytes", "rar50DictionarySizeLimit", "rar50BufferedDecodeLimit"]) {
+    for (const key of ["maxHeaderCount", "maxHeaderBytes", "maxMemberOutputBytes", "maxTotalOutputBytes", "maxReaderWorkspaceBytes", "maxRar50DictionaryBytes", "maxRar50BufferedMemberBytes"]) {
       const value = options[key];
       if (value == null) continue;
       if (!(typeof value === "number" && Number.isSafeInteger(value) && value >= 0) &&
@@ -43,7 +49,28 @@ export function createApi(runtime) {
       }
       limits[key] = value;
     }
+    if (options.allowRar3VmPrograms != null) {
+      if (typeof options.allowRar3VmPrograms !== "boolean") {
+        throw new RarError("INVALID_OPTION", "allowRar3VmPrograms must be a boolean");
+      }
+      limits.allowRar3VmPrograms = options.allowRar3VmPrograms;
+    }
+    if (options.salvage != null) {
+      if (typeof options.salvage !== "boolean") {
+        throw new RarError("INVALID_OPTION", "salvage must be a boolean");
+      }
+      limits.salvage = options.salvage;
+    }
     return limits;
+  }
+
+  /** A call's `onMemberError`, checked before any work starts. */
+  function memberErrorCallback(operation) {
+    const callback = operation.onMemberError;
+    if (callback != null && typeof callback !== "function") {
+      throw new TypeError("onMemberError must be a function");
+    }
+    return callback ?? undefined;
   }
 
   function sameName(left, right) {
@@ -55,7 +82,9 @@ export function createApi(runtime) {
   class RarEntry {
     constructor(archive, metadata) {
       this._archive = archive;
-      if (metadata.modifiedAt !== undefined) metadata.modifiedAt = new Date(metadata.modifiedAt);
+      for (const key of ["mtime", "atime", "birthtime"]) {
+        if (metadata[key] !== undefined) metadata[key] = new Date(metadata[key]);
+      }
       Object.assign(this, metadata);
     }
 
@@ -65,9 +94,43 @@ export function createApi(runtime) {
         throw new RarError("ENTRY_IS_DIRECTORY", `cannot read directory entry: ${this.name}`);
       }
       const operation = operationOptions(options);
+      memberErrorCallback(operation);
       return this._archive._request("read", {
         index: this.index,
-        readOptions: readOptions(operation),
+        readOptions: this._archive._readOptions(operation),
+        password: operation.password ?? this._archive._password,
+      }, operation);
+    }
+
+    /** Extracts this entry under `directory` (Node) and returns the path written. */
+    async extract(directory, options) {
+      if (this.isDirectory) {
+        throw new RarError("ENTRY_IS_DIRECTORY", `cannot extract directory entry as a file: ${this.name}`);
+      }
+      const [written] = await this._archive.extractAll(directory, { ...options, members: [this] });
+      if (written === undefined) throw new RarError("ENTRY_NOT_FOUND", `${this.name} has no file data`);
+      return written;
+    }
+
+    /** The raw target of this link, read from the headers and never followed; Python's readlink(). */
+    async readLink(options) {
+      assertOpen(this._archive);
+      if (!this.isLink) throw new RarError("INVALID_OPTION", `${this.name} is not a link`);
+      const operation = operationOptions(options);
+      return this._archive._request("readLink", {
+        index: this.index,
+        readOptions: this._archive._readOptions(operation),
+        password: operation.password ?? this._archive._password,
+      }, operation);
+    }
+
+    /** The comment attached to this entry, or undefined; Python's member_comment(). */
+    async readComment(options) {
+      assertOpen(this._archive);
+      const operation = operationOptions(options);
+      return this._archive._request("readMemberComment", {
+        index: this.index,
+        readOptions: this._archive._readOptions(operation),
         password: operation.password ?? this._archive._password,
       }, operation);
     }
@@ -85,18 +148,33 @@ export function createApi(runtime) {
         readOptions: readOptions(operation),
         password: operation.password,
       }, operation);
-      return new RarArchive(sources, operation.password, result, operation.legacyNameEncoding);
+      // A path to a set's first volume comes back with the later volumes found beside it.
+      return new RarArchive(result.sources ?? sources, operation.password, result, readOptions(operation));
     }
 
-    constructor(sources, password, metadata, legacyNameEncoding) {
-      this._legacyNameEncoding = legacyNameEncoding;
+    constructor(sources, password, metadata, defaults) {
+      this._defaults = defaults;
+      this._legacyNameEncoding = defaults.legacyNameEncoding;
       this._sources = sources;
+      // The volume a set opened by path stopped short of, to name if it turns out missing.
+      this._volumeNotFound = metadata.volumeNotFound;
+      if (sources.every((source) => source?.kind === "path")) {
+        this.volumePaths = Object.freeze(sources.map((source) => source.path));
+      }
       this._password = password;
       this._closed = false;
       this.family = metadata.family;
       this.sfxOffset = metadata.sfxOffset;
       this.comment = metadata.comment;
       this.needsPassword = metadata.needsPassword;
+      this.isVolume = metadata.isVolume;
+      this.volumeIndex = metadata.volumeIndex;
+      this.isFirstVolume = metadata.isFirstVolume;
+      this.volumeNaming = metadata.volumeNaming;
+      // What salvage read past or left out; see ReadOptions.salvage.
+      this.truncation = metadata.truncation === undefined ? undefined : Object.freeze(metadata.truncation);
+      this.headerDamage = Object.freeze((metadata.headerDamage ?? []).map(Object.freeze));
+      this.incompleteMembers = Object.freeze((metadata.incompleteMembers ?? []).map(Object.freeze));
       this.entries = Object.freeze(metadata.entries.map(
         (entry) => Object.freeze(new RarEntry(this, entry)),
       ));
@@ -108,9 +186,48 @@ export function createApi(runtime) {
       }
     }
 
+    /**
+     * Options given to open() are defaults; a call's own fields override them one by one,
+     * except `salvage`, which is the archive's: its parsing and every call read with it.
+     */
+    _readOptions(operation) {
+      const call = readOptions(operation);
+      if (call.salvage !== undefined && call.salvage !== (this._defaults.salvage ?? false)) {
+        throw new RarError("INVALID_OPTION", "salvage is chosen when the archive is opened");
+      }
+      return { ...this._defaults, ...call };
+    }
+
     _request(operation, payload, options) {
       assertOpen(this);
-      return runtime.request(operation, { ...payload, sources: this._sources }, options);
+      return runtime.request(operation,
+        { sources: this._sources, volumeNotFound: this._volumeNotFound, ...payload }, options);
+    }
+
+    /**
+     * Runs `operation` with the set's later volumes pulled from `volumes` as the engine
+     * reaches them, rather than those this archive was opened with, as Python's `volumes=`.
+     */
+    async _withVolumes(operation, payload, options) {
+      if (options.volumes === undefined) return this._request(operation, payload, options);
+      if (this._defaults.salvage) {
+        throw new RarError("INVALID_OPTION",
+          "an archive opened with salvage reads the volumes it was opened with; give every volume to open()");
+      }
+      if (!runtime.volumeFeed) {
+        throw new RarError("UNSUPPORTED_FEATURE",
+          "volumes as they arrive need Node; open the archive with every volume instead");
+      }
+      const feed = runtime.volumeFeed(options.volumes);
+      try {
+        return await this._request(operation, {
+          ...payload, sources: this._sources.slice(0, 1), volumeFeed: feed.channel,
+        }, { ...options, transfer: feed.transfer });
+      } catch (error) {
+        throw feed.failure ?? error;
+      } finally {
+        feed.close();
+      }
     }
 
     get(name) {
@@ -124,6 +241,11 @@ export function createApi(runtime) {
 
     getAll(name) {
       return this.#matchingEntries(name, true);
+    }
+
+    /** Whether the archive holds an entry with this name, as Python's `name in archive`. */
+    has(name) {
+      return this.#matchingEntries(name, false).length > 0;
     }
 
     #matchingEntries(name, copy) {
@@ -143,6 +265,7 @@ export function createApi(runtime) {
     async readMany(members, options) {
       assertOpen(this);
       const operation = operationOptions(options);
+      memberErrorCallback(operation);
       const indices = [];
       for (const member of members) {
         const entry = member instanceof RarEntry ? member : this.get(member);
@@ -157,23 +280,83 @@ export function createApi(runtime) {
       }
       return this._request("readMany", {
         indices,
-        readOptions: readOptions(operation),
+        readOptions: this._readOptions(operation),
         password: operation.password ?? this._password,
       }, operation);
+    }
+
+    /**
+     * Extracts entries under `directory` (Node) in one pass and returns the files written.
+     * `members` selects some; `overwrite` is false (refuse), true or "rename" (name(N).ext);
+     * `flatten` drops stored directories; `restoreTimes` (default true) sets modification times.
+     * `onMemberError` carries on past members that fail, writing none of their output, unless
+     * `keepBroken`, which needs `salvage`, keeps what was delivered for each.
+     */
+    async extractAll(directory, options) {
+      assertOpen(this);
+      const operation = operationOptions(options);
+      const overwrite = operation.overwrite ?? false;
+      if (overwrite !== true && overwrite !== false && overwrite !== "rename") {
+        throw new TypeError('overwrite must be true, false or "rename"');
+      }
+      const onMemberError = memberErrorCallback(operation);
+      const keepBroken = operation.keepBroken ?? false;
+      if (typeof keepBroken !== "boolean") throw new TypeError("keepBroken must be a boolean");
+      if (keepBroken && !this._defaults.salvage) {
+        throw new RarError("INVALID_OPTION", "keepBroken needs an archive opened with salvage: true");
+      }
+      if (keepBroken && onMemberError === undefined) {
+        throw new RarError("INVALID_OPTION", "keepBroken needs onMemberError, which reports each member kept");
+      }
+      if (operation.members !== undefined && onMemberError !== undefined) {
+        // Selection counts the outputs opened, which a member failing before its output would upset.
+        throw new RarError("INVALID_OPTION",
+          "onMemberError reads every member, so it can't be combined with members");
+      }
+      let indices;
+      if (operation.members !== undefined) {
+        indices = [];
+        for (const member of operation.members) {
+          const entry = member instanceof RarEntry ? member : this.get(member);
+          if (!entry) throw new RarError("ENTRY_NOT_FOUND", "no such archive entry");
+          if (entry._archive !== this) {
+            throw new RarError("INVALID_OPTION", "entry belongs to a different archive");
+          }
+          indices.push(entry.index);
+        }
+      }
+      const { written, skipped } = await this._withVolumes("extract", {
+        directory: runtime.prepareOutputPath(directory),
+        indices,
+        overwrite,
+        flatten: operation.flatten ?? false,
+        restoreTimes: operation.restoreTimes ?? true,
+        keepBroken,
+        readOptions: this._readOptions(operation),
+        password: operation.password ?? this._password,
+      }, operation);
+      // A link that could lead out of the directory is skipped, as Python warns with UnsafeLinkWarning.
+      for (const link of skipped) {
+        globalThis.process?.emitWarning?.(
+          `skipped link ${link.name} -> ${link.target}: it could lead outside the output directory`,
+          "UnsafeLinkWarning");
+      }
+      return written;
     }
 
     async readComment(options) {
       const operation = operationOptions(options);
       return this._request("readComment", {
         password: operation.password ?? this._password,
-        readOptions: readOptions(operation),
+        readOptions: this._readOptions(operation),
       }, operation);
     }
 
     async test(options) {
       const operation = operationOptions(options);
-      await this._request("test", {
-        readOptions: readOptions(operation),
+      memberErrorCallback(operation);
+      await this._withVolumes("test", {
+        readOptions: this._readOptions(operation),
         password: operation.password ?? this._password,
       }, operation);
     }
@@ -217,40 +400,93 @@ export function createApi(runtime) {
     if (options == null || typeof options !== "object") {
       throw new TypeError("writer options must be an object");
     }
-    const format = options.format ?? "rar50";
-    if (!FORMATS.includes(format)) throw new TypeError(`unsupported RAR format: ${format}`);
-    const level = options.level ?? 3;
-    if (!Number.isInteger(level) || level < 0 || level > 5) {
-      throw new TypeError("level must be an integer from 0 to 5");
+    for (const key of Object.keys(options)) {
+      if (!WRITER_OPTIONS.includes(key)) {
+        throw new TypeError(`unknown writer option ${JSON.stringify(key)}`
+          + (key === "format" ? "; it is now called version" : ""));
+      }
     }
-    for (const key of ["solid", "encryptHeaders"]) {
+    const version = options.version ?? "rar50";
+    if (!ARCHIVE_VERSIONS.includes(version)) {
+      throw new TypeError(`unknown RAR version ${JSON.stringify(version)}; expected one of ${ARCHIVE_VERSIONS.join(", ")}`);
+    }
+    // A wrong type is a TypeError; a value the version can't write is refused here,
+    // before anything is added, as an INVALID_OPTION RarError.
+    const invalid = (message) => new RarError("INVALID_OPTION", message);
+    const modern = version === "rar50" || version === "rar70";
+    const level = options.level ?? 3;
+    if (!Number.isInteger(level)) throw new TypeError("level must be an integer");
+    if (level < 0 || level > 5) throw invalid("level must be from 0 to 5");
+    for (const key of ["solid", "encryptHeaders", "blake2sp"]) {
       if (options[key] !== undefined && typeof options[key] !== "boolean") {
         throw new TypeError(`${key} must be a boolean`);
       }
     }
-    if (options.recoveryPercent !== undefined &&
-        (!Number.isInteger(options.recoveryPercent) ||
-         options.recoveryPercent < 1 || options.recoveryPercent > 100)) {
-      throw new TypeError("recoveryPercent must be an integer from 1 to 100");
+    if (options.recoveryPercent !== undefined) {
+      if (!Number.isInteger(options.recoveryPercent)) {
+        throw new TypeError("recoveryPercent must be an integer");
+      }
+      if (!modern) throw invalid(`${version} cannot write a recovery record`);
+      if (options.recoveryPercent < 1 || options.recoveryPercent > 100) {
+        throw invalid("recoveryPercent must be from 1 to 100");
+      }
     }
-    return { ...options, format, level };
+    if (options.encryptHeaders) {
+      if (options.password == null) throw invalid("encryptHeaders needs a password");
+      if (!["rar29", "rar30", "rar40", "rar50", "rar70"].includes(version)) {
+        throw invalid(`${version} cannot write header encryption`);
+      }
+    }
+    if (options.blake2sp && !modern) {
+      throw invalid(`${version} cannot write BLAKE2sp file hashes`);
+    }
+    if (options.volumeSize !== undefined) {
+      if (!Number.isSafeInteger(options.volumeSize)) {
+        throw new TypeError("volumeSize must be a safe integer");
+      }
+      if (options.volumeSize <= 0) throw invalid("volumeSize must be more than 0");
+      if (options.comment != null && !["rar29", "rar30", "rar40"].includes(version)) {
+        throw invalid(`${version} cannot write an archive comment in a volume set`);
+      }
+    }
+    if (options.maxMemoryBytes != null && !modern) {
+      throw invalid(`${version} cannot write to a memory limit; only rar50 and rar70 can`);
+    }
+    return { ...options, version, level };
   }
 
   function validateEntryOptions(options = {}) {
     if (options == null || typeof options !== "object") {
       throw new TypeError("entry options must be an object");
     }
-    if (options.modifiedAt !== undefined &&
-        (!(options.modifiedAt instanceof Date) || Number.isNaN(options.modifiedAt.valueOf()))) {
-      throw new TypeError("modifiedAt must be a valid Date");
-    }
+    // As fs.utimes takes them: a Date, or a number of Unix seconds.
+    const seconds = (key) => {
+      const value = options[key] instanceof Date ? options[key].valueOf() / 1000 : options[key];
+      if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value))) {
+        throw new TypeError(`${key} must be a valid Date or a number of Unix seconds`);
+      }
+      return value;
+    };
+    const mtime = seconds("mtime");
     if (options.mode !== undefined &&
         (!Number.isSafeInteger(options.mode) || options.mode < 0)) {
       throw new TypeError("mode must be a non-negative safe integer");
     }
+    if (options.comment !== undefined && typeof options.comment !== "string"
+        && !(options.comment instanceof Uint8Array)) {
+      throw new TypeError("comment must be a string or Uint8Array");
+    }
+    if (options.targetIsDirectory !== undefined && typeof options.targetIsDirectory !== "boolean") {
+      throw new TypeError("targetIsDirectory must be a boolean");
+    }
+    // Access and creation times are kept by RAR 5 only; older versions refuse them.
     return {
-      modifiedAt: options.modifiedAt?.valueOf(),
+      mtime,
+      atime: seconds("atime"),
+      birthtime: seconds("birthtime"),
       mode: options.mode,
+      comment: options.comment,
+      targetIsDirectory: options.targetIsDirectory,
     };
   }
 
@@ -261,17 +497,76 @@ export function createApi(runtime) {
       this._closed = false;
     }
 
+    /**
+     * A writer holding every member of `archive`, a volume set included, to edit and write
+     * again, as Python's RarBuilder.from_archive(). `preserve` (default true) keeps the
+     * source's format, settings and encryption, and refuses one whose settings can't be
+     * kept; `preserve: false` writes RAR 5 at level 3. Members' data is decoded and
+     * verified when the archive is written, so the source must still be readable then;
+     * `maxStagedBytes` caps the decoded data held at once.
+     */
+    static async fromArchive(archive, options) {
+      if (!(archive instanceof RarArchive)) throw new TypeError("archive must be a RarArchive");
+      assertOpen(archive);
+      const operation = operationOptions(options);
+      const preserve = options?.preserve ?? true;
+      if (typeof preserve !== "boolean") throw new TypeError("preserve must be a boolean");
+      const maxStagedBytes = options?.maxStagedBytes;
+      if (maxStagedBytes !== undefined && !(Number.isSafeInteger(maxStagedBytes) && maxStagedBytes >= 0)) {
+        throw new RangeError("maxStagedBytes must be a non-negative safe integer");
+      }
+      const rewrite = {
+        sources: archive._sources,
+        password: operation.password ?? archive._password,
+        readOptions: archive._readOptions(operation),
+        preserve,
+        maxStagedBytes,
+      };
+      const plan = await runtime.request("rewritePlan", { rewrite }, operation);
+      const writer = new RarWriter();
+      writer._rewrite = rewrite;
+      const utf8 = new TextDecoder("utf-8", { fatal: true });
+      writer._entries = plan.names.map((stored, index) => {
+        let name;
+        try { name = utf8.decode(stored); } catch { name = Uint8Array.from(stored); }
+        return { name, kind: "archived", id: plan.ids[index], stored };
+      });
+      return writer;
+    }
+
     add(name, data, options) {
       assertOpen(this);
-      const checkedName = validateName(name);
-      if (this._entries.some((entry) => sameName(entry.name, checkedName))) {
-        throw new RarError("DUPLICATE_ENTRY", "duplicate archive entry name");
-      }
-      this._entries.push({
-        name: checkedName,
+      return this.#queue({
+        name: validateName(name),
         data: runtime.prepareEntryData(data),
         options: validateEntryOptions(options),
       });
+    }
+
+    /** Queues an explicit, possibly empty directory. */
+    addDirectory(name, options) {
+      assertOpen(this);
+      return this.#queue({ name: validateName(name), kind: "directory", options: validateEntryOptions(options) });
+    }
+
+    /** Queues a Unix symbolic link to `target`, stored as given and never followed. */
+    addSymlink(name, target, options) {
+      assertOpen(this);
+      if (!((typeof target === "string" || target instanceof Uint8Array) && target.length > 0)) {
+        throw new TypeError("link target must be a non-empty string or Uint8Array");
+      }
+      return this.#queue({
+        name: validateName(name), kind: "symlink",
+        target: typeof target === "string" ? target : Uint8Array.from(target),
+        options: validateEntryOptions(options),
+      });
+    }
+
+    #queue(entry) {
+      if (this._entries.some((queued) => sameName(queued.name, entry.name))) {
+        throw new RarError("DUPLICATE_ENTRY", "duplicate archive entry name");
+      }
+      this._entries.push(entry);
       return this;
     }
 
@@ -319,43 +614,95 @@ export function createApi(runtime) {
       return runtime.request(operation, {
         writerOptions: this._options,
         entries: this._entries.slice(),
+        rewrite: this._rewrite,
         ...extra,
       }, operationOptions(options));
     }
 
     bytes(options) {
+      if (this._options.volumeSize !== undefined) {
+        return Promise.reject(new RarError("INVALID_OPTION",
+          "volumeSize is set, so use volumes() or writeTo()"));
+      }
       return this._build("build", {}, options);
     }
 
-    volumes(size, options) {
-      if (!Number.isSafeInteger(size) || size <= 0) {
-        return Promise.reject(new TypeError("volume size must be a positive safe integer"));
+    /** The parts of a volume set, in memory; needs `volumeSize`. */
+    volumes(options) {
+      if (this._options.volumeSize === undefined) {
+        return Promise.reject(new RarError("INVALID_OPTION",
+          "volumes() needs new RarWriter({ volumeSize })"));
       }
-      return this._build("buildVolumes", { size }, options);
+      return this._build("buildVolumes", {}, options);
     }
 
+    /** Writes the archive, or with `volumeSize` every part of the set, and returns the paths written. */
     writeTo(path, options) {
-      return this._build("writeTo", { path: runtime.prepareOutputPath(path) }, options);
-    }
-
-    writeVolumesTo(firstPath, size, options) {
-      if (!Number.isSafeInteger(size) || size <= 0) {
-        return Promise.reject(new TypeError("volume size must be a positive safe integer"));
-      }
-      return this._build("writeVolumesTo", {
-        path: runtime.prepareOutputPath(firstPath), size,
-      }, options);
+      const overwrite = options?.overwrite ?? false;
+      if (typeof overwrite !== "boolean") throw new TypeError("overwrite must be a boolean");
+      return this._build("writeTo", { path: runtime.prepareOutputPath(path), overwrite }, options);
     }
 
     close() {
       if (this._closed) return;
       this._closed = true;
       this._entries = [];
+      this._rewrite = undefined;
     }
   }
 
+  /**
+   * Tries `candidates` in order against one volume and stops at the first proved
+   * correct, as Python's check_password(). `archive` is opened with it, or without one
+   * when the headers aren't encrypted; it is undefined only when they are and no
+   * candidate opened them.
+   */
+  async function checkPassword(input, candidates, options) {
+    const operation = operationOptions(options);
+    const list = Array.from(candidates);
+    for (const candidate of list) {
+      if (typeof candidate !== "string" && !(candidate instanceof Uint8Array)) {
+        throw new TypeError("each candidate must be a string or Uint8Array");
+      }
+    }
+    const [source] = await runtime.prepareArchiveSources(input);
+    const found = await runtime.request("checkPassword", {
+      sources: [source], candidates: list, readOptions: readOptions(operation),
+    }, operation);
+    const correct = found.correct === undefined ? undefined : list[found.correct];
+    const archive = correct !== undefined || !found.headersEncrypted
+      ? await RarArchive.open(input, { ...operation, password: correct })
+      : undefined;
+    return {
+      correct,
+      undetermined: found.undetermined.map((index) => list[index]),
+      needsPassword: found.needsPassword,
+      archive,
+    };
+  }
+
+  async function probe(input, sfx) {
+    if (Array.isArray(input)) throw new TypeError("expected one archive source");
+    const [source] = await runtime.prepareArchiveSources(input);
+    return runtime.request("probe", { sources: [source], sfx }, {});
+  }
+
+  /** Whether the source starts with a RAR signature; an unreadable source is not RAR. */
+  function isRarFile(input) {
+    return probe(input, false);
+  }
+
+  /** Whether a RAR archive starts in the source, behind a self-extractor stub or not. */
+  function isRarFileSfx(input) {
+    return probe(input, true);
+  }
+
+  /** With `output` (Node), the repaired archive is written there and `data` is undefined. */
   async function repair(input, options) {
     const operation = operationOptions(options);
+    const overwrite = operation.overwrite ?? false;
+    if (typeof overwrite !== "boolean") throw new TypeError("overwrite must be a boolean");
+    const output = operation.output == null ? undefined : runtime.prepareOutputPath(operation.output);
     const sources = await runtime.prepareArchiveSources(input);
     if (sources.length !== 1) {
       throw new RarError("UNSUPPORTED_FEATURE", "repair currently accepts one archive volume");
@@ -363,21 +710,17 @@ export function createApi(runtime) {
     return runtime.request("repair", {
       sources,
       password: operation.password,
+      output,
+      overwrite,
     }, operation);
-  }
-
-  async function repairDetailed(input, options) {
-    const operation = operationOptions(options);
-    const sources = await runtime.prepareArchiveSources(input);
-    if (sources.length !== 1) {
-      throw new RarError("UNSUPPORTED_FEATURE", "repair currently accepts one archive volume");
-    }
-    return runtime.request("repairDetailed", { sources, password: operation.password }, operation);
   }
 
   runtime.setErrorFactory((error) => {
     if (error?.name === "AbortError") return error;
-    return new RarError(error?.code ?? "INTERNAL", error?.message ?? String(error), error?.details);
+    const rarError = new RarError(error?.code ?? "INTERNAL", error?.message ?? String(error), error?.details);
+    // Set on the errors onMemberError is given: the name of the member that failed.
+    if (error?.member !== undefined) rarError.member = error.member;
+    return rarError;
   });
 
   return {
@@ -385,8 +728,8 @@ export function createApi(runtime) {
     RarEntry,
     RarError,
     RarWriter,
-    repair, repairDetailed,
-    formats: FORMATS,
+    repair, isRarFile, isRarFileSfx, checkPassword,
+    archiveVersions: ARCHIVE_VERSIONS,
     version: runtime.version,
   };
 }

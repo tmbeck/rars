@@ -26,6 +26,7 @@ const FORMATS: [ArchiveVersion; 7] = [
 ];
 
 #[test]
+#[cfg(feature = "encryption")]
 fn encrypted_legacy_volumes_preserve_non_utf8_password_failure_context() {
     let payload = b"legacy compressed volume payload".repeat(32);
     for format in [
@@ -34,9 +35,6 @@ fn encrypted_legacy_volumes_preserve_non_utf8_password_failure_context() {
         ArchiveVersion::Rar40,
     ] {
         for header_encryption in [false, true] {
-            if format == ArchiveVersion::Rar29 && header_encryption {
-                continue;
-            }
             let mut features = FeatureSet::store_only();
             features.header_encryption = header_encryption;
             let entry = rar15_40::FileEntry {
@@ -109,6 +107,7 @@ fn invalid_legacy_compression_level_fails_before_member_io_or_output() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn legacy_header_encryption_requires_password_before_member_io_or_output() {
     let entries = [rar15_40::StreamingEntry::new(
         b"member".to_vec(),
@@ -362,6 +361,7 @@ fn legacy_source_length_failure_identifies_the_member_before_output() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn legacy_archive_rejects_modern_target_before_encrypted_member_io() {
     let entries = [rar15_40::StreamingEntry::new(
         b"file".to_vec(),
@@ -387,6 +387,7 @@ fn legacy_archive_rejects_modern_target_before_encrypted_member_io() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn legacy_volume_preflight_rejects_unsupported_options_and_empty_payloads() {
     let entry = rar15_40::StoredEntry {
         name: b"member",
@@ -488,6 +489,9 @@ fn volume_validation_identifies_members_but_not_global_options() {
 #[test]
 fn encrypted_and_plain_volume_framing_failures_identify_the_member() {
     for encrypted in [false, true] {
+        if encrypted && !cfg!(feature = "encryption") {
+            continue;
+        }
         let name = vec![b'a'; 65535];
         let mut builder = Builder::new(ArchiveVersion::Rar30)
             .store(true)
@@ -941,4 +945,31 @@ fn legacy_emission_propagates_failure_at_every_output_write() {
         assert!(member_failure, "{format:?}");
         assert!(archive_failure, "{format:?}");
     }
+}
+
+#[test]
+fn rar15_refuses_members_over_4_gib_before_opening_them() {
+    let entry = rar15_40::StreamingEntry::new(
+        b"big.bin".to_vec(),
+        EntrySource::from_opener(u64::from(u32::MAX) + 1, || {
+            panic!("a refused member opened its source")
+        }),
+    );
+    let error = rar15_40::write_streaming_archive_to(
+        &[entry],
+        rar15_40::WriterOptions::new(ArchiveVersion::Rar15, FeatureSet::store_only()),
+        MemberCoding::Stored,
+        None,
+        &WriterResources::default(),
+        None,
+        &mut io::sink(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    assert!(
+        error
+            .to_string()
+            .contains("RAR 1.5 archives cannot hold a member over 4 GiB"),
+        "{error}"
+    );
 }

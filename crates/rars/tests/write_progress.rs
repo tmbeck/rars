@@ -110,7 +110,8 @@ fn member_events_surround_work_and_emission_surrounds_output() {
             );
             assert!(position(('s', index)) < position(('r', index)));
             assert!(position(('r', index)) < position(('f', index)));
-            assert!(position(('f', index)) < position(('e', 0)));
+            // Members go out as they finish, so emission overlaps compression.
+            assert!(position(('f', index)) < position(('z', 0)));
         }
         assert!(position(('w', 0)) < position(('z', 0)));
     }
@@ -251,6 +252,7 @@ fn cancellation_during_output_preserves_partial_output_and_omits_completion() {
 }
 
 #[test]
+#[cfg(feature = "encryption")]
 fn cancellation_interrupts_encrypted_volume_preparation() {
     use rars::{Error, WriteCancellation};
     use std::io::{Read, Seek, SeekFrom};
@@ -275,7 +277,7 @@ fn cancellation_interrupts_encrypted_volume_preparation() {
     }
     struct NoVolumes;
     impl rar50::VolumeSink for NoVolumes {
-        fn start_volume(&mut self, _: u64) -> rars::Result<Box<dyn Write + Send>> {
+        fn start_volume(&mut self, _: u64) -> rars::Result<Box<dyn rar50::VolumeOutput>> {
             panic!("cancelled encryption must not publish a volume");
         }
     }
@@ -290,7 +292,8 @@ fn cancellation_interrupts_encrypted_volume_preparation() {
         EntrySource::from_opener(256 * 1024, move || {
             Ok(Box::new(Input {
                 data: Cursor::new(vec![b'a'; 256 * 1024]),
-                cancel: (opens.fetch_add(1, Ordering::Relaxed) > 0).then(|| cancel.clone()),
+                // Stored, the member is first opened to be encrypted.
+                cancel: (opens.fetch_add(1, Ordering::Relaxed) == 0).then(|| cancel.clone()),
             }))
         }),
     )
@@ -309,6 +312,7 @@ fn cancellation_interrupts_encrypted_volume_preparation() {
 }
 
 #[test]
+#[cfg(feature = "recovery")]
 fn callback_cancellation_during_encoding_and_recovery_is_typed() {
     use rars::{Error, WriteProgress};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -368,6 +372,7 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
     struct CancelFinalUpdate {
         member_finished: AtomicBool,
         cancelled: AtomicBool,
+        emitted: AtomicBool,
     }
     impl WriteProgress for CancelFinalUpdate {
         fn report(&self, event: WriteProgressEvent<'_>) {
@@ -381,14 +386,14 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
                 } if self.member_finished.load(Ordering::Relaxed) => {
                     self.cancelled.store(true, Ordering::Relaxed);
                 }
+                WriteProgressEvent::OperationStarted {
+                    operation: WriteOperation::Emission,
+                    ..
+                } => self.emitted.store(true, Ordering::Relaxed),
                 WriteProgressEvent::OperationFinished {
                     operation: WriteOperation::Compression,
                     ..
-                }
-                | WriteProgressEvent::OperationStarted {
-                    operation: WriteOperation::Emission,
-                    ..
-                } => panic!("cancelled preparation reported success or began emission"),
+                } => panic!("cancelled preparation reported success"),
                 _ => {}
             }
         }
@@ -408,8 +413,10 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
                     b"file".to_vec(),
                     EntrySource::from_bytes(vec![42; size]),
                 )];
-                let options =
-                    WriterOptions::new(version, FeatureSet::store_only()).with_compression_level(0);
+                // A stored volume member is read as it is copied, after
+                // compression, so a set codes its member to finish one there.
+                let options = WriterOptions::new(version, FeatureSet::store_only())
+                    .with_compression_level(u8::from(volumes));
                 let reporter = CancelFinalUpdate::default();
                 let mut output = Vec::new();
                 let mut sink = rar50::CollectedVolumes::new();
@@ -436,7 +443,12 @@ fn cancellation_on_final_compression_update_prevents_archive_and_volume_emission
                 assert_eq!(result, Err(Error::Cancelled));
                 assert!(reporter.member_finished.load(Ordering::Relaxed));
                 assert!(reporter.cancelled.load(Ordering::Relaxed));
-                assert!(output.is_empty());
+                // A single archive writes its member as it finishes, ahead of
+                // the final update, but is never closed.
+                const END_OF_ARCHIVE: [u8; 8] = [0x1d, 0x77, 0x56, 0x51, 0x03, 0x05, 0x04, 0x00];
+                assert_eq!(reporter.emitted.load(Ordering::Relaxed), !volumes);
+                assert_eq!(output.is_empty(), volumes);
+                assert!(!output.ends_with(&END_OF_ARCHIVE));
                 assert!(sink.take().is_empty());
                 assert_eq!(resources.managed_memory_in_use(), 0);
                 assert_eq!(std::fs::read_dir(&*scratch).unwrap().count(), 0);
