@@ -22,6 +22,14 @@ impl Rar50Keys {
             return Err(Error::KdfCountTooLarge);
         }
         DERIVATIONS.with(|count| count.set(count.get() + 1));
+        #[cfg(test)]
+        let keys = test_memo::derive(password, salt, kdf_count_log);
+        #[cfg(not(test))]
+        let keys = Self::compute(password, salt, kdf_count_log);
+        Ok(keys)
+    }
+
+    fn compute(password: &[u8], salt: [u8; 16], kdf_count_log: u8) -> Self {
         let password = crate::crypto::clamp_password(password);
 
         let mut rounds = Pbkdf2Rounds::new(password, salt);
@@ -54,7 +62,7 @@ impl Rar50Keys {
         }
         accumulator.zeroize();
         taps.zeroize();
-        Ok(result)
+        result
     }
 
     /// Verifies the password against a stored check record, unless the record
@@ -109,6 +117,43 @@ impl Rar50Keys {
     }
 }
 
+/// Remembers the last few full-strength derivations, because seeded test
+/// entropy repeats the salt and some tests write thousands of archives with it.
+/// Weaker counts always compute, so the KDF's own vectors exercise the rounds.
+#[cfg(test)]
+mod test_memo {
+    use super::Rar50Keys;
+    use std::sync::{Mutex, PoisonError};
+
+    const ENTRIES: usize = 8;
+
+    type Entry = (Vec<u8>, [u8; 16], u8, Rar50Keys);
+
+    static RECENT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+    pub(super) fn derive(password: &[u8], salt: [u8; 16], kdf_count_log: u8) -> Rar50Keys {
+        if kdf_count_log < crate::crypto::rar50::WRITE_KDF_COUNT_LOG {
+            return Rar50Keys::compute(password, salt, kdf_count_log);
+        }
+        let hit = RECENT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|entry| entry.0 == password && entry.1 == salt && entry.2 == kdf_count_log)
+            .map(|entry| entry.3.clone());
+        if let Some(keys) = hit {
+            return keys;
+        }
+        let keys = Rar50Keys::compute(password, salt, kdf_count_log);
+        let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+        if recent.len() == ENTRIES {
+            recent.remove(0);
+        }
+        recent.push((password.to_vec(), salt, kdf_count_log, keys.clone()));
+        keys
+    }
+}
+
 #[derive(ZeroizeOnDrop)]
 pub struct Rar50Cipher {
     cipher: Aes256,
@@ -142,6 +187,17 @@ impl Rar50Cipher {
 
     pub(crate) fn decrypt_block(&mut self, block: &mut [u8; 16]) {
         crate::crypto::cbc_decrypt(&self.cipher, &mut self.iv, std::slice::from_mut(block));
+    }
+
+    /// The IV the next decryption chains from.
+    pub(crate) fn iv(&self) -> [u8; 16] {
+        self.iv
+    }
+}
+
+impl crate::stored_copy::CbcDecrypt for Rar50Cipher {
+    fn decrypt_from(&self, mut iv: [u8; 16], blocks: &mut [u8]) {
+        crate::crypto::cbc_decrypt(&self.cipher, &mut iv, blocks.as_chunks_mut().0);
     }
 }
 

@@ -13,6 +13,8 @@ export class RarArchive {
   /** With `salvage`, a first volume's path brings the later volumes found beside it until one is missing. */
   static open(input: NodeRarInput | readonly NodeRarInput[], options?: OpenOptions): Promise<RarArchive>;
   readonly entries: readonly import("./base.js").RarEntry[];
+  /** Resolved source encoding for legacy names, or null when raw bytes are used. */
+  readonly legacyNameEncoding: string | null;
   readonly family: import("./base.js").ArchiveFamily;
   readonly sfxOffset: number;
   readonly needsPassword: boolean;
@@ -55,14 +57,26 @@ export class RarArchive {
    * Extracts entries under `directory` in one pass and returns the files written. Each is
    * written only once verified. `overwrite` is false (refuse an existing file), true, or
    * "rename" (write beside it as name(N).ext); `flatten` drops stored directories;
-   * `restoreTimes` (default true) sets modification times. Links are written too; one that
-   * could lead outside `directory` is skipped with an `UnsafeLinkWarning` process warning.
+   * `restoreTimes` (default true) sets modification times. `restoreModes` (default true)
+   * sets the Unix modes the archive records, a directory's less the umask, and 0o444 on a
+   * DOS read-only file; off Windows only. Links are written too, as `symlinks` says, after
+   * unrar's -ol, -ola and -ol-: "inside" (the default) skips one that could lead outside
+   * `directory` with an `UnsafeLinkWarning` process warning; "all" makes every one as
+   * stored; "skip" leaves symlinks and junctions out, without a warning, and a hard link or
+   * copy to one fails as its own member. Nothing is written through a link: a later member stored under one this
+   * call made replaces it with a directory.
    * `volumes` gives the set's later parts as they arrive, as for `test()`.
    *
    * `onMemberError` carries on past members that fail and writes none of their output; it
    * can't be combined with `members`. `keepBroken`, on an archive opened with `salvage` and
    * with `onMemberError`, keeps each failed member's file under its own name, holding what
    * was delivered for it, unless it failed on its password.
+   *
+   * When it stops early, on an error, its `signal` aborting, or a callback throwing, what it
+   * throws, the `AbortError` or the callback's own exception included, carries `written`: the
+   * files and links left on disk, listed as they would have been returned. Removing them
+   * removes everything it wrote. An abort takes effect at the next mebibyte decoded, member
+   * written or volume waited for.
    */
   extractAll(directory: NodePath, options?: ReadOptions & MemberErrorOptions & {
     keepBroken?: boolean;
@@ -71,6 +85,8 @@ export class RarArchive {
     overwrite?: boolean | "rename";
     flatten?: boolean;
     restoreTimes?: boolean;
+    restoreModes?: boolean;
+    symlinks?: "inside" | "all" | "skip";
   }): Promise<readonly string[]>;
   close(): void;
 }
@@ -81,6 +97,7 @@ export class RarWriter {
    * Every member of `archive`, a volume set included, to edit and write again. `preserve`
    * (default true) keeps the source's format, settings and encryption; `false` writes RAR 5
    * at level 3. Data is decoded and verified when written, `maxStagedBytes` at most at once.
+   * With `preserve`, the files of a single non-solid archive keep their packed data instead.
    */
   static fromArchive(archive: RarArchive, options?: ReadOptions & { preserve?: boolean; maxStagedBytes?: number }): Promise<RarWriter>;
   readonly names: readonly RarName[];

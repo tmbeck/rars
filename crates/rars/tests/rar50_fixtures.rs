@@ -1,8 +1,14 @@
+use crate::fixtures;
 #[cfg(feature = "write")]
-#[path = "support/scratch.rs"]
-mod scratch;
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::scratch;
+use crate::sinks;
+#[cfg(feature = "write")]
+use crate::vint;
+use crate::volume_size;
+use fixtures::fixture;
+use sinks::Capture;
+#[cfg(feature = "write")]
+use vint::read_vint;
 
 use rars::codec::rar50::{decode_lz, parse_compressed_block, read_table_lengths, DecodeTables};
 #[cfg(feature = "write")]
@@ -16,7 +22,7 @@ use rars::rar50::repair_inline_recovery_bytes;
 use rars::rar50::repair_rev5_volumes_to;
 #[cfg(any(feature = "write", feature = "encryption"))]
 use rars::rar50::Block;
-use rars::rar50::{extract_volumes_to, Archive, Rev5Volume, Rev5VolumeMeta};
+use rars::rar50::{extract_volumes_to, Archive, ExtractedEntryMeta, Rev5Volume, Rev5VolumeMeta};
 #[cfg(feature = "write")]
 use rars::rar50::{ArchiveMetadataEntry, FilterKind, FilterPolicy, ServiceEntry};
 use rars::recovery::rar5::crc64_xz;
@@ -27,17 +33,13 @@ use std::cell::RefCell;
 use std::fs;
 #[cfg(feature = "write")]
 use std::io::Read;
-use std::io::{Result as IoResult, Write};
-use std::path::{Path, PathBuf};
+#[cfg(any(feature = "write", feature = "encryption"))]
+use std::io::Result as IoResult;
+use std::io::Write;
+use std::path::Path;
 #[cfg(feature = "write")]
 use std::process::Command;
 use std::rc::Rc;
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/rar50")
-        .join(name)
-}
 
 #[test]
 #[cfg(feature = "write")]
@@ -142,10 +144,6 @@ fn service_names(archive: &Archive) -> Vec<String> {
         .collect()
 }
 
-struct CollectWriter {
-    data: Rc<RefCell<Vec<u8>>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 // Historical numeric snapshots; timestamp presence has dedicated regression tests.
 struct CollectedEntry {
@@ -157,14 +155,16 @@ struct CollectedEntry {
     is_directory: bool,
 }
 
-impl Write for CollectWriter {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        self.data.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
+impl CollectedEntry {
+    fn new((meta, data): (ExtractedEntryMeta, Vec<u8>)) -> Self {
+        Self {
+            name: meta.name,
+            data,
+            file_time: meta.file_time.unwrap_or(0),
+            attr: meta.attr,
+            host_os: meta.host_os,
+            is_directory: meta.is_directory,
+        }
     }
 }
 
@@ -226,45 +226,14 @@ fn collect_extract_with_password(
     archive: &Archive,
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    archive.extract_to(read_options(password), |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(CollectWriter { data }))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time.unwrap_or(0),
-            attr: meta.attr,
-            host_os: meta.host_os,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries = sinks::collect(|open| archive.extract_to(read_options(password), open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn collect_file(archive: &Archive, file: &rar50::FileHeader) -> Result<CollectedEntry, Error> {
-    let meta = file.metadata();
     let data = Rc::new(RefCell::new(Vec::new()));
-    file.write_to(
-        archive,
-        None,
-        &mut CollectWriter {
-            data: Rc::clone(&data),
-        },
-    )?;
-    let data = data.borrow().clone();
-    Ok(CollectedEntry {
-        name: meta.name,
-        data,
-        file_time: meta.file_time.unwrap_or(0),
-        attr: meta.attr,
-        host_os: meta.host_os,
-        is_directory: meta.is_directory,
-    })
+    file.write_to(archive, None, &mut Capture(Rc::clone(&data)))?;
+    Ok(CollectedEntry::new((file.metadata(), data.take())))
 }
 
 fn collect_extract_volumes(archives: &[Archive]) -> Result<Vec<CollectedEntry>, Error> {
@@ -275,24 +244,9 @@ fn collect_extract_volumes_with_password(
     archives: &[Archive],
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    extract_volumes_to(archives, read_options(password), |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(CollectWriter { data }))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time.unwrap_or(0),
-            attr: meta.attr,
-            host_os: meta.host_os,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries =
+        sinks::collect(|open| extract_volumes_to(archives, read_options(password), open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn read_options(password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
@@ -549,23 +503,6 @@ fn write_compressed_archive_with_filter_policy(
         .finish()
 }
 
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn write_encrypted_archive_with_comment(
-    entries: &[rar50::ArchiveEntry],
-    options: rar50::WriterOptions,
-    archive_comment: Option<(&[u8], &[u8])>,
-    archive_metadata: Option<ArchiveMetadataEntry<'_>>,
-) -> Result<Vec<u8>, Error> {
-    let writer = rar50::Rar50Writer::new(options)
-        .entries(entries.to_vec())
-        .archive_metadata(archive_metadata);
-    let writer = match archive_comment {
-        Some((comment, password)) => writer.encrypted_archive_comment(comment, password),
-        None => writer,
-    };
-    writer.finish()
-}
-
 /// Collects a volume set in memory. The writer still holds one volume at a
 /// time; only the test keeps them all.
 /// Writes a set whose volumes carry about `payload` bytes of member data
@@ -630,20 +567,6 @@ fn assert_rar5_inline_recovery_chunks(data: &[u8]) {
 }
 
 #[cfg(feature = "write")]
-fn read_test_vint(input: &[u8], offset: &mut usize) -> u64 {
-    let mut value = 0;
-    for shift in (0..70).step_by(7) {
-        let byte = input[*offset];
-        *offset += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return value;
-        }
-    }
-    panic!("overlong test vint");
-}
-
-#[cfg(feature = "write")]
 fn count_verified_quick_open_wrappers(data: &[u8]) -> usize {
     let mut offset = 0;
     let mut count = 0;
@@ -651,14 +574,14 @@ fn count_verified_quick_open_wrappers(data: &[u8]) -> usize {
         let expected = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
         offset += 4;
         let framed_start = offset;
-        let body_size = read_test_vint(data, &mut offset) as usize;
+        let body_size = read_vint(data, &mut offset) as usize;
         let body = &data[offset..offset + body_size];
         // The checksum spans the BlockSize vint as well as the body.
         assert_eq!(crc32(&data[framed_start..offset + body_size]), expected);
         let mut body_offset = 0;
-        assert_eq!(read_test_vint(body, &mut body_offset), 0);
-        assert_ne!(read_test_vint(body, &mut body_offset), 0);
-        let header_size = read_test_vint(body, &mut body_offset) as usize;
+        assert_eq!(read_vint(body, &mut body_offset), 0);
+        assert_ne!(read_vint(body, &mut body_offset), 0);
+        let header_size = read_vint(body, &mut body_offset) as usize;
         assert_eq!(body.len() - body_offset, header_size);
         offset += body_size;
         count += 1;
@@ -669,14 +592,14 @@ fn count_verified_quick_open_wrappers(data: &[u8]) -> usize {
 #[cfg(all(feature = "write", feature = "encryption"))]
 fn header_encryption_salt_and_first_header_iv(data: &[u8]) -> ([u8; 16], [u8; 16]) {
     let mut offset = b"Rar!\x1a\x07\x01\x00".len() + 4;
-    let header_size = read_test_vint(data, &mut offset) as usize;
+    let header_size = read_vint(data, &mut offset) as usize;
     let body_start = offset;
     let body_end = body_start + header_size;
 
-    assert_eq!(read_test_vint(data, &mut offset), 4);
-    assert_eq!(read_test_vint(data, &mut offset), 0);
-    assert_eq!(read_test_vint(data, &mut offset), 0);
-    assert_eq!(read_test_vint(data, &mut offset), 0x0001);
+    assert_eq!(read_vint(data, &mut offset), 4);
+    assert_eq!(read_vint(data, &mut offset), 0);
+    assert_eq!(read_vint(data, &mut offset), 0);
+    assert_eq!(read_vint(data, &mut offset), 0x0001);
     offset += 1;
 
     let salt = data[offset..offset + 16].try_into().unwrap();
@@ -686,7 +609,7 @@ fn header_encryption_salt_and_first_header_iv(data: &[u8]) -> ([u8; 16], [u8; 16
 
 #[test]
 fn detects_rar50_signature_family() {
-    let bytes = std::fs::read(fixture("stored.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/stored.rar")).unwrap();
     let sig = detect_archive_family(&bytes).unwrap();
 
     assert_eq!(sig.family, ArchiveFamily::Rar50Plus);
@@ -696,7 +619,7 @@ fn detects_rar50_signature_family() {
 
 #[test]
 fn parses_rar7_archive_metadata_main_extra_record() {
-    let archive = Archive::parse_path(fixture("ams_archive_name_rar721.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/ams_archive_name_rar721.rar")).unwrap();
 
     let metadata = archive.main.archive_metadata().unwrap();
     assert_eq!(metadata.flags, 0x0003);
@@ -714,7 +637,7 @@ fn parses_rar7_archive_metadata_main_extra_record() {
 
 #[test]
 fn parses_and_extracts_rar50_stored_file() {
-    let bytes = std::fs::read(fixture("stored.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/stored.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(archive.sfx_offset, 0);
@@ -1052,111 +975,73 @@ fn writes_solid_compressed_rar50_archive_that_reader_extracts() {
 
 #[test]
 #[cfg(feature = "write")]
-fn writes_delta_filtered_compressed_rar50_archive_that_reader_extracts() {
-    let data: Vec<u8> = (0..180)
-        .map(|index| (index * 5 + index / 2) as u8)
-        .collect();
-    let entries = [entry(b"delta-filtered.bin", &data)
-        .with_mtime(Some(0x5a21_0023))
-        .with_attributes(0x20)
-        .with_host_os(3)];
-    let bytes = write_compressed_archive_with_filter_policy(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        FilterPolicy::explicit(FilterKind::Delta { channels: 3 }),
-    )
-    .unwrap();
+fn writes_filtered_compressed_rar50_archives_that_reader_extracts() {
+    struct Case {
+        row: &'static str,
+        name: &'static [u8],
+        filter: FilterKind,
+        data: Vec<u8>,
+        mtime: u32,
+        /// The member compresses, and its first table codes a filter symbol.
+        coded_filter: bool,
+    }
+    let cases = [
+        Case {
+            row: "delta",
+            name: b"delta-filtered.bin",
+            filter: FilterKind::Delta { channels: 3 },
+            data: (0..180)
+                .map(|index| (index * 5 + index / 2) as u8)
+                .collect(),
+            mtime: 0x5a21_0023,
+            coded_filter: true,
+        },
+        Case {
+            row: "e8",
+            name: b"e8-filtered.bin",
+            filter: FilterKind::E8,
+            data: b"\xe8\0\0\0\0rar5 e8 filtered call payload".to_vec(),
+            mtime: 0x5a21_0024,
+            coded_filter: true,
+        },
+        Case {
+            row: "e8e9",
+            name: b"e8e9-filtered.bin",
+            filter: FilterKind::E8E9,
+            data: b"\xe9\0\0\0\0rar5 e8e9 filtered jump payload".to_vec(),
+            mtime: 0x5a21_0025,
+            coded_filter: false,
+        },
+        Case {
+            row: "arm",
+            name: b"arm-filtered.bin",
+            filter: FilterKind::Arm,
+            data: vec![0x04, 0x00, 0x00, 0xeb, b'A', b'R', b'M', b'!'],
+            mtime: 0x5a21_0026,
+            coded_filter: true,
+        },
+    ];
+    for case in cases {
+        let row = case.row;
+        let members = [member(case.name, case.data, Some(case.mtime))];
+        let bytes = write_compressed_archive_with_filter_policy(
+            &table_entries(&members, None),
+            rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
+            FilterPolicy::explicit(case.filter),
+        )
+        .unwrap_or_else(|error| panic!("{row}: {error}"));
 
-    let archive = Archive::parse(&bytes).unwrap();
-    let file = archive.files().next().unwrap();
-    assert_eq!(file.decoded_compression_info().unwrap().method, 3);
-    let packed = file.packed_data(&archive).unwrap();
-    let block = parse_compressed_block(&packed).unwrap();
-    let (lengths, _) = read_table_lengths(&packed[block.payload], 0).unwrap();
-    assert_ne!(lengths.main[256], 0);
-
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"delta-filtered.bin");
-    assert_eq!(extracted[0].data, data);
-    assert_eq!(extracted[0].file_time, 0x5a21_0023);
-}
-
-#[test]
-#[cfg(feature = "write")]
-fn writes_e8_filtered_compressed_rar50_archive_that_reader_extracts() {
-    let data = b"\xe8\0\0\0\0rar5 e8 filtered call payload".to_vec();
-    let entries = [entry(b"e8-filtered.bin", &data)
-        .with_mtime(Some(0x5a21_0024))
-        .with_attributes(0x20)
-        .with_host_os(3)];
-    let bytes = write_compressed_archive_with_filter_policy(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        FilterPolicy::explicit(FilterKind::E8),
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let file = archive.files().next().unwrap();
-    let packed = file.packed_data(&archive).unwrap();
-    let block = parse_compressed_block(&packed).unwrap();
-    let (lengths, _) = read_table_lengths(&packed[block.payload], 0).unwrap();
-    assert_ne!(lengths.main[256], 0);
-
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"e8-filtered.bin");
-    assert_eq!(extracted[0].data, data);
-    assert_eq!(extracted[0].file_time, 0x5a21_0024);
-}
-
-#[test]
-#[cfg(feature = "write")]
-fn writes_e8e9_filtered_compressed_rar50_archive_that_reader_extracts() {
-    let data = b"\xe9\0\0\0\0rar5 e8e9 filtered jump payload".to_vec();
-    let entries = [entry(b"e8e9-filtered.bin", &data)
-        .with_mtime(Some(0x5a21_0025))
-        .with_attributes(0x20)
-        .with_host_os(3)];
-    let bytes = write_compressed_archive_with_filter_policy(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        FilterPolicy::explicit(FilterKind::E8E9),
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"e8e9-filtered.bin");
-    assert_eq!(extracted[0].data, data);
-    assert_eq!(extracted[0].file_time, 0x5a21_0025);
-}
-
-#[test]
-#[cfg(feature = "write")]
-fn writes_arm_filtered_compressed_rar50_archive_that_reader_extracts() {
-    let data = [0x04, 0x00, 0x00, 0xeb, b'A', b'R', b'M', b'!'];
-    let entries = [entry(b"arm-filtered.bin", &data)
-        .with_mtime(Some(0x5a21_0026))
-        .with_attributes(0x20)
-        .with_host_os(3)];
-    let bytes = write_compressed_archive_with_filter_policy(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only()),
-        FilterPolicy::explicit(FilterKind::Arm),
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let file = archive.files().next().unwrap();
-    let packed = file.packed_data(&archive).unwrap();
-    let block = parse_compressed_block(&packed).unwrap();
-    let (lengths, _) = read_table_lengths(&packed[block.payload], 0).unwrap();
-    assert_ne!(lengths.main[256], 0);
-
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].name, b"arm-filtered.bin");
-    assert_eq!(extracted[0].data, data);
-    assert_eq!(extracted[0].file_time, 0x5a21_0026);
+        let archive = Archive::parse(&bytes).unwrap_or_else(|error| panic!("{row}: {error}"));
+        if case.coded_filter {
+            let file = archive.files().next().unwrap();
+            assert_eq!(file.decoded_compression_info().unwrap().method, 3, "{row}");
+            let packed = file.packed_data(&archive).unwrap();
+            let block = parse_compressed_block(&packed).unwrap();
+            let (lengths, _) = read_table_lengths(&packed[block.payload], 0).unwrap();
+            assert_ne!(lengths.main[256], 0, "{row}");
+        }
+        assert_extracted_members(row, &collect_extract(&archive).unwrap(), &members);
+    }
 }
 
 #[test]
@@ -1381,7 +1266,7 @@ fn a_damaged_winrar_htb_volume_is_reported_by_its_number() {
             continue;
         }
         let mut parts: Vec<Vec<u8>> = (1..=count)
-            .map(|part| std::fs::read(fixture(&format!("{name}.part{part}.rar"))).unwrap())
+            .map(|part| std::fs::read(fixture(format!("rar50/{name}.part{part}.rar"))).unwrap())
             .collect();
         let damaged = 1;
         let range = Archive::parse_with_password(&parts[damaged], password)
@@ -1444,136 +1329,6 @@ fn compressed_rar50_volume_writer_stores_member_when_lz_payload_would_grow() {
     assert_eq!(extracted[0].name, b"incompressible-split.bin");
     assert_eq!(extracted[0].data, data);
     assert_eq!(extracted[0].file_time, 0x5a21_00a2);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "recovery"))]
-fn writes_compressed_rar50_volume_set_with_recovery_records() {
-    let payload = b"rar5 compressed recovery split payload from rars\n".repeat(24);
-    let entry = entry(b"compressed-split-rr.txt", &payload)
-        .with_mtime(Some(0x5a21_0002))
-        .with_attributes(0x20)
-        .with_host_os(3);
-    let features = FeatureSet::store_only();
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        Some(8),
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-
-    assert!(parts.len() >= 2);
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    assert!(archives
-        .iter()
-        .all(|archive| archive.main.has_recovery_record()));
-    for archive in &archives {
-        let service = archive
-            .services()
-            .find(|service| service.name != b"RARS")
-            .unwrap();
-        assert_eq!(service.name_lossy(), "RR");
-        assert_eq!(service.recovery_record().unwrap().unwrap().percent, 8);
-        assert_rar5_inline_recovery_chunks(&service.packed_data(archive).unwrap());
-    }
-
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted[0].name, b"compressed-split-rr.txt");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(feature = "write")]
-fn writes_solid_compressed_rar50_volume_set_that_reader_reassembles() {
-    let payload = b"rar5 solid compressed split payload from rars\n".repeat(24);
-    let entry = entry(b"solid-compressed-split.txt", &payload)
-        .with_mtime(Some(0x5a21_0003))
-        .with_attributes(0x20)
-        .with_host_os(3);
-    let mut features = FeatureSet::store_only();
-    features.solid = true;
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-
-    assert!(parts.len() >= 2);
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    assert!(archives.iter().all(|archive| archive.main.is_solid()));
-    let first = archives[0].files().next().unwrap();
-    let last = archives.last().unwrap().files().next().unwrap();
-    assert!(first.is_split_after());
-    assert!(last.is_split_before());
-    assert!(!last.is_split_after());
-    assert!(!last.decoded_compression_info().unwrap().solid);
-
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted[0].name, b"solid-compressed-split.txt");
-    assert_eq!(extracted[0].data, payload);
-    assert_eq!(extracted[0].file_time, 0x5a21_0003);
-}
-
-#[test]
-#[cfg(feature = "write")]
-fn writes_multi_file_solid_compressed_rar50_volume_set_that_reader_reassembles() {
-    let first = b"rar5 multi-file solid split shared phrase alpha beta gamma\n".repeat(20);
-    let second = b"rar5 multi-file solid split shared phrase alpha beta gamma\nsecond\n".repeat(16);
-    let entries = [
-        entry(b"solid-split-one.txt", &first)
-            .with_mtime(Some(0x5a21_0011))
-            .with_attributes(0x20)
-            .with_host_os(3),
-        entry(b"solid-split-two.txt", &second)
-            .with_mtime(Some(0x5a21_0012))
-            .with_attributes(0x20)
-            .with_host_os(3),
-    ];
-    let mut features = FeatureSet::store_only();
-    features.solid = true;
-    let parts = write_volumes(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-
-    assert!(parts.len() >= 2);
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    assert!(archives.iter().all(|archive| archive.main.is_solid()));
-    let files: Vec<_> = archives
-        .iter()
-        .flat_map(|archive| archive.files())
-        .collect();
-    assert!(files.iter().any(|file| file.name == b"solid-split-two.txt"
-        && file.decoded_compression_info().unwrap().solid));
-
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted[0].name, b"solid-split-one.txt");
-    assert_eq!(extracted[0].data, first);
-    assert_eq!(extracted[0].file_time, 0x5a21_0011);
-    assert_eq!(extracted[1].name, b"solid-split-two.txt");
-    assert_eq!(extracted[1].data, second);
-    assert_eq!(extracted[1].file_time, 0x5a21_0012);
 }
 
 #[test]
@@ -1643,13 +1398,9 @@ fn writes_compressed_rar50_archive_comment_service_record() {
 ///
 /// The capability conformance test in `write_plan.rs` proves the table and
 /// `validate_plan` agree, which is not the same as proving the writer agrees
-/// with either. Quick open was said in two places, `FeatureSet::quick_open` and
-/// an `ArchiveExtras` field, and validation only ever read the first: an archive
-/// asking through the feature set passed validation and then had its index
-/// dropped, and a volume set asking through the extras got past validation
-/// entirely and was dropped too. Both looked like success.
+/// with either.
 ///
-/// So this asks each writer for the index and goes looking for the block,
+/// This asks each writer for the index and goes looking for the block,
 /// rather than asking the table what it thinks.
 #[test]
 #[cfg(feature = "write")]
@@ -2035,7 +1786,7 @@ fn writes_rar50_file_comment_service_record() {
 /// digest instead and both reject it, which is what the second half pins.
 #[test]
 fn rar50_blake2sp_supersedes_a_wrong_crc32() {
-    let data = fs::read(fixture("crc32_wrong_beside_blake2sp.rar")).unwrap();
+    let data = fs::read(fixture("rar50/crc32_wrong_beside_blake2sp.rar")).unwrap();
     let archive = Archive::parse(&data).unwrap();
 
     let file = archive.files().next().unwrap();
@@ -2250,31 +2001,6 @@ fn reference_rar_accepts_rar50_acl_and_stream_file_service_records() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-#[ignore = "requires RARS_RAR50_LARGE_STREAM_FIXTURE pointing at an external >16 MiB sparse unfiltered RAR5 fixture"]
-fn external_sparse_rar50_large_member_streams_to_sink() {
-    let Some(path) = std::env::var_os("RARS_RAR50_LARGE_STREAM_FIXTURE") else {
-        eprintln!(
-            "skipping reference test: set RARS_RAR50_LARGE_STREAM_FIXTURE to an external sparse RAR5 fixture"
-        );
-        return;
-    };
-    let archive = Archive::parse_path(path).unwrap();
-    let largest = archive
-        .files()
-        .map(|file| file.unpacked_size)
-        .max()
-        .unwrap_or(0);
-    assert!(
-        largest > 16 * 1024 * 1024,
-        "fixture must contain a member larger than the buffered decode limit"
-    );
-
-    archive
-        .extract_to(read_options(None), |_meta| Ok(Box::new(std::io::sink())))
-        .unwrap();
 }
 
 #[test]
@@ -3002,9 +2728,7 @@ fn writes_compressed_rar50_recovery_service_record() {
     assert_eq!(extracted[0].data, payload);
 }
 
-/// A recovery record used to be asked for twice: once as a feature flag and
-/// once as a percentage, and the writer had to reject the case where the two
-/// disagreed. Only the percentage is asked for now, so they cannot.
+/// A recovery record is asked for only as a percentage.
 #[test]
 #[cfg(all(feature = "write", feature = "recovery"))]
 fn a_recovery_record_is_asked_for_by_percentage_alone() {
@@ -3025,7 +2749,7 @@ fn a_recovery_record_is_asked_for_by_percentage_alone() {
 
     // And a format with no recovery record at all says which one to use.
     assert!(!rars::supports(
-        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar15,
         rars::WriterOption::RecoveryRecord,
         rars::PlanShape::new(),
     ));
@@ -3081,52 +2805,6 @@ fn writes_stored_rar50_volume_set_that_reader_reassembles() {
     let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].name, b"split50.txt");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "recovery"))]
-fn writes_stored_rar50_volume_set_with_recovery_records() {
-    let payload = b"RAR5 stored recovery volume payload split across generated parts.\n".repeat(12);
-    let entry = entry(b"split50-rr.txt", &payload)
-        .with_mtime(Some(0x5a21_0000))
-        .with_attributes(0x20)
-        .with_host_os(3);
-    let features = FeatureSet::store_only();
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        stored(rar50::WriterOptions::new(ArchiveVersion::Rar50, features)),
-        97,
-        Some(8),
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-    assert!(parts.len() > 2);
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    for archive in &archives {
-        assert!(archive.main.has_recovery_record());
-        let service = archive
-            .services()
-            .find(|service| service.name != b"RARS")
-            .unwrap();
-        assert_eq!(service.name_lossy(), "RR");
-        assert_eq!(service.recovery_record().unwrap().unwrap().percent, 8);
-        let locator = archive.main.locator().unwrap();
-        assert_eq!(
-            locator.recovery_record_offset,
-            Some((service.block.offset - b"Rar!\x1a\x07\x01\x00".len()) as u64)
-        );
-        assert_rar5_inline_recovery_chunks(&service.packed_data(archive).unwrap());
-    }
-
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
-    assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].name, b"split50-rr.txt");
     assert_eq!(extracted[0].data, payload);
 }
 
@@ -3191,170 +2869,1031 @@ fn writes_compressed_rar50_archive_metadata_main_extra_record() {
     assert_eq!(extracted[0].data, payload);
 }
 
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_stored_rar50_archive_that_reader_extracts_with_password() {
-    let entries = [
-        entry(b"secret.txt", b"encrypted stored RAR5 payload from rars\n")
-            .with_mtime(Some(0x5a21_0000))
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec()),
-    ];
-    for blake2sp in [false, true] {
-        writes_encrypted_stored_rar50_archive_with(&entries, blake2sp);
+/// A member of a writer table row. Every row gives its members the same
+/// attributes and host, and its password if it has one.
+#[cfg(feature = "write")]
+struct Member {
+    name: &'static [u8],
+    data: Vec<u8>,
+    mtime: Option<u32>,
+}
+
+#[cfg(feature = "write")]
+fn member(name: &'static [u8], data: impl Into<Vec<u8>>, mtime: Option<u32>) -> Member {
+    Member {
+        name,
+        data: data.into(),
+        mtime,
     }
 }
 
+#[cfg(feature = "write")]
+fn table_entries(members: &[Member], password: Option<&[u8]>) -> Vec<rar50::ArchiveEntry> {
+    members
+        .iter()
+        .map(|member| {
+            let entry = entry(member.name, &member.data)
+                .with_mtime(member.mtime)
+                .with_attributes(0x20)
+                .with_host_os(3);
+            match password {
+                Some(password) => entry.with_password(password.to_vec()),
+                None => entry,
+            }
+        })
+        .collect()
+}
+
+#[cfg(feature = "write")]
+fn assert_extracted_members(row: &str, extracted: &[CollectedEntry], members: &[Member]) {
+    assert_eq!(extracted.len(), members.len(), "{row}");
+    for (got, want) in extracted.iter().zip(members) {
+        let name = String::from_utf8_lossy(want.name);
+        assert_eq!(got.name, want.name, "{row}");
+        assert_eq!(got.data, want.data, "{row}: {name}");
+        if let Some(mtime) = want.mtime {
+            assert_eq!(got.file_time, mtime, "{row}: {name}");
+        }
+    }
+}
+
+/// What an encrypted single-archive row adds besides its members.
 #[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_stored_rar50_archive_with(entries: &[rar50::ArchiveEntry], blake2sp: bool) {
+#[cfg_attr(not(feature = "recovery"), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum Extra {
+    Nothing,
+    /// An archive comment, encrypted with the row's password.
+    Comment(&'static [u8]),
+    /// The archive name in the main header's metadata record.
+    Metadata(&'static [u8]),
+    /// A recovery record of this percentage.
+    Recovery(u64),
+}
+
+#[cfg(all(feature = "write", feature = "encryption"))]
+struct EncryptedArchiveCase {
+    row: &'static str,
+    version: ArchiveVersion,
+    stored: bool,
+    solid: bool,
+    header_encryption: bool,
+    blake2sp: bool,
+    /// The first member is LZ-coded (method 3) rather than stored.
+    lz: bool,
+    extra: Extra,
+    password: &'static [u8],
+    members: Vec<Member>,
+}
+
+#[cfg(all(feature = "write", feature = "encryption"))]
+const METADATA_CREATION_TIME: u64 = 0x01dcd60e_662d7a32;
+
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn write_encrypted_case(case: &EncryptedArchiveCase) -> Vec<u8> {
     let mut features = FeatureSet::store_only();
-    features.blake2sp = blake2sp;
-    let first = write_stored_archive(
-        entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-    let second = write_stored_archive(
-        entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
+    features.solid = case.solid;
+    features.header_encryption = case.header_encryption;
+    features.blake2sp = case.blake2sp;
+    let options = rar50::WriterOptions::new(case.version, features);
+    let options = if case.stored {
+        stored(options)
+    } else {
+        options
+    };
+    let writer =
+        rar50::Rar50Writer::new(options).entries(table_entries(&case.members, Some(case.password)));
+    let writer = match case.extra {
+        Extra::Nothing => writer,
+        Extra::Comment(comment) => writer.encrypted_archive_comment(comment, case.password),
+        Extra::Metadata(name) => writer.archive_metadata(Some(ArchiveMetadataEntry {
+            name: Some(name),
+            creation_time: Some(METADATA_CREATION_TIME),
+        })),
+        Extra::Recovery(percent) => writer.recovery_percent(Some(percent)),
+    };
+    writer
+        .finish()
+        .unwrap_or_else(|error| panic!("{}: {error}", case.row))
+}
 
-    assert_ne!(first, second);
-    let archive = Archive::parse(&first).unwrap();
-    let second_archive = Archive::parse(&second).unwrap();
-    let file = archive.files().next().unwrap();
-    let second_file = second_archive.files().next().unwrap();
-    assert!(file.encrypted);
-    let encryption = file.encryption.as_ref().unwrap();
-    let second_encryption = second_file.encryption.as_ref().unwrap();
-    assert!(encryption.check_value.is_some());
-    // 2^15 PBKDF2 iterations, the count WinRAR writes. Anything smaller is a
-    // free speedup for an offline password guess against our archives.
-    assert_eq!(encryption.kdf_count, 15);
-    assert_ne!(encryption.salt, second_encryption.salt);
-    assert_ne!(encryption.iv, second_encryption.iv);
-    assert_eq!(file.packed_size() % 16, 0);
-    assert!(matches!(
-        collect_extract(&archive),
-        Err(Error::AtEntry {
-            name,
-            operation: "decoding",
-            source
-        }) if name == b"secret.txt" && matches!(*source, Error::NeedPassword)
-    ));
-    assert!(matches!(
-        collect_extract_with_password(&archive, Some(b"wrong")),
-        Err(Error::AtEntry {
-            name,
-            operation: "decoding",
-            source
-        }) if name == b"secret.txt" && matches!(*source, Error::WrongPasswordOrCorruptData)
-    ));
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn non_rars_services(archive: &Archive) -> Vec<&rar50::FileHeader> {
+    archive
+        .services()
+        .filter(|service| service.name != b"RARS")
+        .collect()
+}
 
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
-    assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].name, b"secret.txt");
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-    assert!(matches!(
-        file.verify_crc32(&extracted[0].data),
-        Err(Error::InvalidHeader(
-            "RAR 5 encrypted CRC32 verification needs encryption keys"
-        ))
-    ));
-    assert!(matches!(
-        file.verify_integrity(&extracted[0].data),
-        Err(Error::InvalidHeader(
-            "RAR 5 encrypted hash MAC needs encryption keys"
-        ))
-    ));
-    match blake2sp {
-        true => assert!(matches!(
-            file.verify_hash(&extracted[0].data),
-            Err(Error::InvalidHeader(
-                "RAR 5 encrypted hash verification needs encryption keys"
-            ))
-        )),
-        false => assert!(file.hash.is_none()),
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn assert_encrypted_archive_case(case: &EncryptedArchiveCase) {
+    let row = case.row;
+    let password = Some(case.password);
+    let bytes = write_encrypted_case(case);
+    let again = write_encrypted_case(case);
+    assert_ne!(bytes, again, "{row}: fresh salts and IVs on every write");
+
+    if case.header_encryption {
+        let (salt, iv) = header_encryption_salt_and_first_header_iv(&bytes);
+        let (again_salt, again_iv) = header_encryption_salt_and_first_header_iv(&again);
+        assert_ne!(salt, again_salt, "{row}");
+        assert_ne!(iv, again_iv, "{row}");
+        assert!(
+            matches!(Archive::parse(&bytes), Err(Error::NeedPassword)),
+            "{row}"
+        );
+        assert!(
+            matches!(
+                Archive::parse_with_password(&bytes, Some(b"wrong")),
+                Err(Error::WrongPasswordOrCorruptData)
+            ),
+            "{row}"
+        );
+    } else {
+        let archive = Archive::parse(&bytes).unwrap_or_else(|error| panic!("{row}: {error}"));
+        let again = Archive::parse(&again).unwrap();
+        let file = archive.files().next().unwrap();
+        let encryption = file.encryption.as_ref().unwrap();
+        let again_encryption = again.files().next().unwrap().encryption.as_ref().unwrap();
+        assert_ne!(encryption.salt, again_encryption.salt, "{row}");
+        assert_ne!(encryption.iv, again_encryption.iv, "{row}");
+        for file in archive.files() {
+            assert!(file.encrypted, "{row}");
+            assert_eq!(file.packed_size() % 16, 0, "{row}");
+        }
+        let first_name = case.members[0].name;
+        assert!(
+            matches!(
+                collect_extract(&archive),
+                Err(Error::AtEntry {
+                    name,
+                    operation: "decoding",
+                    source
+                }) if name == first_name && matches!(*source, Error::NeedPassword)
+            ),
+            "{row}"
+        );
+        assert!(
+            matches!(
+                collect_extract_with_password(&archive, Some(b"wrong")),
+                Err(Error::AtEntry {
+                    name,
+                    operation: "decoding",
+                    source
+                }) if name == first_name && matches!(*source, Error::WrongPasswordOrCorruptData)
+            ),
+            "{row}"
+        );
+        let data = &case.members[0].data;
+        assert!(
+            matches!(
+                file.verify_crc32(data),
+                Err(Error::InvalidHeader(
+                    "RAR 5 encrypted CRC32 verification needs encryption keys"
+                ))
+            ),
+            "{row}"
+        );
+        assert!(
+            matches!(
+                file.verify_integrity(data),
+                Err(Error::InvalidHeader(
+                    "RAR 5 encrypted hash MAC needs encryption keys"
+                ))
+            ),
+            "{row}"
+        );
+        if case.blake2sp {
+            assert!(
+                matches!(
+                    file.verify_hash(data),
+                    Err(Error::InvalidHeader(
+                        "RAR 5 encrypted hash verification needs encryption keys"
+                    ))
+                ),
+                "{row}"
+            );
+        } else {
+            assert!(file.hash.is_none(), "{row}");
+        }
+        if let Extra::Comment(_) = case.extra {
+            let services = non_rars_services(&archive);
+            let again_services = non_rars_services(&again);
+            assert_eq!(services.len(), 1, "{row}");
+            let encryption = services[0].encryption.as_ref().unwrap();
+            let again_encryption = again_services[0].encryption.as_ref().unwrap();
+            assert_ne!(encryption.salt, again_encryption.salt, "{row}");
+            assert_ne!(encryption.iv, again_encryption.iv, "{row}");
+            assert!(
+                matches!(
+                    collect_file(&archive, services[0]),
+                    Err(Error::AtEntry {
+                        name,
+                        operation: "decoding",
+                        source
+                    }) if name == b"CMT" && matches!(*source, Error::NeedPassword)
+                ),
+                "{row}"
+            );
+        }
+    }
+
+    let archive = Archive::parse_with_password(&bytes, password)
+        .unwrap_or_else(|error| panic!("{row}: {error}"));
+    let files: Vec<_> = archive.files().collect();
+    for file in &files {
+        assert!(file.encrypted, "{row}");
+        let encryption = file.encryption.as_ref().unwrap();
+        assert!(encryption.check_value.is_some(), "{row}");
+        // 2^15 PBKDF2 iterations, the count WinRAR writes. Anything smaller is a
+        // free speedup for an offline password guess against our archives.
+        assert_eq!(encryption.kdf_count, 15, "{row}");
+    }
+    if case.lz {
+        assert_eq!(
+            files[0].decoded_compression_info().unwrap().method,
+            3,
+            "{row}"
+        );
+    }
+    if case.solid {
+        assert!(archive.main.is_solid(), "{row}");
+        assert!(!files[0].decoded_compression_info().unwrap().solid, "{row}");
+        for file in &files[1..] {
+            assert!(file.decoded_compression_info().unwrap().solid, "{row}");
+        }
+    }
+    match case.extra {
+        Extra::Nothing => {}
+        Extra::Comment(comment) => {
+            let services = non_rars_services(&archive);
+            assert_eq!(services.len(), 1, "{row}");
+            assert_eq!(services[0].name, b"CMT", "{row}");
+            assert!(services[0].encrypted, "{row}");
+            assert_eq!(
+                collect_file(&archive, services[0]).unwrap().data,
+                comment,
+                "{row}"
+            );
+        }
+        Extra::Metadata(name) => {
+            let metadata = archive.main.archive_metadata().unwrap();
+            assert_eq!(metadata.name.as_deref(), Some(name), "{row}");
+            assert_eq!(
+                metadata.creation_time,
+                Some(METADATA_CREATION_TIME),
+                "{row}"
+            );
+        }
+        Extra::Recovery(percent) => {
+            assert!(archive.main.has_recovery_record(), "{row}");
+            let services = non_rars_services(&archive);
+            let service = services[0];
+            assert_eq!(service.name, b"RR", "{row}");
+            assert!(!service.encrypted, "{row}");
+            assert_eq!(
+                service.recovery_record().unwrap().unwrap().percent,
+                percent,
+                "{row}"
+            );
+            let recovery = collect_file(&archive, service).unwrap().data;
+            assert!(recovery.starts_with(b"{RB}"), "{row}");
+            assert_eq!(
+                u32::from_le_bytes(recovery[0x0c..0x10].try_into().unwrap()) as usize,
+                recovery.len(),
+                "{row}"
+            );
+        }
+    }
+    let extracted = collect_extract_with_password(&archive, password)
+        .unwrap_or_else(|error| panic!("{row}: {error}"));
+    assert_extracted_members(row, &extracted, &case.members);
+}
+
+#[test]
+#[cfg(all(feature = "write", feature = "encryption"))]
+fn writes_encrypted_rar50_archives_that_reader_extracts_with_password() {
+    let case = |row: &'static str,
+                stored: bool,
+                header_encryption: bool,
+                extra: Extra,
+                password: &'static [u8],
+                members: Vec<Member>| EncryptedArchiveCase {
+        row,
+        version: ArchiveVersion::Rar50,
+        stored,
+        solid: false,
+        header_encryption,
+        blake2sp: false,
+        lz: false,
+        extra,
+        password,
+        members,
+    };
+    let solid_pair = |prefix: &[u8],
+                      one: &'static [u8],
+                      two: &'static [u8],
+                      times: (Option<u32>, Option<u32>)| {
+        let first = [prefix, b" shared phrase alpha beta gamma\n"].concat();
+        let second = [prefix, b" shared phrase alpha beta gamma\nsecond\n"].concat();
+        vec![
+            member(one, first.repeat(16), times.0),
+            member(two, second.repeat(8), times.1),
+        ]
+    };
+    let metadata = |row: &'static str,
+                    header_encryption: bool,
+                    name: &'static [u8],
+                    password: &'static [u8],
+                    members: Vec<Member>| {
+        EncryptedArchiveCase {
+            version: ArchiveVersion::Rar70,
+            ..case(
+                row,
+                false,
+                header_encryption,
+                Extra::Metadata(name),
+                password,
+                members,
+            )
+        }
+    };
+    let mut cases = Vec::new();
+    for blake2sp in [false, true] {
+        cases.push(EncryptedArchiveCase {
+            blake2sp,
+            ..case(
+                if blake2sp {
+                    "stored, BLAKE2sp"
+                } else {
+                    "stored"
+                },
+                true,
+                false,
+                Extra::Nothing,
+                b"password",
+                vec![member(
+                    b"secret.txt",
+                    *b"encrypted stored RAR5 payload from rars\n",
+                    Some(0x5a21_0000),
+                )],
+            )
+        });
+    }
+    cases.extend([
+        metadata(
+            "metadata",
+            false,
+            b"encrypted-metadata.rar",
+            b"password",
+            vec![member(
+                b"metadata-secret.txt",
+                *b"encrypted stored payload with archive metadata\n",
+                Some(0x5a21_0000),
+            )],
+        ),
+        EncryptedArchiveCase {
+            lz: true,
+            ..case(
+                "compressed",
+                false,
+                false,
+                Extra::Nothing,
+                b"secret",
+                vec![member(
+                    b"secret-compressed.txt",
+                    b"encrypted compressed RAR5 payload from rars\n".repeat(2),
+                    Some(0x5a21_0055),
+                )],
+            )
+        },
+        metadata(
+            "compressed metadata",
+            false,
+            b"encrypted-compressed-metadata.rar",
+            b"secret",
+            vec![member(
+                b"secret-compressed-metadata.txt",
+                b"encrypted compressed metadata payload repeated repeated\n".repeat(8),
+                Some(0x5a21_0055),
+            )],
+        ),
+        EncryptedArchiveCase {
+            solid: true,
+            ..case(
+                "solid",
+                false,
+                false,
+                Extra::Nothing,
+                b"secret",
+                solid_pair(
+                    b"encrypted rar50 solid",
+                    b"encrypted-solid-one.txt",
+                    b"encrypted-solid-two.txt",
+                    (Some(0x5a21_0061), Some(0x5a21_0062)),
+                ),
+            )
+        },
+        case(
+            "comment",
+            false,
+            false,
+            Extra::Comment(b"encrypted CMT from rars\n"),
+            b"password",
+            vec![member(
+                b"secret.txt",
+                *b"encrypted stored payload with encrypted comment\n",
+                Some(0x5a21_0000),
+            )],
+        ),
+        case(
+            "compressed comment",
+            false,
+            false,
+            Extra::Comment(b"encrypted compressed CMT from rars\n"),
+            b"secret",
+            vec![member(
+                b"encrypted-compressed-comment.txt",
+                b"encrypted compressed payload with encrypted comment\n".repeat(8),
+                None,
+            )],
+        ),
+        EncryptedArchiveCase {
+            lz: true,
+            ..case(
+                "header encrypted, compressed",
+                false,
+                true,
+                Extra::Nothing,
+                b"password",
+                vec![member(
+                    b"header-compressed-secret.txt",
+                    b"RAR5 header encrypted compressed payload from rars\n".repeat(2),
+                    Some(0x5a21_0056),
+                )],
+            )
+        },
+        case(
+            "header encrypted, stored",
+            true,
+            true,
+            Extra::Nothing,
+            b"password",
+            vec![member(
+                b"header-secret.txt",
+                *b"RAR5 header encrypted stored payload from rars\n",
+                Some(0x5a21_0000),
+            )],
+        ),
+        EncryptedArchiveCase {
+            solid: true,
+            ..case(
+                "header encrypted, solid",
+                false,
+                true,
+                Extra::Nothing,
+                b"password",
+                solid_pair(
+                    b"header encrypted rar50 solid",
+                    b"header-solid-one.txt",
+                    b"header-solid-two.txt",
+                    (Some(0x5a21_0063), Some(0x5a21_0064)),
+                ),
+            )
+        },
+        case(
+            "header encrypted, comment",
+            false,
+            true,
+            Extra::Comment(b"header encrypted CMT from rars\n"),
+            b"password",
+            vec![member(
+                b"header-comment-secret.txt",
+                *b"RAR5 header encrypted archive comment payload from rars\n",
+                Some(0x5a21_0000),
+            )],
+        ),
+        case(
+            "header encrypted, compressed comment",
+            false,
+            true,
+            Extra::Comment(b"header encrypted compressed CMT from rars\n"),
+            b"password",
+            vec![member(
+                b"header-compressed-comment-secret.txt",
+                b"header encrypted compressed payload with archive comment\n".repeat(8),
+                Some(0x5a21_0067),
+            )],
+        ),
+        metadata(
+            "header encrypted, metadata",
+            true,
+            b"header-encrypted-metadata.rar",
+            b"password",
+            vec![member(
+                b"header-metadata-secret.txt",
+                *b"header encrypted stored payload with archive metadata\n",
+                Some(0x5a21_0000),
+            )],
+        ),
+        metadata(
+            "header encrypted, compressed metadata",
+            true,
+            b"header-encrypted-compressed-metadata.rar",
+            b"password",
+            vec![member(
+                b"header-secret-compressed-metadata.txt",
+                b"header encrypted compressed metadata payload repeated repeated\n".repeat(8),
+                Some(0x5a21_0000),
+            )],
+        ),
+    ]);
+    #[cfg(feature = "recovery")]
+    cases.extend([
+        case(
+            "recovery",
+            true,
+            false,
+            Extra::Recovery(6),
+            b"password",
+            vec![member(
+                b"secret-recovery.txt",
+                *b"encrypted stored payload with encrypted recovery\n",
+                Some(0x5a21_0000),
+            )],
+        ),
+        case(
+            "compressed recovery",
+            false,
+            false,
+            Extra::Recovery(6),
+            b"password",
+            vec![member(
+                b"secret-compressed-recovery.txt",
+                b"encrypted compressed recovery payload repeated repeated. ".repeat(24),
+                Some(0x5a21_0000),
+            )],
+        ),
+        case(
+            "header encrypted, recovery",
+            true,
+            true,
+            Extra::Recovery(4),
+            b"password",
+            vec![member(
+                b"header-recovery-secret.txt",
+                *b"RAR5 header encrypted recovery payload from rars\n",
+                Some(0x5a21_0000),
+            )],
+        ),
+        case(
+            "header encrypted, compressed recovery",
+            false,
+            true,
+            Extra::Recovery(4),
+            b"password",
+            vec![member(
+                b"header-secret-compressed-recovery.txt",
+                b"header encrypted compressed recovery payload repeated repeated. ".repeat(24),
+                Some(0x5a21_0000),
+            )],
+        ),
+    ]);
+    for case in &cases {
+        assert_encrypted_archive_case(case);
     }
 }
 
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_stored_rar50_archive_metadata_record() {
-    let entries = [entry(
-        b"metadata-secret.txt",
-        b"encrypted stored payload with archive metadata\n",
-    )
-    .with_mtime(Some(0x5a21_0000))
-    .with_attributes(0x20)
-    .with_host_os(3)
-    .with_password(b"password".to_vec())];
-    let features = FeatureSet::store_only();
-    let bytes = write_encrypted_archive_with_comment(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar70, features),
-        None,
-        Some(ArchiveMetadataEntry {
-            name: Some(b"encrypted-metadata.rar"),
-            creation_time: Some(0x01dcd60e_662d7a32),
-        }),
-    )
-    .unwrap();
+#[cfg(feature = "write")]
+struct VolumeSetCase {
+    row: &'static str,
+    password: Option<&'static [u8]>,
+    header_encryption: bool,
+    solid: bool,
+    stored: bool,
+    /// The first member is LZ-coded (method 3) rather than stored.
+    lz: bool,
+    /// Member bytes per volume.
+    payload: u64,
+    recovery: Option<u64>,
+    members: Vec<Member>,
+}
 
-    let archive = Archive::parse(&bytes).unwrap();
-    let metadata = archive.main.archive_metadata().unwrap();
-    assert_eq!(
-        metadata.name.as_deref(),
-        Some(b"encrypted-metadata.rar".as_slice())
+#[cfg(feature = "write")]
+fn write_volume_case(case: &VolumeSetCase) -> Vec<Vec<u8>> {
+    let mut features = FeatureSet::store_only();
+    features.solid = case.solid;
+    features.header_encryption = case.header_encryption;
+    let options = rar50::WriterOptions::new(ArchiveVersion::Rar50, features);
+    let options = if case.stored {
+        stored(options)
+    } else {
+        options
+    };
+    write_volumes(
+        &table_entries(&case.members, case.password),
+        options,
+        case.payload,
+        case.recovery,
+    )
+    .unwrap_or_else(|error| panic!("{}: {error}", case.row))
+}
+
+#[cfg(feature = "write")]
+fn assert_volume_set_case(case: &VolumeSetCase) {
+    let row = case.row;
+    let parts = write_volume_case(case);
+    assert_volume_set_links_its_parts(&parts, case.password.filter(|_| case.header_encryption));
+    assert!(parts.len() >= 2, "{row}");
+    if case.stored {
+        assert!(parts.len() > 2, "{row}");
+    }
+
+    #[cfg(feature = "encryption")]
+    if case.password.is_some() {
+        let again = write_volume_case(case);
+        assert_eq!(parts.len(), again.len(), "{row}");
+        if case.header_encryption {
+            let (salt, iv) = header_encryption_salt_and_first_header_iv(&parts[0]);
+            let (again_salt, again_iv) = header_encryption_salt_and_first_header_iv(&again[0]);
+            assert_ne!(salt, again_salt, "{row}");
+            assert_ne!(iv, again_iv, "{row}");
+            for part in &parts {
+                assert!(
+                    matches!(Archive::parse(part), Err(Error::NeedPassword)),
+                    "{row}"
+                );
+                assert!(
+                    matches!(
+                        Archive::parse_with_password(part, Some(b"wrong")),
+                        Err(Error::WrongPasswordOrCorruptData)
+                    ),
+                    "{row}"
+                );
+            }
+        } else {
+            let archives: Vec<_> = parts
+                .iter()
+                .map(|part| Archive::parse(part).unwrap())
+                .collect();
+            let again: Vec<_> = again
+                .iter()
+                .map(|part| Archive::parse(part).unwrap())
+                .collect();
+            for archive in &archives {
+                assert!(
+                    archive.files().next().is_some_and(|file| file.encrypted),
+                    "{row}"
+                );
+            }
+            let encryption = archives[0].files().next().unwrap().encryption.as_ref();
+            let again_encryption = again[0].files().next().unwrap().encryption.as_ref();
+            let (encryption, again_encryption) = (encryption.unwrap(), again_encryption.unwrap());
+            assert_ne!(encryption.salt, again_encryption.salt, "{row}");
+            assert_ne!(encryption.iv, again_encryption.iv, "{row}");
+            if case.members.len() == 1 {
+                assert!(
+                    matches!(collect_extract_volumes(&archives), Err(Error::NeedPassword)),
+                    "{row}"
+                );
+            }
+        }
+    }
+
+    let archives: Vec<_> = parts
+        .iter()
+        .map(|part| {
+            Archive::parse_with_password(part, case.password)
+                .unwrap_or_else(|error| panic!("{row}: {error}"))
+        })
+        .collect();
+    assert!(
+        archives.iter().all(|archive| archive.main.is_volume()),
+        "{row}"
     );
-    assert_eq!(metadata.creation_time, Some(0x01dcd60e_662d7a32));
-    let extracted = collect_extract_with_password(&archive, Some(b"password")).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
+    let first = archives[0].files().next().unwrap();
+    if case.password.is_some() {
+        assert!(first.encrypted, "{row}");
+    }
+    if case.lz {
+        assert_eq!(first.decoded_compression_info().unwrap().method, 3, "{row}");
+    }
+    if case.solid {
+        assert!(
+            archives.iter().all(|archive| archive.main.is_solid()),
+            "{row}"
+        );
+        assert!(!first.decoded_compression_info().unwrap().solid, "{row}");
+        for later in &case.members[1..] {
+            assert!(
+                archives
+                    .iter()
+                    .flat_map(|archive| archive.files())
+                    .any(|file| file.name == later.name
+                        && file.decoded_compression_info().unwrap().solid),
+                "{row}"
+            );
+        }
+    }
+    if case.members.len() == 1 {
+        let last = archives.last().unwrap().files().next().unwrap();
+        assert!(first.is_split_after(), "{row}");
+        assert!(last.is_split_before(), "{row}");
+        assert!(!last.is_split_after(), "{row}");
+        if case.solid {
+            assert!(!last.decoded_compression_info().unwrap().solid, "{row}");
+        }
+    }
+    if let Some(percent) = case.recovery {
+        for archive in &archives {
+            assert!(archive.main.has_recovery_record(), "{row}");
+            let service = archive
+                .services()
+                .find(|service| service.name != b"RARS")
+                .unwrap();
+            assert_eq!(service.name_lossy(), "RR", "{row}");
+            assert!(!service.encrypted, "{row}");
+            assert_eq!(
+                service.recovery_record().unwrap().unwrap().percent,
+                percent,
+                "{row}"
+            );
+            if case.stored && case.password.is_none() {
+                let locator = archive.main.locator().unwrap();
+                assert_eq!(
+                    locator.recovery_record_offset,
+                    Some((service.block.offset - b"Rar!\x1a\x07\x01\x00".len()) as u64),
+                    "{row}"
+                );
+            }
+            assert_rar5_inline_recovery_chunks(&collect_file(archive, service).unwrap().data);
+        }
+    }
+
+    let extracted = collect_extract_volumes_with_password(&archives, case.password)
+        .unwrap_or_else(|error| panic!("{row}: {error}"));
+    assert_extracted_members(row, &extracted, &case.members);
 }
 
 #[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_compressed_rar50_archive_that_reader_extracts_with_password() {
-    let entries = [entry(b"secret-compressed.txt", b"encrypted compressed RAR5 payload from rars\nencrypted compressed RAR5 payload from rars\n").with_mtime(Some(0x5a21_0055)).with_attributes(0x20).with_host_os(3).with_password(b"secret".to_vec())];
-    let features = FeatureSet::store_only();
-    let first = write_compressed_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-    let second = write_compressed_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&first).unwrap();
-    let second_archive = Archive::parse(&second).unwrap();
-    let file = archive.files().next().unwrap();
-    let second_file = second_archive.files().next().unwrap();
-    assert!(file.encrypted);
-    assert_eq!(file.decoded_compression_info().unwrap().method, 3);
-    let encryption = file.encryption.as_ref().unwrap();
-    let second_encryption = second_file.encryption.as_ref().unwrap();
-    assert_ne!(encryption.salt, second_encryption.salt);
-    assert_ne!(encryption.iv, second_encryption.iv);
-    assert_eq!(file.packed_size() % 16, 0);
-
-    assert!(matches!(
-        collect_extract_with_password(&archive, Some(b"wrong")),
-        Err(Error::AtEntry {
-            name,
-            operation: "decoding",
-            source
-        }) if name == b"secret-compressed.txt"
-            && matches!(*source, Error::WrongPasswordOrCorruptData)
-    ));
-    let extracted = collect_extract_with_password(&archive, Some(b"secret")).unwrap();
-    assert_eq!(extracted[0].name, b"secret-compressed.txt");
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-    assert_eq!(extracted[0].file_time, 0x5a21_0055);
+#[cfg(feature = "write")]
+fn writes_rar50_volume_sets_that_reader_reassembles() {
+    let case = |row: &'static str,
+                password: Option<&'static [u8]>,
+                header_encryption: bool,
+                solid: bool,
+                payload: u64,
+                members: Vec<Member>| VolumeSetCase {
+        row,
+        password,
+        header_encryption,
+        solid,
+        stored: false,
+        lz: false,
+        payload,
+        recovery: None,
+        members,
+    };
+    let split = |name: &'static [u8], line: &[u8], times: usize, mtime: Option<u32>| {
+        vec![member(name, line.repeat(times), mtime)]
+    };
+    let solid_pair = |line: &[u8],
+                      one: &'static [u8],
+                      two: &'static [u8],
+                      repeats: (usize, usize),
+                      times: (Option<u32>, Option<u32>)| {
+        let second = [line, b"second\n"].concat();
+        vec![
+            member(one, line.repeat(repeats.0), times.0),
+            member(two, second.repeat(repeats.1), times.1),
+        ]
+    };
+    #[cfg_attr(not(feature = "encryption"), allow(unused_mut))]
+    let mut cases = vec![
+        case(
+            "solid",
+            None,
+            false,
+            true,
+            32,
+            split(
+                b"solid-compressed-split.txt",
+                b"rar5 solid compressed split payload from rars\n",
+                24,
+                Some(0x5a21_0003),
+            ),
+        ),
+        case(
+            "multi-file solid",
+            None,
+            false,
+            true,
+            32,
+            solid_pair(
+                b"rar5 multi-file solid split shared phrase alpha beta gamma\n",
+                b"solid-split-one.txt",
+                b"solid-split-two.txt",
+                (20, 16),
+                (Some(0x5a21_0011), Some(0x5a21_0012)),
+            ),
+        ),
+    ];
+    #[cfg(feature = "encryption")]
+    cases.extend([
+        VolumeSetCase {
+            stored: true,
+            ..case(
+                "encrypted, stored",
+                Some(b"password"),
+                false,
+                false,
+                97,
+                split(
+                    b"split-secret.txt",
+                    b"RAR5 encrypted stored split payload from rars.\n",
+                    16,
+                    Some(0x5a21_0000),
+                ),
+            )
+        },
+        VolumeSetCase {
+            stored: true,
+            ..case(
+                "header encrypted, stored",
+                Some(b"password"),
+                true,
+                false,
+                97,
+                split(
+                    b"split-header-secret.txt",
+                    b"RAR5 header encrypted stored split payload from rars.\n",
+                    16,
+                    Some(0x5a21_0000),
+                ),
+            )
+        },
+        VolumeSetCase {
+            lz: true,
+            ..case(
+                "encrypted, compressed",
+                Some(b"password"),
+                false,
+                false,
+                32,
+                split(
+                    b"split-secret-compressed50.txt",
+                    b"RAR5 encrypted compressed split payload from rars.\n",
+                    18,
+                    Some(0x5a21_0057),
+                ),
+            )
+        },
+        case(
+            "encrypted, solid",
+            Some(b"password"),
+            false,
+            true,
+            32,
+            split(
+                b"split-solid-secret-compressed50.txt",
+                b"RAR5 encrypted solid compressed split payload from rars.\n",
+                18,
+                Some(0x5a21_0058),
+            ),
+        ),
+        VolumeSetCase {
+            lz: true,
+            ..case(
+                "header encrypted, compressed",
+                Some(b"password"),
+                true,
+                false,
+                32,
+                split(
+                    b"split-header-secret-compressed50.txt",
+                    b"RAR5 header encrypted compressed split payload from rars.\n",
+                    18,
+                    None,
+                ),
+            )
+        },
+        case(
+            "header encrypted, solid",
+            Some(b"password"),
+            true,
+            true,
+            32,
+            split(
+                b"split-header-solid-secret-compressed50.txt",
+                b"RAR5 header encrypted solid compressed split payload from rars.\n",
+                18,
+                None,
+            ),
+        ),
+        case(
+            "encrypted, multi-file solid",
+            Some(b"password"),
+            false,
+            true,
+            96,
+            solid_pair(
+                b"RAR5 encrypted multi-file solid split shared phrase.\n",
+                b"encrypted-solid-split-one.txt",
+                b"encrypted-solid-split-two.txt",
+                (14, 12),
+                (Some(0x5a21_0061), Some(0x5a21_0062)),
+            ),
+        ),
+        case(
+            "header encrypted, multi-file solid",
+            Some(b"password"),
+            true,
+            true,
+            96,
+            solid_pair(
+                b"RAR5 header encrypted multi-file solid split shared phrase.\n",
+                b"header-encrypted-solid-split-one.txt",
+                b"header-encrypted-solid-split-two.txt",
+                (14, 12),
+                (None, None),
+            ),
+        ),
+    ]);
+    #[cfg(feature = "recovery")]
+    cases.extend([
+        VolumeSetCase {
+            recovery: Some(8),
+            ..case(
+                "compressed, recovery",
+                None,
+                false,
+                false,
+                32,
+                split(
+                    b"compressed-split-rr.txt",
+                    b"rar5 compressed recovery split payload from rars\n",
+                    24,
+                    Some(0x5a21_0002),
+                ),
+            )
+        },
+        VolumeSetCase {
+            stored: true,
+            recovery: Some(8),
+            ..case(
+                "stored, recovery",
+                None,
+                false,
+                false,
+                97,
+                split(
+                    b"split50-rr.txt",
+                    b"RAR5 stored recovery volume payload split across generated parts.\n",
+                    12,
+                    Some(0x5a21_0000),
+                ),
+            )
+        },
+    ]);
+    #[cfg(all(feature = "recovery", feature = "encryption"))]
+    cases.extend([
+        VolumeSetCase {
+            stored: true,
+            recovery: Some(8),
+            ..case(
+                "encrypted, stored, recovery",
+                Some(b"password"),
+                false,
+                false,
+                97,
+                split(
+                    b"split-secret-rr.txt",
+                    b"RAR5 encrypted stored recovery split payload from rars.\n",
+                    16,
+                    Some(0x5a21_0000),
+                ),
+            )
+        },
+        VolumeSetCase {
+            recovery: Some(8),
+            ..case(
+                "encrypted, compressed, recovery",
+                Some(b"password"),
+                false,
+                false,
+                32,
+                split(
+                    b"split-secret-compressed-rr.txt",
+                    b"RAR5 encrypted compressed recovery split payload from rars.\n",
+                    18,
+                    Some(0x5a21_0057),
+                ),
+            )
+        },
+    ]);
+    for case in &cases {
+        assert_volume_set_case(case);
+    }
 }
 
 #[test]
@@ -3382,839 +3921,6 @@ fn encrypted_compressed_rar50_writer_stores_member_when_lz_payload_would_grow() 
     assert_eq!(extracted[0].name, b"secret-incompressible.bin");
     assert_eq!(extracted[0].data, data);
     assert_eq!(extracted[0].file_time, 0x5a21_00a1);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_compressed_rar50_archive_metadata_record() {
-    let payload = b"encrypted compressed metadata payload repeated repeated\n".repeat(8);
-    let entries = [entry(b"secret-compressed-metadata.txt", &payload)
-        .with_mtime(Some(0x5a21_0055))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"secret".to_vec())];
-    let features = FeatureSet::store_only();
-    let bytes = write_compressed_archive_with_metadata(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar70, features),
-        Some(ArchiveMetadataEntry {
-            name: Some(b"encrypted-compressed-metadata.rar"),
-            creation_time: Some(0x01dcd60e_662d7a32),
-        }),
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let metadata = archive.main.archive_metadata().unwrap();
-    assert_eq!(
-        metadata.name.as_deref(),
-        Some(b"encrypted-compressed-metadata.rar".as_slice())
-    );
-    let extracted = collect_extract_with_password(&archive, Some(b"secret")).unwrap();
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_solid_compressed_rar50_archive_that_reader_extracts_with_password() {
-    let first = b"encrypted rar50 solid shared phrase alpha beta gamma\n".repeat(16);
-    let second = b"encrypted rar50 solid shared phrase alpha beta gamma\nsecond\n".repeat(8);
-    let entries = [
-        entry(b"encrypted-solid-one.txt", &first)
-            .with_mtime(Some(0x5a21_0061))
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"secret".to_vec()),
-        entry(b"encrypted-solid-two.txt", &second)
-            .with_mtime(Some(0x5a21_0062))
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"secret".to_vec()),
-    ];
-    let mut features = FeatureSet::store_only();
-    features.solid = true;
-    let bytes = write_compressed_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let files: Vec<_> = archive.files().collect();
-    assert!(archive.main.is_solid());
-    assert!(files.iter().all(|file| file.encrypted));
-    assert!(!files[0].decoded_compression_info().unwrap().solid);
-    assert!(files[1].decoded_compression_info().unwrap().solid);
-    let extracted = collect_extract_with_password(&archive, Some(b"secret")).unwrap();
-    assert_eq!(extracted[0].data, first);
-    assert_eq!(extracted[1].data, second);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_rar50_archive_comment_service_that_reader_extracts_with_password() {
-    let entries = [entry(
-        b"secret.txt",
-        b"encrypted stored payload with encrypted comment\n",
-    )
-    .with_mtime(Some(0x5a21_0000))
-    .with_attributes(0x20)
-    .with_host_os(3)
-    .with_password(b"password".to_vec())];
-    let features = FeatureSet::store_only();
-    let bytes = write_encrypted_archive_with_comment(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        Some((b"encrypted CMT from rars\n", b"password")),
-        None,
-    )
-    .unwrap();
-    let second = write_encrypted_archive_with_comment(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        Some((b"encrypted CMT from rars\n", b"password")),
-        None,
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let second_archive = Archive::parse(&second).unwrap();
-    let services: Vec<_> = archive
-        .services()
-        .filter(|service| service.name != b"RARS")
-        .collect();
-    let second_services: Vec<_> = second_archive
-        .services()
-        .filter(|service| service.name != b"RARS")
-        .collect();
-    assert_eq!(services.len(), 1);
-    assert_eq!(services[0].name, b"CMT");
-    assert!(services[0].encrypted);
-    let service_encryption = services[0].encryption.as_ref().unwrap();
-    let second_service_encryption = second_services[0].encryption.as_ref().unwrap();
-    assert_ne!(service_encryption.salt, second_service_encryption.salt);
-    assert_ne!(service_encryption.iv, second_service_encryption.iv);
-    assert!(matches!(
-        collect_file(&archive, services[0]),
-        Err(Error::AtEntry {
-            name,
-            operation: "decoding",
-            source
-        }) if name == b"CMT" && matches!(*source, Error::NeedPassword)
-    ));
-
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let comment = collect_file(
-        &archive,
-        archive
-            .services()
-            .find(|service| service.name != b"RARS")
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(comment.data, b"encrypted CMT from rars\n");
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_compressed_rar50_archive_comment_service_with_password() {
-    let payload = b"encrypted compressed payload with encrypted comment\n".repeat(8);
-    let entries = [entry(b"encrypted-compressed-comment.txt", &payload)
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"secret".to_vec())];
-    let features = FeatureSet::store_only();
-    let bytes = write_encrypted_archive_with_comment(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        Some((b"encrypted compressed CMT from rars\n", b"secret")),
-        None,
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let services: Vec<_> = archive
-        .services()
-        .filter(|service| service.name != b"RARS")
-        .collect();
-    assert_eq!(services.len(), 1);
-    assert_eq!(services[0].name, b"CMT");
-    assert!(services[0].encrypted);
-    assert!(matches!(
-        collect_file(&archive, services[0]),
-        Err(Error::AtEntry {
-            name,
-            operation: "decoding",
-            source
-        }) if name == b"CMT" && matches!(*source, Error::NeedPassword)
-    ));
-
-    let archive = Archive::parse_with_password(&bytes, Some(b"secret")).unwrap();
-    let comment = collect_file(
-        &archive,
-        archive
-            .services()
-            .find(|service| service.name != b"RARS")
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(comment.data, b"encrypted compressed CMT from rars\n");
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
-fn writes_encrypted_rar50_recovery_service_that_reader_extracts_with_password() {
-    let entries = [entry(
-        b"secret-recovery.txt",
-        b"encrypted stored payload with encrypted recovery\n",
-    )
-    .with_mtime(Some(0x5a21_0000))
-    .with_attributes(0x20)
-    .with_host_os(3)
-    .with_password(b"password".to_vec())];
-    let features = FeatureSet::store_only();
-    let bytes = write_stored_archive_with_recovery(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        6,
-    )
-    .unwrap();
-    let second = write_stored_archive_with_recovery(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        6,
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let second_archive = Archive::parse(&second).unwrap();
-    assert!(archive.main.has_recovery_record());
-    let file_encryption = archive.files().next().unwrap().encryption.as_ref().unwrap();
-    let second_file_encryption = second_archive
-        .files()
-        .next()
-        .unwrap()
-        .encryption
-        .as_ref()
-        .unwrap();
-    assert_ne!(file_encryption.salt, second_file_encryption.salt);
-    assert_ne!(file_encryption.iv, second_file_encryption.iv);
-    let service = archive
-        .services()
-        .find(|service| service.name != b"RARS")
-        .unwrap();
-    assert_eq!(service.name, b"RR");
-    assert!(!service.encrypted);
-    let recovery = service.recovery_record().unwrap().unwrap();
-    assert_eq!(recovery.percent, 6);
-
-    let recovery_data = collect_file(&archive, service).unwrap().data;
-    assert!(recovery_data.starts_with(b"{RB}"));
-    assert_eq!(
-        u32::from_le_bytes(recovery_data[0x0c..0x10].try_into().unwrap()) as usize,
-        recovery_data.len()
-    );
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
-fn writes_encrypted_compressed_rar50_recovery_service_that_reader_extracts_with_password() {
-    let payload = b"encrypted compressed recovery payload repeated repeated. ".repeat(24);
-    let entries = [entry(b"secret-compressed-recovery.txt", &payload)
-        .with_mtime(Some(0x5a21_0000))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec())];
-    let features = FeatureSet::store_only();
-    let bytes = write_compressed_archive_with_recovery(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        6,
-    )
-    .unwrap();
-    let second = write_compressed_archive_with_recovery(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        6,
-    )
-    .unwrap();
-
-    let archive = Archive::parse(&bytes).unwrap();
-    let second_archive = Archive::parse(&second).unwrap();
-    assert!(archive.main.has_recovery_record());
-    let file_encryption = archive.files().next().unwrap().encryption.as_ref().unwrap();
-    let second_file_encryption = second_archive
-        .files()
-        .next()
-        .unwrap()
-        .encryption
-        .as_ref()
-        .unwrap();
-    assert_ne!(file_encryption.salt, second_file_encryption.salt);
-    assert_ne!(file_encryption.iv, second_file_encryption.iv);
-    let service = archive
-        .services()
-        .find(|service| service.name != b"RARS")
-        .unwrap();
-    assert_eq!(service.name, b"RR");
-    assert!(!service.encrypted);
-    assert_eq!(service.recovery_record().unwrap().unwrap().percent, 6);
-    let recovery_data = collect_file(&archive, service).unwrap().data;
-    assert!(recovery_data.starts_with(b"{RB}"));
-
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_rar50_archive_that_reader_extracts_with_password() {
-    let entries = [entry(
-        b"header-secret.txt",
-        b"RAR5 header encrypted stored payload from rars\n",
-    )
-    .with_mtime(Some(0x5a21_0000))
-    .with_attributes(0x20)
-    .with_host_os(3)
-    .with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_stored_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-    let second = write_stored_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-    let (salt, first_header_iv) = header_encryption_salt_and_first_header_iv(&bytes);
-    let (second_salt, second_first_header_iv) = header_encryption_salt_and_first_header_iv(&second);
-    assert_ne!(salt, second_salt);
-    assert_ne!(first_header_iv, second_first_header_iv);
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    assert!(matches!(
-        Archive::parse_with_password(&bytes, Some(b"wrong")),
-        Err(Error::WrongPasswordOrCorruptData)
-    ));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    assert_eq!(archive.files().next().unwrap().name, b"header-secret.txt");
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_compressed_rar50_archive_that_reader_extracts_with_password() {
-    let entries = [entry(b"header-compressed-secret.txt", b"RAR5 header encrypted compressed payload from rars\nRAR5 header encrypted compressed payload from rars\n").with_mtime(Some(0x5a21_0056)).with_attributes(0x20).with_host_os(3).with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_compressed_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-    let second = write_compressed_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-    let (salt, first_header_iv) = header_encryption_salt_and_first_header_iv(&bytes);
-    let (second_salt, second_first_header_iv) = header_encryption_salt_and_first_header_iv(&second);
-    assert_ne!(salt, second_salt);
-    assert_ne!(first_header_iv, second_first_header_iv);
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    assert!(matches!(
-        Archive::parse_with_password(&bytes, Some(b"wrong")),
-        Err(Error::WrongPasswordOrCorruptData)
-    ));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let file = archive.files().next().unwrap();
-    assert_eq!(file.name, b"header-compressed-secret.txt");
-    assert_eq!(file.decoded_compression_info().unwrap().method, 3);
-    assert!(file.encrypted);
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-    assert_eq!(extracted[0].file_time, 0x5a21_0056);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_solid_compressed_rar50_archive_that_reader_extracts_with_password() {
-    let first = b"header encrypted rar50 solid shared phrase alpha beta gamma\n".repeat(16);
-    let second = b"header encrypted rar50 solid shared phrase alpha beta gamma\nsecond\n".repeat(8);
-    let entries = [
-        entry(b"header-solid-one.txt", &first)
-            .with_mtime(Some(0x5a21_0063))
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec()),
-        entry(b"header-solid-two.txt", &second)
-            .with_mtime(Some(0x5a21_0064))
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec()),
-    ];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    features.solid = true;
-    let bytes = write_compressed_archive(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-    )
-    .unwrap();
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let files: Vec<_> = archive.files().collect();
-    assert!(archive.main.is_solid());
-    assert!(files.iter().all(|file| file.encrypted));
-    assert!(!files[0].decoded_compression_info().unwrap().solid);
-    assert!(files[1].decoded_compression_info().unwrap().solid);
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, first);
-    assert_eq!(extracted[1].data, second);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_rar50_archive_comment_service_that_reader_extracts_with_password() {
-    let entries = [entry(
-        b"header-comment-secret.txt",
-        b"RAR5 header encrypted archive comment payload from rars\n",
-    )
-    .with_mtime(Some(0x5a21_0000))
-    .with_attributes(0x20)
-    .with_host_os(3)
-    .with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_encrypted_archive_with_comment(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        Some((b"header encrypted CMT from rars\n", b"password")),
-        None,
-    )
-    .unwrap();
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let services: Vec<_> = archive
-        .services()
-        .filter(|service| service.name != b"RARS")
-        .collect();
-    assert_eq!(services.len(), 1);
-    assert_eq!(services[0].name, b"CMT");
-    assert!(services[0].encrypted);
-    let comment = collect_file(&archive, services[0]).unwrap();
-    assert_eq!(comment.data, b"header encrypted CMT from rars\n");
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_compressed_rar50_archive_comment_service_with_password() {
-    let payload = b"header encrypted compressed payload with archive comment\n".repeat(8);
-    let entries = [entry(b"header-compressed-comment-secret.txt", &payload)
-        .with_mtime(Some(0x5a21_0067))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_encrypted_archive_with_comment(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        Some((b"header encrypted compressed CMT from rars\n", b"password")),
-        None,
-    )
-    .unwrap();
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let services: Vec<_> = archive
-        .services()
-        .filter(|service| service.name != b"RARS")
-        .collect();
-    assert_eq!(services.len(), 1);
-    assert_eq!(services[0].name, b"CMT");
-    assert!(services[0].encrypted);
-    let comment = collect_file(&archive, services[0]).unwrap();
-    assert_eq!(comment.data, b"header encrypted compressed CMT from rars\n");
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_rar50_archive_metadata_record() {
-    let entries = [entry(
-        b"header-metadata-secret.txt",
-        b"header encrypted stored payload with archive metadata\n",
-    )
-    .with_mtime(Some(0x5a21_0000))
-    .with_attributes(0x20)
-    .with_host_os(3)
-    .with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_encrypted_archive_with_comment(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar70, features),
-        None,
-        Some(ArchiveMetadataEntry {
-            name: Some(b"header-encrypted-metadata.rar"),
-            creation_time: Some(0x01dcd60e_662d7a32),
-        }),
-    )
-    .unwrap();
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let metadata = archive.main.archive_metadata().unwrap();
-    assert_eq!(
-        metadata.name.as_deref(),
-        Some(b"header-encrypted-metadata.rar".as_slice())
-    );
-    assert_eq!(metadata.creation_time, Some(0x01dcd60e_662d7a32));
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
-fn writes_header_encrypted_rar50_recovery_service_that_reader_extracts_with_password() {
-    let entries = [entry(
-        b"header-recovery-secret.txt",
-        b"RAR5 header encrypted recovery payload from rars\n",
-    )
-    .with_mtime(Some(0x5a21_0000))
-    .with_attributes(0x20)
-    .with_host_os(3)
-    .with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_stored_archive_with_recovery(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        4,
-    )
-    .unwrap();
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    assert!(archive.main.has_recovery_record());
-    let service = archive
-        .services()
-        .find(|service| service.name != b"RARS")
-        .unwrap();
-    assert_eq!(service.name, b"RR");
-    assert!(!service.encrypted);
-    let recovery = service.recovery_record().unwrap().unwrap();
-    assert_eq!(recovery.percent, 4);
-    let recovery_data = collect_file(&archive, service).unwrap().data;
-    assert!(recovery_data.starts_with(b"{RB}"));
-    assert_eq!(
-        u32::from_le_bytes(recovery_data[0x0c..0x10].try_into().unwrap()) as usize,
-        recovery_data.len()
-    );
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, entry_data(&entries[0]));
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
-fn writes_header_encrypted_compressed_rar50_recovery_service_that_reader_extracts_with_password() {
-    let payload = b"header encrypted compressed recovery payload repeated repeated. ".repeat(24);
-    let entries = [entry(b"header-secret-compressed-recovery.txt", &payload)
-        .with_mtime(Some(0x5a21_0000))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_compressed_archive_with_recovery(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        4,
-    )
-    .unwrap();
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    assert!(archive.main.has_recovery_record());
-    let service = archive
-        .services()
-        .find(|service| service.name != b"RARS")
-        .unwrap();
-    assert_eq!(service.name, b"RR");
-    assert!(!service.encrypted);
-    assert_eq!(service.recovery_record().unwrap().unwrap().percent, 4);
-    let recovery_data = collect_file(&archive, service).unwrap().data;
-    assert!(recovery_data.starts_with(b"{RB}"));
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_compressed_rar50_archive_metadata_record() {
-    let payload = b"header encrypted compressed metadata payload repeated repeated\n".repeat(8);
-    let entries = [entry(b"header-secret-compressed-metadata.txt", &payload)
-        .with_mtime(Some(0x5a21_0000))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec())];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let bytes = write_compressed_archive_with_metadata(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar70, features),
-        Some(ArchiveMetadataEntry {
-            name: Some(b"header-encrypted-compressed-metadata.rar"),
-            creation_time: Some(0x01dcd60e_662d7a32),
-        }),
-    )
-    .unwrap();
-
-    assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
-    let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
-    let metadata = archive.main.archive_metadata().unwrap();
-    assert_eq!(
-        metadata.name.as_deref(),
-        Some(b"header-encrypted-compressed-metadata.rar".as_slice())
-    );
-    let extracted = collect_extract(&archive).unwrap();
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_stored_rar50_volume_set_that_reader_reassembles_with_password() {
-    let payload = b"RAR5 encrypted stored split payload from rars.\n".repeat(16);
-    let entry = entry(b"split-secret.txt", &payload)
-        .with_mtime(Some(0x5a21_0000))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let features = FeatureSet::store_only();
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        stored(rar50::WriterOptions::new(ArchiveVersion::Rar50, features)),
-        97,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-    let second_parts = write_volumes(
-        std::slice::from_ref(&entry),
-        stored(rar50::WriterOptions::new(ArchiveVersion::Rar50, features)),
-        97,
-        None,
-    )
-    .unwrap();
-    assert!(parts.len() > 2);
-    assert_eq!(parts.len(), second_parts.len());
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    let second_archives: Vec<_> = second_parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    assert!(archives
-        .iter()
-        .all(|archive| archive.files().next().is_some_and(|file| file.encrypted)));
-    let first_encryption = archives[0]
-        .files()
-        .next()
-        .unwrap()
-        .encryption
-        .as_ref()
-        .unwrap();
-    let second_encryption = second_archives[0]
-        .files()
-        .next()
-        .unwrap()
-        .encryption
-        .as_ref()
-        .unwrap();
-    assert_ne!(first_encryption.salt, second_encryption.salt);
-    assert_ne!(first_encryption.iv, second_encryption.iv);
-    assert!(matches!(
-        collect_extract_volumes(&archives),
-        Err(Error::NeedPassword)
-    ));
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse_with_password(part, Some(b"password")).unwrap())
-        .collect();
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].name, b"split-secret.txt");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
-fn writes_encrypted_stored_rar50_volume_set_with_recovery_records() {
-    let payload = b"RAR5 encrypted stored recovery split payload from rars.\n".repeat(16);
-    let entry = entry(b"split-secret-rr.txt", &payload)
-        .with_mtime(Some(0x5a21_0000))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let features = FeatureSet::store_only();
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        stored(rar50::WriterOptions::new(ArchiveVersion::Rar50, features)),
-        97,
-        Some(8),
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse_with_password(part, Some(b"password")).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    assert!(archives
-        .iter()
-        .all(|archive| archive.main.has_recovery_record()));
-    for archive in &archives {
-        let service = archive
-            .services()
-            .find(|service| service.name != b"RARS")
-            .unwrap();
-        assert_eq!(service.name_lossy(), "RR");
-        assert!(!service.encrypted);
-        assert_eq!(service.recovery_record().unwrap().unwrap().percent, 8);
-        assert_rar5_inline_recovery_chunks(&collect_file(archive, service).unwrap().data);
-    }
-
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].name, b"split-secret-rr.txt");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_stored_rar50_volume_set_that_reader_reassembles_with_password() {
-    let payload = b"RAR5 header encrypted stored split payload from rars.\n".repeat(16);
-    let entry = entry(b"split-header-secret.txt", &payload)
-        .with_mtime(Some(0x5a21_0000))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        stored(rar50::WriterOptions::new(ArchiveVersion::Rar50, features)),
-        97,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, Some(b"password"));
-    let second_parts = write_volumes(
-        std::slice::from_ref(&entry),
-        stored(rar50::WriterOptions::new(ArchiveVersion::Rar50, features)),
-        97,
-        None,
-    )
-    .unwrap();
-    assert!(parts.len() > 2);
-    assert_eq!(parts.len(), second_parts.len());
-    let (salt, first_header_iv) = header_encryption_salt_and_first_header_iv(&parts[0]);
-    let (second_salt, second_first_header_iv) =
-        header_encryption_salt_and_first_header_iv(&second_parts[0]);
-    assert_ne!(salt, second_salt);
-    assert_ne!(first_header_iv, second_first_header_iv);
-    assert!(parts
-        .iter()
-        .all(|part| matches!(Archive::parse(part), Err(Error::NeedPassword))));
-    assert!(parts.iter().all(|part| matches!(
-        Archive::parse_with_password(part, Some(b"wrong")),
-        Err(Error::WrongPasswordOrCorruptData)
-    )));
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse_with_password(part, Some(b"password")).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted[0].name, b"split-header-secret.txt");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_compressed_rar50_volume_set_that_reader_reassembles_with_password() {
-    let payload = b"RAR5 encrypted compressed split payload from rars.\n".repeat(18);
-    let entry = entry(b"split-secret-compressed50.txt", &payload)
-        .with_mtime(Some(0x5a21_0057))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let features = FeatureSet::store_only();
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-    let second_parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-
-    assert!(parts.len() >= 2);
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    let second_archives: Vec<_> = second_parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    let first = archives[0].files().next().unwrap();
-    let second_first = second_archives[0].files().next().unwrap();
-    assert!(first.encrypted);
-    assert_eq!(first.decoded_compression_info().unwrap().method, 3);
-    let encryption = first.encryption.as_ref().unwrap();
-    let second_encryption = second_first.encryption.as_ref().unwrap();
-    assert_ne!(encryption.salt, second_encryption.salt);
-    assert_ne!(encryption.iv, second_encryption.iv);
-
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
-    assert_eq!(extracted[0].name, b"split-secret-compressed50.txt");
-    assert_eq!(extracted[0].data, payload);
-    assert_eq!(extracted[0].file_time, 0x5a21_0057);
 }
 
 #[test]
@@ -4253,267 +3959,9 @@ fn encrypted_compressed_rar50_volume_writer_stores_member_when_lz_payload_would_
 }
 
 #[test]
-#[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
-fn writes_encrypted_compressed_rar50_volume_set_with_recovery_records() {
-    let payload = b"RAR5 encrypted compressed recovery split payload from rars.\n".repeat(18);
-    let entry = entry(b"split-secret-compressed-rr.txt", &payload)
-        .with_mtime(Some(0x5a21_0057))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let features = FeatureSet::store_only();
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        Some(8),
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse_with_password(part, Some(b"password")).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_volume()));
-    assert!(archives
-        .iter()
-        .all(|archive| archive.main.has_recovery_record()));
-    for archive in &archives {
-        let service = archive
-            .services()
-            .find(|service| service.name != b"RARS")
-            .unwrap();
-        assert_eq!(service.name_lossy(), "RR");
-        assert!(!service.encrypted);
-        assert_eq!(service.recovery_record().unwrap().unwrap().percent, 8);
-        assert_rar5_inline_recovery_chunks(&collect_file(archive, service).unwrap().data);
-    }
-
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted[0].name, b"split-secret-compressed-rr.txt");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_solid_compressed_rar50_volume_set_that_reader_reassembles_with_password() {
-    let payload = b"RAR5 encrypted solid compressed split payload from rars.\n".repeat(18);
-    let entry = entry(b"split-solid-secret-compressed50.txt", &payload)
-        .with_mtime(Some(0x5a21_0058))
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let mut features = FeatureSet::store_only();
-    features.solid = true;
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_solid()));
-    let first = archives[0].files().next().unwrap();
-    assert!(first.encrypted);
-    assert!(!first.decoded_compression_info().unwrap().solid);
-
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
-    assert_eq!(extracted[0].name, b"split-solid-secret-compressed50.txt");
-    assert_eq!(extracted[0].data, payload);
-    assert_eq!(extracted[0].file_time, 0x5a21_0058);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_compressed_rar50_volume_set_that_reader_reassembles_with_password() {
-    let payload = b"RAR5 header encrypted compressed split payload from rars.\n".repeat(18);
-    let entry = entry(b"split-header-secret-compressed50.txt", &payload)
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, Some(b"password"));
-    let second_parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-    let (salt, first_header_iv) = header_encryption_salt_and_first_header_iv(&parts[0]);
-    let (second_salt, second_first_header_iv) =
-        header_encryption_salt_and_first_header_iv(&second_parts[0]);
-    assert_ne!(salt, second_salt);
-    assert_ne!(first_header_iv, second_first_header_iv);
-    assert!(matches!(
-        Archive::parse(&parts[0]),
-        Err(Error::NeedPassword)
-    ));
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse_with_password(part, Some(b"password")).unwrap())
-        .collect();
-    let first = archives[0].files().next().unwrap();
-    assert!(first.encrypted);
-    assert_eq!(first.decoded_compression_info().unwrap().method, 3);
-
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted[0].name, b"split-header-secret-compressed50.txt");
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_solid_compressed_rar50_volume_set_that_reader_reassembles_with_password()
-{
-    let payload = b"RAR5 header encrypted solid compressed split payload from rars.\n".repeat(18);
-    let entry = entry(b"split-header-solid-secret-compressed50.txt", &payload)
-        .with_attributes(0x20)
-        .with_host_os(3)
-        .with_password(b"password".to_vec());
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    features.solid = true;
-    let parts = write_volumes(
-        std::slice::from_ref(&entry),
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        32,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, Some(b"password"));
-    assert!(matches!(
-        Archive::parse(&parts[0]),
-        Err(Error::NeedPassword)
-    ));
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse_with_password(part, Some(b"password")).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_solid()));
-    let first = archives[0].files().next().unwrap();
-    assert!(first.encrypted);
-    assert!(!first.decoded_compression_info().unwrap().solid);
-
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(
-        extracted[0].name,
-        b"split-header-solid-secret-compressed50.txt"
-    );
-    assert_eq!(extracted[0].data, payload);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_encrypted_multi_file_solid_compressed_rar50_volume_set_that_reader_reassembles() {
-    let first = b"RAR5 encrypted multi-file solid split shared phrase.\n".repeat(14);
-    let second = b"RAR5 encrypted multi-file solid split shared phrase.\nsecond\n".repeat(12);
-    let entries = [
-        entry(b"encrypted-solid-split-one.txt", &first)
-            .with_mtime(Some(0x5a21_0061))
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec()),
-        entry(b"encrypted-solid-split-two.txt", &second)
-            .with_mtime(Some(0x5a21_0062))
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec()),
-    ];
-    let mut features = FeatureSet::store_only();
-    features.solid = true;
-    let parts = write_volumes(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        96,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, None);
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse(part).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_solid()));
-    assert!(archives
-        .iter()
-        .flat_map(|archive| archive.files())
-        .any(|file| file.name == b"encrypted-solid-split-two.txt"
-            && file.decoded_compression_info().unwrap().solid));
-
-    let extracted = collect_extract_volumes_with_password(&archives, Some(b"password")).unwrap();
-    assert_eq!(extracted[0].name, b"encrypted-solid-split-one.txt");
-    assert_eq!(extracted[0].data, first);
-    assert_eq!(extracted[1].name, b"encrypted-solid-split-two.txt");
-    assert_eq!(extracted[1].data, second);
-}
-
-#[test]
-#[cfg(all(feature = "write", feature = "encryption"))]
-fn writes_header_encrypted_multi_file_solid_compressed_rar50_volume_set_that_reader_reassembles() {
-    let first = b"RAR5 header encrypted multi-file solid split shared phrase.\n".repeat(14);
-    let second =
-        b"RAR5 header encrypted multi-file solid split shared phrase.\nsecond\n".repeat(12);
-    let entries = [
-        entry(b"header-encrypted-solid-split-one.txt", &first)
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec()),
-        entry(b"header-encrypted-solid-split-two.txt", &second)
-            .with_attributes(0x20)
-            .with_host_os(3)
-            .with_password(b"password".to_vec()),
-    ];
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = true;
-    features.solid = true;
-    let parts = write_volumes(
-        &entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features),
-        96,
-        None,
-    )
-    .unwrap();
-    assert_volume_set_links_its_parts(&parts, Some(b"password"));
-    assert!(matches!(
-        Archive::parse(&parts[0]),
-        Err(Error::NeedPassword)
-    ));
-
-    let archives: Vec<_> = parts
-        .iter()
-        .map(|part| Archive::parse_with_password(part, Some(b"password")).unwrap())
-        .collect();
-    assert!(archives.iter().all(|archive| archive.main.is_solid()));
-    let extracted = collect_extract_volumes(&archives).unwrap();
-    assert_eq!(extracted[0].name, b"header-encrypted-solid-split-one.txt");
-    assert_eq!(extracted[0].data, first);
-    assert_eq!(extracted[1].name, b"header-encrypted-solid-split-two.txt");
-    assert_eq!(extracted[1].data, second);
-}
-
-#[test]
 #[cfg(feature = "encryption")]
 fn decrypts_rar50_crc32_mac_file_with_password() {
-    let bytes = std::fs::read(fixture("password_crc32.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/password_crc32.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
     let files: Vec<_> = archive.files().collect();
@@ -4542,7 +3990,7 @@ fn decrypts_rar50_crc32_mac_file_with_password() {
 #[test]
 #[cfg(feature = "encryption")]
 fn decrypts_rar50_blake2_mac_file_with_password() {
-    let bytes = std::fs::read(fixture("password_aes.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/password_aes.rar")).unwrap();
     let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
 
     let files: Vec<_> = archive.files().collect();
@@ -4558,7 +4006,7 @@ fn decrypts_rar50_blake2_mac_file_with_password() {
 #[test]
 #[cfg(feature = "encryption")]
 fn rejects_wrong_password_for_rar50_encrypted_file() {
-    let bytes = std::fs::read(fixture("password_crc32.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/password_crc32.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
     assert!(matches!(
@@ -4574,7 +4022,7 @@ fn rejects_wrong_password_for_rar50_encrypted_file() {
 #[test]
 #[cfg(feature = "encryption")]
 fn rejects_rar50_header_encrypted_archive_without_or_with_wrong_password() {
-    let bytes = std::fs::read(fixture("header_encrypted.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/header_encrypted.rar")).unwrap();
 
     assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
     assert!(matches!(
@@ -4586,7 +4034,7 @@ fn rejects_rar50_header_encrypted_archive_without_or_with_wrong_password() {
 #[test]
 #[cfg(feature = "encryption")]
 fn rejects_unsupported_rar50_header_encryption_version() {
-    let mut bytes = std::fs::read(fixture("header_encrypted.rar")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/header_encrypted.rar")).unwrap();
     let start = 8; // RAR5 signature length.
     let mut pos = start + 4; // Header CRC32.
     let read_vint = |pos: &mut usize| {
@@ -4624,7 +4072,7 @@ fn rejects_unsupported_rar50_header_encryption_version() {
 #[test]
 #[cfg(feature = "encryption")]
 fn parses_rar50_header_encryption_without_optional_password_check() {
-    let mut bytes = std::fs::read(fixture("header_encrypted.rar")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/header_encrypted.rar")).unwrap();
     // This fixture has a one-byte header size and the check value is the last
     // 12 bytes of HEAD_CRYPT. RARLAB marks that field optional; reference
     // UnRAR also tests the archive after removing it and fixing size and CRC.
@@ -4644,7 +4092,7 @@ fn parses_rar50_header_encryption_without_optional_password_check() {
 #[test]
 #[cfg(feature = "encryption")]
 fn parses_and_extracts_rar50_header_encrypted_archive_with_password() {
-    let bytes = std::fs::read(fixture("header_encrypted.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/header_encrypted.rar")).unwrap();
     let archive = Archive::parse_with_password(&bytes, Some(b"password")).unwrap();
 
     let files: Vec<_> = archive.files().collect();
@@ -4661,7 +4109,7 @@ fn parses_and_extracts_rar50_header_encrypted_archive_with_password() {
 #[cfg(feature = "encryption")]
 fn parses_rar50_header_encrypted_archive_from_path_with_password() {
     let archive =
-        Archive::parse_path_with_password(fixture("header_encrypted.rar"), Some(b"password"))
+        Archive::parse_path_with_password(fixture("rar50/header_encrypted.rar"), Some(b"password"))
             .unwrap();
     let files: Vec<_> = archive.files().collect();
 
@@ -4674,7 +4122,7 @@ fn parses_rar50_header_encrypted_archive_from_path_with_password() {
 #[test]
 #[cfg(feature = "encryption")]
 fn parses_winrar721_header_encrypted_quick_open_archive_with_password() {
-    let bytes = std::fs::read(fixture("winrar721_header_encrypted_quickopen.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/winrar721_header_encrypted_quickopen.rar")).unwrap();
 
     assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
     assert!(matches!(
@@ -4703,7 +4151,7 @@ fn parses_winrar721_header_encrypted_quick_open_archive_with_password() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extracts_rar50_header_encrypted_comment_service_with_password() {
-    let bytes = std::fs::read(fixture("header_encrypted_comment.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/header_encrypted_comment.rar")).unwrap();
 
     assert!(matches!(Archive::parse(&bytes), Err(Error::NeedPassword)));
     assert!(matches!(
@@ -4747,7 +4195,7 @@ fn extract_to_reports_rar50_entry_context_on_write_failure() {
         }
     }
 
-    let bytes = std::fs::read(fixture("stored.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/stored.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
     let error = archive
@@ -4765,7 +4213,7 @@ fn extract_to_reports_rar50_entry_context_on_write_failure() {
 
 #[test]
 fn parses_and_extracts_rar50_stored_file_from_path() {
-    let archive = Archive::parse_path(fixture("stored.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/stored.rar")).unwrap();
 
     let files: Vec<_> = archive.files().collect();
     assert_eq!(files.len(), 1);
@@ -4780,7 +4228,7 @@ fn parses_and_extracts_rar50_stored_file_from_path() {
 #[test]
 fn parses_rar50_sfx_prefixed_stored_file() {
     let mut bytes = b"small fake sfx prefix".to_vec();
-    bytes.extend_from_slice(&std::fs::read(fixture("stored.rar")).unwrap());
+    bytes.extend_from_slice(&std::fs::read(fixture("rar50/stored.rar")).unwrap());
     let archive = Archive::parse(&bytes).unwrap();
 
     assert_eq!(archive.sfx_offset, b"small fake sfx prefix".len());
@@ -4794,7 +4242,7 @@ fn parses_rar50_sfx_prefixed_stored_file() {
 
 #[test]
 fn extracts_rar50_empty_file_with_blake2_hash_record() {
-    let bytes = std::fs::read(fixture("empty_file.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/empty_file.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     let file = archive.files().next().unwrap();
 
@@ -4814,7 +4262,7 @@ fn extracts_rar50_empty_file_with_blake2_hash_record() {
 
 #[test]
 fn verifies_rar50_blake2_hash_record_on_stored_file() {
-    let archive = Archive::parse_path(fixture("stored_blake2.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/stored_blake2.rar")).unwrap();
     let file = archive.files().next().unwrap();
 
     assert_eq!(file.name, b"hello.txt");
@@ -4829,7 +4277,7 @@ fn verifies_rar50_blake2_hash_record_on_stored_file() {
 
 #[test]
 fn rejects_corrupt_rar50_stored_payload_hash_when_blake2_is_present() {
-    let mut bytes = std::fs::read(fixture("stored_blake2.rar")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/stored_blake2.rar")).unwrap();
     let needle = b"Hello, RAR 5.0 fixture world.\n";
     let offset = bytes
         .windows(needle.len())
@@ -4850,7 +4298,7 @@ fn rejects_corrupt_rar50_stored_payload_hash_when_blake2_is_present() {
 
 #[test]
 fn ignores_unknown_rar50_file_hash_records_when_extracting() {
-    let bytes = std::fs::read(fixture("wild/invalid_hash_valid_htime_exfld.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/wild/invalid_hash_valid_htime_exfld.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
     let extracted = collect_extract(&archive).unwrap();
@@ -4870,7 +4318,7 @@ fn skips_rar50_redirection_entries_when_extracting() {
         "wild/symlink.rar",
         "wild/rarfile_hlink.rar",
     ] {
-        let bytes = std::fs::read(fixture(fixture_name)).unwrap();
+        let bytes = std::fs::read(fixture(format!("rar50/{fixture_name}"))).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
 
         let extracted = collect_extract(&archive).unwrap();
@@ -4896,7 +4344,7 @@ fn reports_rar50_redirection_entries_when_requested() {
         "wild/symlink.rar",
         "wild/rarfile_hlink.rar",
     ] {
-        let bytes = std::fs::read(fixture(fixture_name)).unwrap();
+        let bytes = std::fs::read(fixture(format!("rar50/{fixture_name}"))).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
         let redirections = RefCell::new(Vec::new());
 
@@ -4905,7 +4353,7 @@ fn reports_rar50_redirection_entries_when_requested() {
                 read_options(None),
                 |_meta| {
                     let data = Rc::new(RefCell::new(Vec::new()));
-                    let writer: Box<dyn Write> = Box::new(CollectWriter { data });
+                    let writer: Box<dyn Write> = Box::new(Capture(data));
                     Ok(writer)
                 },
                 |meta, redirection| {
@@ -4945,7 +4393,7 @@ fn extracts_wild_rar50_solid_archives_with_redundant_filter_records() {
         "wild/libarchive_solid.rar",
         "wild/libarchive_multiple_files_solid.rar",
     ] {
-        let bytes = std::fs::read(fixture(fixture_name)).unwrap();
+        let bytes = std::fs::read(fixture(format!("rar50/{fixture_name}"))).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
 
         let extracted = collect_extract(&archive).unwrap();
@@ -4963,7 +4411,7 @@ fn extracts_wild_rar50_solid_archives_with_redundant_filter_records() {
 
 #[test]
 fn rejects_truncated_wild_rar50_loop_fixture_without_integrity_records() {
-    let bytes = std::fs::read(fixture("wild/libarchive_loop_bug.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/wild/libarchive_loop_bug.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     let file = archive.files().next().unwrap();
     assert_eq!(file.unpacked_size, 196_608);
@@ -4987,7 +4435,7 @@ fn rejects_truncated_wild_rar50_loop_fixture_without_integrity_records() {
 
 #[test]
 fn parses_rar50_multifile_stored_archive() {
-    let bytes = std::fs::read(fixture("multifile.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/multifile.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
 
     let files: Vec<_> = archive.files().collect();
@@ -5009,7 +4457,7 @@ fn parses_rar50_multifile_stored_archive() {
 
 #[test]
 fn extracts_rar50_solid_archive() {
-    let archive = Archive::parse_path(fixture("solid.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/solid.rar")).unwrap();
 
     assert!(archive.main.is_solid());
     let files: Vec<_> = archive.files().collect();
@@ -5049,7 +4497,7 @@ fn accepts_nonzero_encrypted_stored_padding_in_streaming_extraction() {
 
 #[test]
 fn rar50_solid_extraction_uses_file_compression_info_flag() {
-    let mut archive = Archive::parse_path(fixture("solid.rar")).unwrap();
+    let mut archive = Archive::parse_path(fixture("rar50/solid.rar")).unwrap();
     archive.main.archive_flags = 0;
 
     assert!(!archive.main.is_solid());
@@ -5065,9 +4513,9 @@ fn rar50_solid_extraction_uses_file_compression_info_flag() {
 #[test]
 fn extracts_rar50_compressed_multivolume_archive() {
     let volumes = [
-        Archive::parse_path(fixture("multivol.part1.rar")).unwrap(),
-        Archive::parse_path(fixture("multivol.part2.rar")).unwrap(),
-        Archive::parse_path(fixture("multivol.part3.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/multivol.part1.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/multivol.part2.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/multivol.part3.rar")).unwrap(),
     ];
 
     assert!(volumes.iter().all(|archive| archive.main.is_volume()));
@@ -5087,9 +4535,9 @@ fn extracts_rar50_compressed_multivolume_archive() {
 #[test]
 fn extracts_rar50_stored_multivolume_archive() {
     let volumes = [
-        Archive::parse_path(fixture("stored_multivol.part1.rar")).unwrap(),
-        Archive::parse_path(fixture("stored_multivol.part2.rar")).unwrap(),
-        Archive::parse_path(fixture("stored_multivol.part3.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/stored_multivol.part1.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/stored_multivol.part2.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/stored_multivol.part3.rar")).unwrap(),
     ];
 
     let extracted = collect_extract_volumes(&volumes).unwrap();
@@ -5103,12 +4551,12 @@ fn extracts_rar50_stored_multivolume_archive() {
 #[test]
 fn extracts_rar50_solid_multivolume_archive() {
     let volumes = [
-        Archive::parse_path(fixture("solid_multivol.part01.rar")).unwrap(),
-        Archive::parse_path(fixture("solid_multivol.part02.rar")).unwrap(),
-        Archive::parse_path(fixture("solid_multivol.part03.rar")).unwrap(),
-        Archive::parse_path(fixture("solid_multivol.part04.rar")).unwrap(),
-        Archive::parse_path(fixture("solid_multivol.part05.rar")).unwrap(),
-        Archive::parse_path(fixture("solid_multivol.part06.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/solid_multivol.part01.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/solid_multivol.part02.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/solid_multivol.part03.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/solid_multivol.part04.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/solid_multivol.part05.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/solid_multivol.part06.rar")).unwrap(),
     ];
 
     let extracted = collect_extract_volumes(&volumes).unwrap();
@@ -5138,7 +4586,9 @@ fn rar50_refuses_a_volume_set_that_changes_encryption_partway() {
         "header_encrypted_stored_multivol.part3.rar",
     ]
     .iter()
-    .filter_map(|name| Archive::parse_path_with_password(fixture(name), Some(b"password")).ok())
+    .filter_map(|name| {
+        Archive::parse_path_with_password(fixture(format!("rar50/{name}")), Some(b"password")).ok()
+    })
     .collect();
 
     assert_eq!(
@@ -5165,17 +4615,87 @@ fn rar50_refuses_a_volume_set_that_changes_encryption_partway() {
 /// a reader that rejects too early breaks archives the reference reads.
 #[test]
 fn rar50_refuses_an_unknown_algorithm_version_only_when_it_must_decompress() {
-    let compressed = Archive::parse_path(fixture("algorithm_version_2.rar")).unwrap();
+    let compressed = Archive::parse_path(fixture("rar50/algorithm_version_2.rar")).unwrap();
     assert!(matches!(
         collect_extract(&compressed),
         Err(Error::AtEntry { source, .. })
             if matches!(*source, Error::UnsupportedFeature { .. })
     ));
 
-    let stored = Archive::parse_path(fixture("algorithm_version_2_stored.rar")).unwrap();
+    let stored = Archive::parse_path(fixture("rar50/algorithm_version_2_stored.rar")).unwrap();
     let extracted = collect_extract(&stored).unwrap();
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].data, b"Hello, RAR 5.0 fixture world.\n");
+}
+
+/// RAR 7 appending to a solid stream of RAR 5 files with a dictionary over
+/// 4 GiB gives the files already there RAR 7 headers with the new dictionary
+/// and the RAR5-compat flag, and keeps their RAR 5 data, whose tables have
+/// 64 distance codes, not RAR 7's 80. The file appended after them is RAR 7
+/// coded and continues their window. See
+/// `fixtures/rar50/README-rar5-compat.md` for how RAR 7.23 made the archive.
+#[test]
+fn rar50_reads_rar5_coded_files_under_rar7_compat_headers() {
+    let archive = Archive::parse_path(fixture("rar50/rar723_rar5_compat_solid.rar")).unwrap();
+    let infos: Vec<_> = archive
+        .files()
+        .map(|file| file.decoded_compression_info().unwrap())
+        .collect();
+    assert_eq!(
+        infos
+            .iter()
+            .map(|info| (
+                info.algorithm_version,
+                info.rar5_compat,
+                info.coding_version(),
+                info.solid,
+                info.dictionary_size
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, true, 0, false, 4224 << 20),
+            (1, true, 0, true, 4224 << 20),
+            (1, false, 1, true, 4224 << 20),
+        ]
+    );
+
+    let expected: [(&[u8], usize, u32); 3] = [
+        (b"first.txt", 20_000, 0xbd2a_a6c3),
+        (b"second.txt", 30_000, 0x3f36_cb99),
+        (b"third.txt", 25_000, 0xd536_f5a7),
+    ];
+    let check = |entries: Vec<(ExtractedEntryMeta, Vec<u8>)>| {
+        assert_eq!(
+            entries
+                .iter()
+                .map(|(meta, data)| (meta.name.as_slice(), data.len(), crc32(data)))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
+    let dir = crate::scratch::case("rar50-rar5-compat");
+    let scratch = rars::Rar50Scratch::new(&*dir, 1_000_000);
+    // Buffered and streamed, with and without decoding ahead, from a disk
+    // scratch, and through the volume reader.
+    for options in [
+        ArchiveReadOptions::default(),
+        ArchiveReadOptions::default().with_rar50_decode_workers(0),
+        ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0),
+        ArchiveReadOptions::default()
+            .with_max_rar50_buffered_member_bytes(0)
+            .with_rar50_decode_workers(0),
+        ArchiveReadOptions::default()
+            .with_max_rar50_buffered_member_bytes(0)
+            .with_rar50_scratch(&scratch),
+    ] {
+        check(sinks::collect(|open| archive.extract_to(options, open)).unwrap());
+        check(
+            sinks::collect(|open| {
+                extract_volumes_to(std::slice::from_ref(&archive), options, open)
+            })
+            .unwrap(),
+        );
+    }
 }
 
 /// A non-solid stream starts with no Huffman tables loaded, so a first block
@@ -5187,7 +4707,7 @@ fn rar50_refuses_an_unknown_algorithm_version_only_when_it_must_decompress() {
 /// same verdict without decoding anything.
 #[test]
 fn rar50_refuses_a_first_block_that_reuses_absent_tables() {
-    let archive = Archive::parse_path(fixture("first_block_without_tables.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/first_block_without_tables.rar")).unwrap();
     assert!(collect_extract(&archive).is_err());
 }
 
@@ -5200,7 +4720,7 @@ fn rar50_reads_the_modification_time_from_the_htime_record() {
     let mut with_record = 0;
     let mut with_header_field = 0;
 
-    for entry in fs::read_dir(fixture(".")).unwrap() {
+    for entry in fs::read_dir(fixture("rar50/.")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "rar") {
             continue;
@@ -5252,7 +4772,7 @@ fn rar50_reads_the_modification_time_from_the_htime_record() {
 #[test]
 #[cfg(feature = "encryption")]
 fn opens_rar50_archive_whose_password_check_is_all_zeroes() {
-    let data = fs::read(fixture("zeroed_password_check.rar")).unwrap();
+    let data = fs::read(fixture("rar50/zeroed_password_check.rar")).unwrap();
 
     let archive = Archive::parse_with_password(&data, Some(b"secret")).unwrap();
     let extracted = collect_extract_with_password(&archive, Some(b"secret")).unwrap();
@@ -5268,20 +4788,18 @@ fn opens_rar50_archive_whose_password_check_is_all_zeroes() {
 }
 
 /// A stored, header-encrypted, split member reaches a verification path of its
-/// own, and that path used to apply the encrypted-checksum transform to any
-/// encrypted file rather than only to one whose crypt record sets the tweaked
-/// checksum flag. The archive extracted the right bytes and then failed on a
-/// checksum that had been transformed when the stored one had not been.
-///
-/// Compressed volume sets verify elsewhere, which is why the sibling
-/// `encrypted_multivol` fixtures never caught this.
+/// own, which applies the encrypted-checksum transform only to a file whose
+/// crypt record sets the tweaked checksum flag. Compressed volume sets verify
+/// elsewhere.
 #[test]
 #[cfg(feature = "encryption")]
 fn extracts_rar50_header_encrypted_stored_multivolume_archive() {
     let volumes: Vec<_> = (1..=3)
         .map(|part| {
             Archive::parse_path_with_password(
-                fixture(&format!("header_encrypted_stored_multivol.part{part}.rar")),
+                fixture(format!(
+                    "rar50/header_encrypted_stored_multivol.part{part}.rar"
+                )),
                 Some(b"password"),
             )
             .unwrap()
@@ -5302,17 +4820,17 @@ fn extracts_rar50_header_encrypted_stored_multivolume_archive() {
 fn extracts_rar50_encrypted_compressed_multivolume_archive() {
     let volumes = [
         Archive::parse_path_with_password(
-            fixture("encrypted_multivol.part1.rar"),
+            fixture("rar50/encrypted_multivol.part1.rar"),
             Some(b"password"),
         )
         .unwrap(),
         Archive::parse_path_with_password(
-            fixture("encrypted_multivol.part2.rar"),
+            fixture("rar50/encrypted_multivol.part2.rar"),
             Some(b"password"),
         )
         .unwrap(),
         Archive::parse_path_with_password(
-            fixture("encrypted_multivol.part3.rar"),
+            fixture("rar50/encrypted_multivol.part3.rar"),
             Some(b"password"),
         )
         .unwrap(),
@@ -5337,19 +4855,17 @@ fn extracts_rar50_compressed_split_streams_and_preserves_failure_kinds() {
     let mut volumes: Vec<_> = (1..=3)
         .map(|part| {
             Archive::parse_path_with_password(
-                fixture(&format!("encrypted_multivol.part{part}.rar")),
+                fixture(format!("rar50/encrypted_multivol.part{part}.rar")),
                 Some(b"password"),
             )
             .unwrap()
         })
         .collect();
-    let options = ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0);
+    let options = ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0);
     let data = Rc::new(RefCell::new(Vec::new()));
     extract_volumes_to(&volumes, options, |meta| {
         assert_eq!(meta.name, b"random_4k.bin");
-        Ok(Box::new(CollectWriter {
-            data: Rc::clone(&data),
-        }))
+        Ok(Box::new(Capture(Rc::clone(&data))))
     })
     .unwrap();
     assert_eq!(data.borrow().len(), 4096);
@@ -5429,7 +4945,7 @@ fn accepts_nonzero_encrypted_stored_padding_in_split_streaming_extraction() {
 
 #[test]
 fn decodes_rar50_compression_info_bitfield() {
-    let stored = Archive::parse_path(fixture("stored.rar")).unwrap();
+    let stored = Archive::parse_path(fixture("rar50/stored.rar")).unwrap();
     let stored_file = stored.files().next().unwrap();
     let info = stored_file.decoded_compression_info().unwrap();
     assert_eq!(info.algorithm_version, 0);
@@ -5443,7 +4959,7 @@ fn decodes_rar50_compression_info_bitfield() {
         ("m3_default.rar", 3),
         ("m5_max.rar", 5),
     ] {
-        let archive = Archive::parse_path(fixture(name)).unwrap();
+        let archive = Archive::parse_path(fixture(format!("rar50/{name}"))).unwrap();
         let file = archive.files().next().unwrap();
         let info = file.decoded_compression_info().unwrap();
         assert_eq!(info.algorithm_version, 0, "{name}");
@@ -5457,7 +4973,7 @@ fn decodes_rar50_compression_info_bitfield() {
 
 #[test]
 fn parses_rar50_comment_service_archive() {
-    let archive = Archive::parse_path(fixture("with_comment.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/with_comment.rar")).unwrap();
 
     assert_eq!(archive.files().count(), 1);
     assert_eq!(service_names(&archive), ["CMT"]);
@@ -5472,7 +4988,7 @@ fn parses_rar50_comment_service_archive() {
 
 #[test]
 fn parses_rar50_quick_open_service_archive() {
-    let archive = Archive::parse_path(fixture("with_quickopen.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/with_quickopen.rar")).unwrap();
 
     assert_eq!(archive.files().count(), 2);
     assert_eq!(service_names(&archive), ["QO"]);
@@ -5487,7 +5003,7 @@ fn parses_rar50_quick_open_service_archive() {
 
 #[test]
 fn parses_rar50_recovery_service_archive() {
-    let archive = Archive::parse_path(fixture("with_recovery.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/with_recovery.rar")).unwrap();
 
     assert!(archive.main.has_recovery_record());
     assert_eq!(archive.files().count(), 1);
@@ -5517,7 +5033,7 @@ fn with_recovery_extra_area(extra: &[u8]) -> Vec<u8> {
     const EXTRA_START: usize = 0x95;
     const EXTRA_END: usize = 0x98;
 
-    let mut data = fs::read(fixture("with_recovery.rar")).unwrap();
+    let mut data = fs::read(fixture("rar50/with_recovery.rar")).unwrap();
     assert_eq!(&data[EXTRA_START..EXTRA_END], b"\x02\x07\x0a");
     assert!(extra.len() < 0x80);
 
@@ -5537,7 +5053,7 @@ fn with_recovery_extra_area(extra: &[u8]) -> Vec<u8> {
 /// the recovery percent.
 #[test]
 fn reads_rar50_service_subdata_whose_size_underflows_by_one() {
-    let archive = Archive::parse_path(fixture("subdata_size_underflow.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/subdata_size_underflow.rar")).unwrap();
 
     assert_eq!(service_names(&archive), ["RR"]);
     let recovery = archive
@@ -5588,7 +5104,7 @@ fn rar50_stops_on_a_malformed_extra_record_instead_of_failing_the_archive() {
 
 #[test]
 fn parses_rar50_mixed_service_archive() {
-    let archive = Archive::parse_path(fixture("with_all_services.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/with_all_services.rar")).unwrap();
 
     assert!(archive.main.has_recovery_record());
     assert_eq!(archive.files().count(), 2);
@@ -5613,7 +5129,7 @@ fn parses_rar50_mixed_service_archive() {
 
 #[test]
 fn parses_rar50_rev5_recovery_volume_metadata() {
-    let bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     let rev = Rev5Volume::parse(&bytes).unwrap();
 
     assert_eq!(rev.version, 1);
@@ -5634,7 +5150,7 @@ fn parses_rar50_rev5_recovery_volume_metadata() {
 
 #[test]
 fn parses_rar50_rev5_metadata_without_validating_payload_crc() {
-    let mut bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
 
@@ -5658,7 +5174,7 @@ fn update_rev5_header_crc(bytes: &mut [u8]) {
 
 #[test]
 fn parses_rar50_rev5_metadata_with_forward_compatible_trailing_bytes() {
-    let mut bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     let header_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     let header_end = 16 + header_size;
     bytes[12..16].copy_from_slice(&(header_size as u32 + 3).to_le_bytes());
@@ -5674,7 +5190,7 @@ fn parses_rar50_rev5_metadata_with_forward_compatible_trailing_bytes() {
 
 #[test]
 fn rejects_rar50_rev5_metadata_with_truncated_table() {
-    let mut bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     let header_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     let header_end = 16 + header_size;
     bytes[12..16].copy_from_slice(&(header_size as u32 - 1).to_le_bytes());
@@ -5691,7 +5207,7 @@ fn rejects_rar50_rev5_metadata_with_truncated_table() {
 
 #[test]
 fn rejects_rar50_rev5_header_boundaries_before_reading_payload() {
-    let original = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let original = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
 
     let mut wrong_signature = original.clone();
     wrong_signature[0] ^= 1;
@@ -5755,10 +5271,11 @@ fn rejects_rar50_rev5_header_boundaries_before_reading_payload() {
 #[cfg(feature = "recovery")]
 fn repairs_missing_rar50_data_volume_from_rev5_recovery_volume() {
     let data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
     let first_rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+        Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+            .unwrap();
     let inputs = [
         Some(data[0].as_slice()),
         None,
@@ -5776,10 +5293,10 @@ fn repairs_missing_rar50_data_volume_from_rev5_recovery_volume() {
 #[cfg(feature = "recovery")]
 fn rar50_rev5_repair_preserves_reconstruction_and_sink_errors() {
     let data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
-    let rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+    let rev = Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+        .unwrap();
     let too_many_missing = [
         None,
         None,
@@ -5815,14 +5332,15 @@ fn rar50_rev5_repair_preserves_reconstruction_and_sink_errors() {
     assert_eq!(written, vec![0]);
 }
 
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(target_pointer_width = "32", feature = "recovery"))]
 #[test]
 fn rar50_rev5_repair_rejects_data_size_above_native_range() {
     let data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
     let mut rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+        Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+            .unwrap();
     rev.data_volumes[0].file_size = u32::MAX as u64 + 1;
     let inputs: Vec<_> = data.iter().map(|volume| Some(volume.as_slice())).collect();
     assert!(matches!(
@@ -5837,11 +5355,13 @@ fn rar50_rev5_repair_rejects_data_size_above_native_range() {
 #[cfg(feature = "recovery")]
 fn repairs_two_missing_rar50_data_volumes_from_rev5_recovery_volumes() {
     let data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
     let revs = [
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap(),
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part2.rev")).unwrap()).unwrap(),
+        Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+            .unwrap(),
+        Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part2.rev")).unwrap())
+            .unwrap(),
     ];
     let inputs = [
         Some(data[0].as_slice()),
@@ -5860,10 +5380,10 @@ fn repairs_two_missing_rar50_data_volumes_from_rev5_recovery_volumes() {
 #[cfg(feature = "recovery")]
 fn rejects_duplicate_rar50_rev5_recovery_rows() {
     let data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
-    let rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+    let rev = Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+        .unwrap();
     let inputs = [
         Some(data[0].as_slice()),
         None,
@@ -5883,8 +5403,8 @@ fn rejects_duplicate_rar50_rev5_recovery_rows() {
 #[test]
 #[cfg(feature = "recovery")]
 fn rejects_rar50_rev5_repair_inputs_with_inconsistent_metadata() {
-    let rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+    let rev = Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+        .unwrap();
     let data = [None; 5];
     assert!(matches!(
         repair_rev5_volumes_to(&data[..4], std::slice::from_ref(&rev), |_, _| Ok(())),
@@ -5915,7 +5435,8 @@ fn rejects_rar50_rev5_repair_inputs_with_inconsistent_metadata() {
     }
 
     let mut invalid_number =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+        Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+            .unwrap();
     invalid_number.recovery_number = 0;
     assert!(matches!(
         repair_rev5_volumes_to(&data, &[invalid_number], |_, _| Ok(())),
@@ -5936,10 +5457,10 @@ fn rejects_non_rar50_input_to_inline_recovery() {
 #[cfg(feature = "recovery")]
 fn rejects_rar50_rev5_repaired_data_with_wrong_size_or_checksum() {
     let data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
-    let rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+    let rev = Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+        .unwrap();
     let inputs = [
         None,
         Some(data[1].as_slice()),
@@ -5974,12 +5495,13 @@ fn rejects_rar50_rev5_repaired_data_with_wrong_size_or_checksum() {
 #[cfg(feature = "recovery")]
 fn repairs_corrupt_rar50_data_volume_from_rev5_recovery_volume() {
     let mut data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
     let expected = data.clone();
     data[1][10..60].fill(0xa5);
     let first_rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+        Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+            .unwrap();
     let inputs = [
         Some(data[0].as_slice()),
         Some(data[1].as_slice()),
@@ -5997,13 +5519,13 @@ fn repairs_corrupt_rar50_data_volume_from_rev5_recovery_volume() {
 #[cfg(feature = "recovery")]
 fn repairs_truncated_rar50_data_volume_from_rev5_recovery_volume() {
     let mut data: Vec<_> = (1..=5)
-        .map(|index| std::fs::read(fixture(&format!("multivol_rev.part{index}.rar"))).unwrap())
+        .map(|index| std::fs::read(fixture(format!("rar50/multivol_rev.part{index}.rar"))).unwrap())
         .collect();
     let expected = data.clone();
     let truncated_len = data[1].len() / 2;
     data[1].truncate(truncated_len);
-    let rev =
-        Rev5Volume::parse(&std::fs::read(fixture("multivol_rev.part1.rev")).unwrap()).unwrap();
+    let rev = Rev5Volume::parse(&std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap())
+        .unwrap();
     let inputs: Vec<_> = data.iter().map(|bytes| Some(bytes.as_slice())).collect();
 
     let repaired = repair_rev5_volumes(&inputs, &[rev]).unwrap();
@@ -6013,7 +5535,7 @@ fn repairs_truncated_rar50_data_volume_from_rev5_recovery_volume() {
 
 #[test]
 fn rejects_corrupt_rar50_rev5_recovery_volume_checksum() {
-    let mut bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 0x01;
 
@@ -6025,7 +5547,7 @@ fn rejects_corrupt_rar50_rev5_recovery_volume_checksum() {
 
 #[test]
 fn rejects_rar50_rev5_volume_number_outside_recovery_range() {
-    let mut bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     bytes[21] = 0;
     bytes[22] = 0;
     update_rev5_header_crc(&mut bytes);
@@ -6035,7 +5557,7 @@ fn rejects_rar50_rev5_volume_number_outside_recovery_range() {
         Err(Error::InvalidHeader("RAR 5 REV volume number is invalid"))
     ));
 
-    let mut bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     bytes[19..21].copy_from_slice(&0u16.to_le_bytes());
     update_rev5_header_crc(&mut bytes);
     assert!(matches!(
@@ -6043,7 +5565,7 @@ fn rejects_rar50_rev5_volume_number_outside_recovery_range() {
         Err(Error::InvalidHeader("RAR 5 REV volume number is invalid"))
     ));
 
-    let mut bytes = std::fs::read(fixture("multivol_rev.part1.rev")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/multivol_rev.part1.rev")).unwrap();
     bytes[21..23].copy_from_slice(&7u16.to_le_bytes());
     update_rev5_header_crc(&mut bytes);
     assert!(matches!(
@@ -6055,7 +5577,7 @@ fn rejects_rar50_rev5_volume_number_outside_recovery_range() {
 #[test]
 fn extracts_rar50_compressed_members() {
     for name in ["m1_fastest.rar", "m3_default.rar", "m5_max.rar"] {
-        let archive = Archive::parse_path(fixture(name)).unwrap();
+        let archive = Archive::parse_path(fixture(format!("rar50/{name}"))).unwrap();
         let files: Vec<_> = archive.files().collect();
 
         assert_eq!(files.len(), 1, "{name}");
@@ -6072,7 +5594,7 @@ fn extracts_rar50_compressed_members() {
 
 #[test]
 fn parses_real_rar50_compressed_block_framing() {
-    let archive = Archive::parse_path(fixture("m1_fastest.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/m1_fastest.rar")).unwrap();
     let file = archive.files().next().unwrap();
     let packed = file.packed_data(&archive).unwrap();
 
@@ -6087,7 +5609,7 @@ fn parses_real_rar50_compressed_block_framing() {
 
 #[test]
 fn parses_real_rar50_compressed_block_tables() {
-    let archive = Archive::parse_path(fixture("m1_fastest.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/m1_fastest.rar")).unwrap();
     let file = archive.files().next().unwrap();
     let info = file.decoded_compression_info().unwrap();
     let packed = file.packed_data(&archive).unwrap();
@@ -6106,7 +5628,7 @@ fn parses_real_rar50_compressed_block_tables() {
 
 #[test]
 fn decodes_rar50_m1_fastest_with_lz_codec() {
-    let archive = Archive::parse_path(fixture("m1_fastest.rar")).unwrap();
+    let archive = Archive::parse_path(fixture("rar50/m1_fastest.rar")).unwrap();
     let file = archive.files().next().unwrap();
     let info = file.decoded_compression_info().unwrap();
     let packed = file.packed_data(&archive).unwrap();
@@ -6124,7 +5646,7 @@ fn extracts_rar50_filter_candidate_members() {
         "filter_e8.rar",
         "filter_e8e9.rar",
     ] {
-        let archive = Archive::parse_path(fixture(name)).unwrap();
+        let archive = Archive::parse_path(fixture(format!("rar50/{name}"))).unwrap();
         let files: Vec<_> = archive.files().collect();
 
         assert_eq!(files.len(), 1, "{name}");
@@ -6141,7 +5663,7 @@ fn extracts_rar50_filter_candidate_members() {
 
 #[test]
 fn rejects_corrupt_rar50_header_checksum() {
-    let mut bytes = std::fs::read(fixture("stored.rar")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/stored.rar")).unwrap();
     bytes[13] ^= 0x01;
 
     assert!(matches!(
@@ -6155,7 +5677,7 @@ fn rejects_corrupt_rar50_header_checksum() {
 
 #[test]
 fn rejects_overlong_rar50_header_size_vint() {
-    let mut bytes = std::fs::read(fixture("stored.rar")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/stored.rar")).unwrap();
     bytes[12..22].fill(0x80);
 
     assert!(matches!(
@@ -6169,7 +5691,7 @@ fn rejects_overlong_rar50_header_size_vint() {
 
 #[test]
 fn rejects_corrupt_rar50_stored_payload_checksum_when_crc32_is_present() {
-    let mut bytes = std::fs::read(fixture("stored.rar")).unwrap();
+    let mut bytes = std::fs::read(fixture("rar50/stored.rar")).unwrap();
     let needle = b"Hello, RAR 5.0 fixture world.\n";
     let offset = bytes
         .windows(needle.len())
@@ -6190,7 +5712,7 @@ fn rejects_corrupt_rar50_stored_payload_checksum_when_crc32_is_present() {
 
 #[test]
 fn parse_owned_takes_input_buffer_by_value() {
-    let bytes = fs::read(fixture("empty_file.rar")).unwrap();
+    let bytes = fs::read(fixture("rar50/empty_file.rar")).unwrap();
     let archive = Archive::parse_owned(bytes.clone()).unwrap();
     assert_eq!(archive.files().count(), 1);
 
@@ -6205,7 +5727,7 @@ fn parse_owned_takes_input_buffer_by_value() {
 #[test]
 #[cfg(feature = "encryption")]
 fn parse_owned_with_password_unlocks_header_encrypted_archive() {
-    let bytes = fs::read(fixture("header_encrypted.rar")).unwrap();
+    let bytes = fs::read(fixture("rar50/header_encrypted.rar")).unwrap();
 
     assert!(matches!(
         Archive::parse_owned(bytes.clone()),
@@ -6224,7 +5746,7 @@ fn parse_owned_with_password_unlocks_header_encrypted_archive() {
 #[test]
 #[cfg(feature = "encryption")]
 fn parse_with_options_accepts_borrowed_bytes_and_options() {
-    let bytes = fs::read(fixture("header_encrypted.rar")).unwrap();
+    let bytes = fs::read(fixture("rar50/header_encrypted.rar")).unwrap();
     let archive =
         Archive::parse_with_options(&bytes, ArchiveReadOptions::with_password(b"password"))
             .unwrap();
@@ -6233,7 +5755,7 @@ fn parse_with_options_accepts_borrowed_bytes_and_options() {
 
 #[test]
 fn parse_path_family_accepts_os_string_paths() {
-    let path: std::ffi::OsString = fixture("empty_file.rar").into_os_string();
+    let path: std::ffi::OsString = fixture("rar50/empty_file.rar").into_os_string();
     let archive = Archive::parse_path(path.clone()).unwrap();
     assert_eq!(archive.files().count(), 1);
 
@@ -6269,7 +5791,7 @@ fn direct_rar50_parser_rejects_legacy_input_and_stale_signatures() {
         Err(Error::UnsupportedSignature)
     ));
 
-    let rar50_path = fixture("empty_file.rar");
+    let rar50_path = fixture("rar50/empty_file.rar");
     let rar50_bytes = fs::read(&rar50_path).unwrap();
     let signature = detect_archive_family(&rar50_bytes).unwrap();
     let parsed =
@@ -6521,26 +6043,7 @@ fn reference_test_archive(label: &str, archive: &[u8]) -> Option<std::process::O
     result
 }
 
-#[test]
-#[cfg(feature = "write")]
-#[ignore = "requires a local unrar or rar command"]
-fn reference_rar_accepts_streaming_solid_archive() {
-    let archive = write_streaming(&solid_test_entries(), true);
-    let Some(output) = reference_test_archive("streaming-solid", &archive) else {
-        eprintln!("skipping reference test: no unrar or rar command is installed");
-        return;
-    };
-
-    assert!(
-        output.status.success(),
-        "the reference tool rejected the streaming solid archive\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-/// The exact flag combination from issue #29, which used to abort trying to
-/// allocate more than ten gigabytes.
+/// The exact flag combination from issue #29.
 #[test]
 #[cfg(all(feature = "write", feature = "recovery", feature = "encryption"))]
 fn streaming_writer_handles_solid_encrypted_headers_and_recovery_together() {
@@ -6756,7 +6259,8 @@ fn write_with_extras(
     let mut out = Vec::new();
     rar50::write_streaming_archive_to(
         entries,
-        rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(1),
+        // Level 2, the quickest level that searches filters.
+        rar50::WriterOptions::new(ArchiveVersion::Rar50, features).with_compression_level(2),
         extras,
         &rars::WriterResources::default(),
         &mut out,
@@ -6853,8 +6357,6 @@ fn streaming_writer_writes_a_usable_quick_open_index() {
     features.quick_open = true;
 
     // Asked for through the feature set alone, which is the only way to ask.
-    // This used to say it twice, through an `ArchiveExtras` field as well, and
-    // that is why it passed while the feature set on its own was being dropped.
     let bytes = write_with_extras(&entries, features, rar50::ArchiveExtras::default());
 
     let archive = Archive::parse(&bytes).unwrap();
@@ -6952,11 +6454,8 @@ fn volume_payload(len: u32) -> Vec<u8> {
 /// What the capability table says about a RAR 5 volume set has to be what the
 /// volume writer does.
 ///
-/// The table used to promise comments, metadata and quick-open for split RAR 5
-/// sets while the writer refused all three, so refusals for other formats sent
-/// people to rar50 and rar50 failed too. The matrix test in write_plan.rs
-/// compares `supports` with `validate_plan`, which are two halves of the same
-/// table; nothing compared either with the writer.
+/// The matrix test in write_plan.rs compares `supports` with `validate_plan`,
+/// which are two halves of the same table.
 #[test]
 #[cfg(feature = "write")]
 fn the_volume_writer_refuses_exactly_what_the_table_refuses() {
@@ -7056,9 +6555,6 @@ fn a_file_comment_on_a_volume_set_is_refused_or_written() {
     );
 }
 
-/// A set with no members used to report success while writing no volumes at
-/// all: the member loop never ran, and the writer finished without asking the
-/// sink to start one. The volume writer that was deleted refused this.
 #[test]
 #[cfg(feature = "write")]
 fn a_volume_set_with_no_members_is_refused() {
@@ -7077,8 +6573,7 @@ fn a_volume_set_with_no_members_is_refused() {
 }
 
 /// Solid members are coded as one chain, so the filter search never runs for
-/// them. Both entry points have to say so; the archive path used to and the
-/// volume path silently dropped the request.
+/// them. Both entry points have to say so.
 #[test]
 #[cfg(feature = "write")]
 fn both_rar50_entry_points_refuse_a_filter_with_solid() {
@@ -7139,9 +6634,6 @@ fn write_volume_set(
     sink.take()
 }
 
-/// A volume set used to report nothing at all: the writer built its plan with
-/// `progress: None` and its compression stage was called without the callback
-/// the single-archive path uses.
 #[test]
 #[cfg(feature = "write")]
 fn a_volume_set_reports_compression_progress() {
@@ -7285,49 +6777,6 @@ fn streaming_volume_set_recovers_each_volume() {
     assert_eq!(repaired, volumes[0]);
 }
 
-#[test]
-#[cfg(feature = "write")]
-#[ignore = "requires a local unrar or rar command"]
-fn reference_rar_accepts_a_streaming_volume_set() {
-    let payload = volume_payload(150_000);
-    let entries = [streaming_entry("split.bin", &payload)];
-    let volumes = write_volume_set(
-        &entries,
-        FeatureSet::store_only(),
-        rar50::ArchiveExtras::default(),
-        25_000,
-    );
-    assert!(volumes.len() > 2);
-
-    let dir = scratch::case("rars-volset");
-    for (index, volume) in volumes.iter().enumerate() {
-        fs::write(dir.join(format!("set.part{:02}.rar", index + 1)), volume).unwrap();
-    }
-
-    let first = dir.join("set.part01.rar");
-    let mut result = None;
-    for tool in ["unrar", "rar"] {
-        match Command::new(tool).arg("t").arg(&first).output() {
-            Ok(output) => {
-                result = Some(output);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => panic!("failed to run {tool}: {error}"),
-        }
-    }
-    let Some(output) = result else {
-        eprintln!("skipping reference test: no unrar or rar command is installed");
-        return;
-    };
-    assert!(
-        output.status.success(),
-        "the reference tool rejected the volume set\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn zero_fill_payload() -> Vec<u8> {
     let mut expected = vec![0u8; 8];
     for _ in 0..8 {
@@ -7338,7 +6787,7 @@ fn zero_fill_payload() -> Vec<u8> {
 
 #[test]
 fn extracts_rar50_match_that_reaches_past_the_start_of_the_window() {
-    let bytes = std::fs::read(fixture("zero_fill_out_of_window.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/zero_fill_out_of_window.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     let file = archive.files().next().unwrap();
 
@@ -7350,44 +6799,18 @@ fn extracts_rar50_match_that_reaches_past_the_start_of_the_window() {
 
 #[test]
 fn streams_rar50_match_that_reaches_past_the_start_of_the_window() {
-    let bytes = std::fs::read(fixture("zero_fill_out_of_window.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/zero_fill_out_of_window.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
-    let entries = RefCell::new(Vec::new());
-
-    archive
-        .extract_to(
-            ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
-            |meta| {
-                let data = Rc::new(RefCell::new(Vec::new()));
-                entries
-                    .borrow_mut()
-                    .push((meta.name.clone(), Rc::clone(&data)));
-                Ok(Box::new(CollectWriter { data }))
-            },
-        )
-        .unwrap();
-    assert_eq!(entries.borrow().len(), 1);
-    assert_eq!(entries.borrow()[0].0, b"zerofill.bin");
-    assert_eq!(*entries.borrow()[0].1.borrow(), zero_fill_payload());
-    entries.borrow_mut().clear();
-
-    extract_volumes_to(
-        std::slice::from_ref(&archive),
-        ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
-        |meta| {
-            let data = Rc::new(RefCell::new(Vec::new()));
-            entries
-                .borrow_mut()
-                .push((meta.name.clone(), Rc::clone(&data)));
-            Ok(Box::new(CollectWriter { data }))
-        },
-    )
-    .unwrap();
-
-    let entries = entries.into_inner();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, b"zerofill.bin");
-    assert_eq!(*entries[0].1.borrow(), zero_fill_payload());
+    let options = || ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0);
+    for entries in [
+        sinks::collect(|open| archive.extract_to(options(), open)).unwrap(),
+        sinks::collect(|open| extract_volumes_to(std::slice::from_ref(&archive), options(), open))
+            .unwrap(),
+    ] {
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.name, b"zerofill.bin");
+        assert_eq!(entries[0].1, zero_fill_payload());
+    }
 }
 
 /// The KDF count byte from the archive encryption header, which sits in the
@@ -7419,9 +6842,9 @@ fn head_crypt_kdf_count(bytes: &[u8]) -> u8 {
 #[test]
 fn split_member_keeps_its_htime_mtime() {
     let volumes = [
-        Archive::parse_path(fixture("multivol.part1.rar")).unwrap(),
-        Archive::parse_path(fixture("multivol.part2.rar")).unwrap(),
-        Archive::parse_path(fixture("multivol.part3.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/multivol.part1.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/multivol.part2.rar")).unwrap(),
+        Archive::parse_path(fixture("rar50/multivol.part3.rar")).unwrap(),
     ];
     let mut metas = Vec::new();
     extract_volumes_to(&volumes, ArchiveReadOptions::new(), |meta| {
@@ -7453,17 +6876,17 @@ impl std::io::Write for Shared {
 fn volume_meta_carries_the_whole_member_checksum_and_size() {
     for set in [
         &[
-            "multivol.part1.rar",
-            "multivol.part2.rar",
-            "multivol.part3.rar",
+            "rar50/multivol.part1.rar",
+            "rar50/multivol.part2.rar",
+            "rar50/multivol.part3.rar",
         ][..],
         &[
-            "solid_multivol.part01.rar",
-            "solid_multivol.part02.rar",
-            "solid_multivol.part03.rar",
-            "solid_multivol.part04.rar",
-            "solid_multivol.part05.rar",
-            "solid_multivol.part06.rar",
+            "rar50/solid_multivol.part01.rar",
+            "rar50/solid_multivol.part02.rar",
+            "rar50/solid_multivol.part03.rar",
+            "rar50/solid_multivol.part04.rar",
+            "rar50/solid_multivol.part05.rar",
+            "rar50/solid_multivol.part06.rar",
         ],
     ] {
         let volumes: Vec<_> = set
@@ -7520,7 +6943,7 @@ fn assert_final_match_overrun_members(entries: &[(Vec<u8>, Vec<u8>)]) {
 
 #[test]
 fn final_match_past_the_declared_size_truncates_and_feeds_the_solid_member() {
-    let bytes = std::fs::read(fixture("final_match_overrun.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar50/final_match_overrun.rar")).unwrap();
     let archive = Archive::parse(&bytes).unwrap();
     let buffered: Vec<_> = collect_extract(&archive)
         .unwrap()
@@ -7529,23 +6952,15 @@ fn final_match_past_the_declared_size_truncates_and_feeds_the_solid_member() {
         .collect();
     assert_final_match_overrun_members(&buffered);
 
-    let streamed = RefCell::new(Vec::new());
-    archive
-        .extract_to(
-            ArchiveReadOptions::default().with_rar50_buffered_decode_limit(0),
-            |meta| {
-                let data = Rc::new(RefCell::new(Vec::new()));
-                streamed
-                    .borrow_mut()
-                    .push((meta.name.clone(), Rc::clone(&data)));
-                Ok(Box::new(CollectWriter { data }))
-            },
+    let streamed: Vec<_> = sinks::collect(|open| {
+        archive.extract_to(
+            ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(0),
+            open,
         )
-        .unwrap();
-    let streamed: Vec<_> = streamed
-        .into_inner()
-        .into_iter()
-        .map(|(name, data)| (name, data.take()))
-        .collect();
+    })
+    .unwrap()
+    .into_iter()
+    .map(|(meta, data)| (meta.name, data))
+    .collect();
     assert_final_match_overrun_members(&streamed);
 }

@@ -343,7 +343,7 @@ fn ordinary_streaming_admission_and_source_open_precede_malformed_hash() {
             crate::ArchiveReadOptions::new().with_max_total_output_bytes(limit),
         ] {
             let error = archive
-                .extract_to(options.with_rar50_buffered_decode_limit(0), |_| {
+                .extract_to(options.with_max_rar50_buffered_member_bytes(0), |_| {
                     opened += 1;
                     Ok(Box::new(std::io::sink()) as Box<dyn Write>)
                 })
@@ -356,8 +356,8 @@ fn ordinary_streaming_admission_and_source_open_precede_malformed_hash() {
             let error = archive
                 .extract_to(
                     crate::ArchiveReadOptions::new()
-                        .with_rar50_buffered_decode_limit(0)
-                        .with_rar50_dictionary_size_limit(0),
+                        .with_max_rar50_buffered_member_bytes(0)
+                        .with_max_rar50_dictionary_bytes(0),
                     |_| {
                         opened += 1;
                         Ok(Box::new(std::io::sink()) as Box<dyn Write>)
@@ -392,8 +392,8 @@ fn split_in_two(archive: &Archive, member: &FileHeader, last: &FileHeader) -> [A
     [first, second]
 }
 
-fn write_split<B: Budget>(
-    session: &mut DecoderSession<'_, B>,
+fn write_split(
+    session: &mut DecoderSession<'_>,
     volumes: &[Archive],
     writer: &mut dyn Write,
 ) -> Result<()> {
@@ -453,10 +453,10 @@ fn optional_crc_policy_keeps_scratch_dispatch_before_hash_initialization() {
 
 #[test]
 fn optional_crc_keeps_limited_growth_and_refusals_identical_to_legacy_streaming() {
-    use crate::codec::workspace::RefusingBudget;
+    use crate::codec::workspace::Allowance;
     let data = b"limited CRC policy bytes\n".repeat(4096);
     let (archive, file) = fixture(&data, false, false);
-    let run = |budget: &RefusingBudget, optional| {
+    let run = |budget: &Allowance, optional| {
         let mut session = DecoderSession::with_allowance(None, 0, budget);
         let mut output = Buffer::new(budget);
         if optional {
@@ -481,14 +481,14 @@ fn optional_crc_keeps_limited_growth_and_refusals_identical_to_legacy_streaming(
         assert_eq!(&output[..], &data);
         Ok::<(), Error>(())
     };
-    let baseline = RefusingBudget::new(usize::MAX);
+    let baseline = Allowance::refusing(usize::MAX);
     run(&baseline, false).unwrap();
     let attempts = baseline.attempts();
     assert!(attempts > 0);
     assert_eq!(baseline.used(), 0);
     for fail_at in 0..=attempts {
-        let old = RefusingBudget::new(fail_at);
-        let new = RefusingBudget::new(fail_at);
+        let old = Allowance::refusing(fail_at);
+        let new = Allowance::refusing(fail_at);
         let expected = run(&old, false);
         let actual = run(&new, true);
         assert_eq!(
@@ -603,34 +603,34 @@ fn large_text() -> Vec<u8> {
         .collect()
 }
 
-struct ThreadRecordingReader<R> {
-    inner: R,
-    threads: Vec<std::thread::ThreadId>,
-}
-
-impl<R: Read> Read for ThreadRecordingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.threads.push(std::thread::current().id());
-        self.inner.read(buf)
-    }
-}
-
 #[test]
 fn large_compressed_members_decode_off_the_caller() {
+    use crate::source::RangeReader;
+    use crate::volume_extract::FragmentWalk;
+
+    struct Fragment {
+        reader: Option<RangeReader<'static>>,
+        thread: Option<std::thread::ThreadId>,
+    }
+    impl FragmentWalk for Fragment {
+        fn next_fragment(&mut self) -> Result<Option<RangeReader<'static>>> {
+            self.thread = Some(std::thread::current().id());
+            Ok(self.reader.take())
+        }
+    }
+
     let data = large_text();
     let (archive, file) = fixture(&data, false, false);
-    let (packed, _) = file
-        .packed_reader_with_allowance(
-            &archive,
-            None,
-            &crate::key_cache::KeyCache::default(),
-            &Allowance::default(),
-        )
+    let range = file.block.data_range.clone();
+    let first = archive
+        .source
+        .owned_range_reader(range.start..range.start)
         .unwrap();
-    let mut packed = ThreadRecordingReader {
-        inner: packed,
-        threads: Vec::new(),
+    let mut fragment = Fragment {
+        reader: Some(archive.source.owned_range_reader(range).unwrap()),
+        thread: None,
     };
+    let mut packed = PackedReader::Plain(LazyChain::new(&mut fragment, first));
     let mut decoder = ReaderState::new(&Allowance::default());
     let mut output = Vec::new();
     file.stream_packed_with_decoder(&mut packed, None, &mut decoder, 0, None, &mut output)
@@ -638,7 +638,7 @@ fn large_compressed_members_decode_off_the_caller() {
     assert_eq!(output, data);
     let caller = std::thread::current().id();
     assert_eq!(
-        packed.threads.iter().any(|thread| *thread != caller),
+        fragment.thread.unwrap() != caller,
         crate::parallel::may_spawn(),
     );
 }

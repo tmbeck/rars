@@ -1,6 +1,6 @@
 use super::*;
-type Unpack15 = Reader15State<Allowance>;
-type BitReader = ReaderBits<Allowance>;
+type Unpack15 = Reader15State;
+type BitReader = ReaderBits;
 
 /// The options the RAR 1.3 writer uses at its default level.
 fn rar13_options() -> EncodeOptions {
@@ -29,6 +29,50 @@ fn decode_solid_run(packed: &[Vec<u8>], members: &[&[u8]]) -> Vec<Vec<u8>> {
                 .into_vec()
         })
         .collect()
+}
+
+#[cfg(feature = "write")]
+fn long_literal_runs_ladder(format: crate::ArchiveVersion) {
+    let mut state = 1u32;
+    let noise: Vec<u8> = (0..20_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let pack = |level| {
+        let mut builder = crate::Builder::new(format)
+            .solid(true)
+            .compression_level(Some(level));
+        builder
+            .add_bytes(b"noise".to_vec(), noise.clone(), None, None)
+            .unwrap();
+        let mut packed = Vec::new();
+        builder
+            .write_to(&mut packed, &crate::WriterResources::default(), None)
+            .unwrap();
+        packed.len()
+    };
+    let three = pack(3);
+    let four = pack(4);
+    assert!(
+        four <= three,
+        "level 4 packed {four} bytes against level 3's {three}"
+    );
+}
+
+#[cfg(feature = "write")]
+#[test]
+fn rar14_long_literal_runs_ladder() {
+    long_literal_runs_ladder(crate::ArchiveVersion::Rar14);
+}
+
+#[cfg(feature = "write")]
+#[test]
+fn rar15_long_literal_runs_ladder() {
+    long_literal_runs_ladder(crate::ArchiveVersion::Rar15);
 }
 
 /// The short-LZ literal run does not survive a member boundary: the decoder
@@ -180,7 +224,7 @@ fn decoder_refuses_literal_past_declared_output_size() {
     let mut decoder = Unpack15::new();
     decoder.target = 0;
     assert_eq!(
-        decoder.put_byte(b'x', &mut Vec::new()),
+        decoder.put_byte(b'x'),
         Err(Error::InvalidData("RAR 1.3 literal exceeds output size"))
     );
 }
@@ -217,10 +261,12 @@ fn decoder_reads_far_short_match_token() {
     decoder.unp_ptr = 0x8000;
     decoder.window[..5].copy_from_slice(b"abcde");
     let mut output = Vec::new();
-    decoder.short_lz(&mut output).unwrap();
+    decoder.short_lz().unwrap();
+    decoder.flush_output(&mut output).unwrap();
     assert_eq!(decoder.buf60, 1);
     assert!(output.is_empty(), "Buf60 toggle emits no match");
-    decoder.short_lz(&mut output).unwrap();
+    decoder.short_lz().unwrap();
+    decoder.flush_output(&mut output).unwrap();
     assert_eq!(output, b"abcde");
     assert_eq!(decoder.token_stats.short_matches, 1);
 }
@@ -267,7 +313,8 @@ fn old_distance_all_ones_length_does_not_toggle_buf60_for_other_codes() {
         decoder.window[0] = b'a';
         decoder.old_dist[(0usize.wrapping_sub(code - 9)) & 3] = 1;
         let mut output = Vec::new();
-        decoder.short_lz(&mut output).unwrap();
+        decoder.short_lz().unwrap();
+        decoder.flush_output(&mut output).unwrap();
         assert_eq!(output, vec![b'a'; 257]);
         assert_eq!(decoder.buf60, 0);
     }
@@ -279,14 +326,15 @@ fn zero_distance_after_window_wrap_retains_historical_zero_fill() {
     decoder.first_win_done = true;
     decoder.target = 3;
     let mut output = Vec::new();
-    decoder.copy_string(0, 3, &mut output).unwrap();
+    decoder.copy_string(0, 3).unwrap();
+    decoder.flush_output(&mut output).unwrap();
     assert_eq!(output, [0; 3]);
 }
 
 #[test]
 fn decoder_reads_stmode_short_match_token() {
     for length in [3, 4] {
-        let mut bits = BitWriter::new();
+        let mut bits = BitWriter::default();
         emit_decode_num(&mut bits, 0, 5, DEC_HF1, POS_HF1);
         bits.write_bits(0, 1); // ST-mode match rather than exit.
         bits.write_bits(u32::from(length == 4), 1); // Three- or four-byte match.
@@ -301,7 +349,8 @@ fn decoder_reads_stmode_short_match_token() {
         decoder.unp_ptr = 1;
         decoder.window[0] = b'A';
         let mut output = Vec::new();
-        decoder.huff_decode(&mut output).unwrap();
+        decoder.huff_decode().unwrap();
+        decoder.flush_output(&mut output).unwrap();
         assert_eq!(output, vec![b'A'; length]);
         assert_eq!(decoder.token_stats.st_matches, 1);
     }

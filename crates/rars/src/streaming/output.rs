@@ -1,8 +1,5 @@
 //! Final collectors retain capacity until transfer, including adapter copies.
-use super::{
-    preparation::{Bytes, Records},
-    CapacityCharge, WriterResources,
-};
+use super::{preparation::Bytes, CapacityCharge, WriterResources};
 use crate::{Error, Result};
 use std::{
     io::{self, Write},
@@ -53,7 +50,7 @@ impl Write for WriterOutput {
 
 /// A collected volume set retaining its aggregate charge through adapter copies.
 pub struct WriterVolumes {
-    outputs: Records<WriterOutput>,
+    outputs: Vec<WriterOutput>,
     resources: WriterResources,
 }
 impl WriterVolumes {
@@ -94,7 +91,7 @@ impl WriterVolumes {
 }
 
 struct Shared {
-    outputs: Mutex<Records<WriterOutput>>,
+    outputs: Mutex<Vec<WriterOutput>>,
     _charge: Option<CapacityCharge>,
 }
 pub(crate) struct VolumeCollector {
@@ -115,7 +112,7 @@ impl VolumeCollector {
         }
         Ok(Self {
             shared: Arc::new(Shared {
-                outputs: Mutex::new(Records::with_charge(0, resources.execution_charge())?),
+                outputs: Mutex::new(Vec::with_capacity(0)),
                 _charge: charge,
             }),
             resources: resources.clone(),
@@ -130,8 +127,8 @@ impl VolumeCollector {
         })
     }
 }
-impl crate::rar50::VolumeSink for VolumeCollector {
-    fn start_volume(&mut self, index: u64) -> Result<Box<dyn crate::volume_sink::VolumeOutput>> {
+impl VolumeCollector {
+    fn open(&mut self, index: u64) -> Result<VolumeOutput> {
         let index =
             usize::try_from(index).map_err(|_| Error::InvalidArgument("volume index overflows"))?;
         let mut outputs = self.shared.outputs.lock().unwrap();
@@ -142,13 +139,36 @@ impl crate::rar50::VolumeSink for VolumeCollector {
         if let Some(charge) = &mut charge {
             charge.grow_to(std::mem::size_of::<VolumeOutput>() as u64)?;
         }
-        outputs.push_growing(WriterOutput::new(&self.resources))?;
-        Ok(Box::new(VolumeOutput {
+        outputs.push(WriterOutput::new(&self.resources));
+        Ok(VolumeOutput {
             shared: self.shared.clone(),
             index,
             position: 0,
             _charge: charge,
-        }))
+        })
+    }
+}
+impl crate::rar50::VolumeSink for VolumeCollector {
+    fn start_volume(&mut self, index: u64) -> Result<Box<dyn crate::volume_sink::VolumeOutput>> {
+        Ok(Box::new(self.open(index)?))
+    }
+
+    fn start_readable_volume(
+        &mut self,
+        index: u64,
+    ) -> Result<Option<Box<dyn crate::volume_sink::ReadableVolumeOutput>>> {
+        Ok(Some(Box::new(self.open(index)?)))
+    }
+}
+impl io::Read for VolumeOutput {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let outputs = self.shared.outputs.lock().unwrap();
+        let output = &outputs[self.index].bytes;
+        let available = &output[self.position.min(output.len())..];
+        let read = available.len().min(buffer.len());
+        buffer[..read].copy_from_slice(&available[..read]);
+        self.position += read;
+        Ok(read)
     }
 }
 impl Write for VolumeOutput {

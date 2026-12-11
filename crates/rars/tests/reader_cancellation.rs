@@ -9,8 +9,10 @@ use std::{
     rc::Rc,
 };
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
+#[cfg(feature = "encryption")]
+use data::xorshift;
 
 const FORMATS: [ArchiveVersion; 8] = [
     ArchiveVersion::Rar14,
@@ -49,15 +51,7 @@ fn cancellation_from_the_last_directory_callback_is_not_success() {
 #[test]
 #[cfg(feature = "encryption")]
 fn compressed_encrypted_splits_keep_cancellation_ahead_of_checksum_diagnostics() {
-    let mut state = 0x1234_5678u32;
-    let noise: Vec<u8> = (0..4096)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let noise = xorshift(4096, 0x1234_5678);
     let data = noise.repeat(3);
     for format in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
         let mut builder = Builder::new(format)
@@ -105,7 +99,7 @@ fn compressed_encrypted_splits_keep_cancellation_ahead_of_checksum_diagnostics()
                     &volumes,
                     ArchiveReadOptions::with_password(b"secret")
                         .with_cancellation(&token)
-                        .with_rar50_buffered_decode_limit(buffered),
+                        .with_max_rar50_buffered_member_bytes(buffered),
                     |_| {
                         Ok(Box::new(Sink {
                             bytes: bytes.clone(),
@@ -201,8 +195,8 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                         if mode == 2 {
                             token.cancel();
                         }
-                        let mut options =
-                            ArchiveReadOptions::new().with_rar50_buffered_decode_limit(buffered);
+                        let mut options = ArchiveReadOptions::new()
+                            .with_max_rar50_buffered_member_bytes(buffered);
                         if mode != 0 {
                             options = options.with_cancellation(&token);
                         }
@@ -266,7 +260,7 @@ fn extraction_observes_callbacks_without_retaining_parse_policy() {
                                             as Box<dyn Write>)
                                     };
                                     let options = ArchiveReadOptions::new()
-                                        .with_rar50_buffered_decode_limit(buffered);
+                                        .with_max_rar50_buffered_member_bytes(buffered);
                                     let baseline = if parallel {
                                         archive.extract_to_parallel_buffered_with_options(
                                             options, open,

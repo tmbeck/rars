@@ -1,26 +1,25 @@
 //! Canonical decoder mechanics shared by the explicit-table RAR formats.
 //! Code-length parsing, diagnostics and bit input remain format-specific.
-use super::workspace::{Allowance, Budget, Buffer};
+use super::workspace::{Allowance, Buffer};
 use super::{Error, Result};
 
 /// Codes up to this long are decoded by one lookup in [`Huffman::quick`].
 const QUICK_BITS: usize = 10;
 
 #[derive(Debug)]
-pub(super) struct Huffman<B: Budget = Allowance> {
-    symbols: Buffer<usize, B>,
+pub(super) struct Huffman {
+    symbols: Buffer<usize>,
     first_code: [u16; 16],
     first_index: [usize; 16],
     counts: [u16; 16],
     /// For every 10-bit prefix, `symbol << 4 | length`; 0 for long codes,
     /// invalid prefixes, or sparse alphabet indices too wide to pack.
-    /// Bounded readers leave this empty to preserve their workspace budget.
-    quick: Buffer<u32, B>,
+    quick: Buffer<u32>,
     quick_has_wide_symbols: bool,
 }
 
-impl<B: Budget> Huffman<B> {
-    pub(super) fn with_allowance(allowance: &B) -> Self {
+impl Huffman {
+    pub(super) fn with_allowance(allowance: &Allowance) -> Self {
         Self {
             symbols: Buffer::new(allowance),
             first_code: [0; 16],
@@ -35,7 +34,25 @@ impl<B: Budget> Huffman<B> {
     /// `lengths`; only nonzero lengths 1..=15 contribute symbols. Incomplete
     /// tables are accepted: unused alphabets and unassigned prefixes occur in
     /// the supported formats. Invalid prefixes are rejected when decoded.
-    pub(super) fn from_counts(lengths: &[u8], counts: [u16; 16], allowance: &B) -> Result<Self> {
+    pub(super) fn from_counts(
+        lengths: &[u8],
+        counts: [u16; 16],
+        allowance: &Allowance,
+    ) -> Result<Self> {
+        let mut table = Self::with_allowance(allowance);
+        table.assign(lengths, counts)?;
+        Ok(table)
+    }
+
+    fn assign(&mut self, lengths: &[u8], counts: [u16; 16]) -> Result<()> {
+        self.assign_codes(lengths, counts)?;
+        self.quick.clear();
+        self.quick_has_wide_symbols = false;
+        Ok(())
+    }
+
+    /// [`Self::assign`] leaving the quick table for [`Self::build_lookup`] to overwrite.
+    fn assign_codes(&mut self, lengths: &[u8], counts: [u16; 16]) -> Result<()> {
         let mut first_code = [0u16; 16];
         let mut code = 0u16;
         for len in 1..=15 {
@@ -52,63 +69,62 @@ impl<B: Budget> Huffman<B> {
         // those ranges instead of storing (code, length, symbol) and sorting.
         // Keep usize indices: the public RAR5 constructor also accepts sparse
         // alphabets whose symbol index exceeds a 16-bit value.
-        let mut symbols = Buffer::filled(index, 0, allowance)?;
+        resize_for_overwrite(&mut self.symbols, index)?;
         let mut next_index = first_index;
         for (symbol, &len) in lengths.iter().enumerate() {
             if len == 0 {
                 continue;
             }
-            symbols[next_index[len as usize]] = symbol;
+            self.symbols[next_index[len as usize]] = symbol;
             next_index[len as usize] += 1;
         }
-        Ok(Self {
-            symbols,
-            first_code,
-            first_index,
-            counts,
-            quick: Buffer::new(allowance),
-            quick_has_wide_symbols: false,
-        })
+        self.first_code = first_code;
+        self.first_index = first_index;
+        self.counts = counts;
+        Ok(())
     }
 
-    /// Prepare the peek decoder. Bounded readers scan canonical codes to
-    /// preserve the symbol-only workspace cost; unrestricted readers allocate
-    /// acceleration storage.
+    /// [`Self::from_counts`] with the quick lookup table built.
     pub(super) fn from_counts_with_lookup(
         lengths: &[u8],
         counts: [u16; 16],
-        allowance: &B,
+        allowance: &Allowance,
     ) -> Result<Self> {
         let mut table = Self::from_counts(lengths, counts, allowance)?;
-        if !B::LIMITED {
-            table.build_lookup()?;
-        }
+        table.build_lookup()?;
         Ok(table)
     }
 
+    pub(super) fn assign_with_lookup(&mut self, lengths: &[u8], counts: [u16; 16]) -> Result<()> {
+        self.assign_codes(lengths, counts)?;
+        self.build_lookup()
+    }
+
     fn build_lookup(&mut self) -> Result<()> {
+        self.quick_has_wide_symbols = false;
         if self.is_empty() {
+            self.quick.clear();
             return Ok(());
         }
-        let mut quick = Buffer::filled(1 << QUICK_BITS, 0u32, &self.symbols.allowance())?;
-        let mut has_wide_symbols = false;
+        resize_for_overwrite(&mut self.quick, 1 << QUICK_BITS)?;
+        // Canonical codes of up to QUICK_BITS fill the index space from 0 in
+        // order, so one pass writes every entry: theirs, then 0 for the rest.
+        let mut start = 0;
         for len in 1..=QUICK_BITS {
-            for i in 0..usize::from(self.counts[len]) {
-                let code = usize::from(self.first_code[len]) + i;
-                let symbol = self.symbols[self.first_index[len] + i];
-                if symbol > (u32::MAX >> 4) as usize {
-                    has_wide_symbols = true;
-                    continue;
-                }
-                let entry = (symbol as u32) << 4 | len as u32;
-                let start = code << (QUICK_BITS - len);
-                for slot in &mut quick[start..start + (1 << (QUICK_BITS - len))] {
-                    *slot = entry;
-                }
+            let span = 1 << (QUICK_BITS - len);
+            let first = self.first_index[len];
+            for &symbol in &self.symbols[first..first + usize::from(self.counts[len])] {
+                let entry = if symbol > (u32::MAX >> 4) as usize {
+                    self.quick_has_wide_symbols = true;
+                    0
+                } else {
+                    (symbol as u32) << 4 | len as u32
+                };
+                self.quick[start..start + span].fill(entry);
+                start += span;
             }
         }
-        self.quick = quick;
-        self.quick_has_wide_symbols = has_wide_symbols;
+        self.quick[start..].fill(0);
         Ok(())
     }
 
@@ -133,26 +149,19 @@ impl<B: Budget> Huffman<B> {
     /// The quick-table entry (`symbol << 4 | length`) for a 15-bit peek, or 0.
     #[inline(always)]
     pub(super) fn quick_entry(&self, peek: u32) -> u32 {
-        if B::LIMITED {
-            return 0;
-        }
         let index = (peek >> (15 - QUICK_BITS)) as usize;
         self.quick.get(index).copied().unwrap_or(0)
     }
 
     /// Decodes from the next 15 bits of input, most significant first (`peek`),
     /// without consuming them: the symbol and its code's length, or `None` if
-    /// they start no code. Unrestricted readers use one lookup for codes of
-    /// up to 10 bits; bounded readers scan without extra storage. The caller
-    /// consumes only the code's bits, and must
-    /// check that they were real input rather than padding past its end.
+    /// they start no code. Codes of up to 10 bits take one lookup. The caller
+    /// consumes only the code's bits, and must check that they were real input
+    /// rather than padding past its end.
     // Always inlined: with a second caller the compiler stops inlining this
     // inner loop into RAR5.
     #[inline(always)]
     pub(super) fn decode_peeked(&self, peek: u32) -> Option<(usize, usize)> {
-        if B::LIMITED {
-            return self.decode_scan(peek);
-        }
         debug_assert!(!self.quick.is_empty());
         let entry = self.quick[(peek >> (15 - QUICK_BITS)) as usize];
         if entry != 0 {
@@ -176,8 +185,7 @@ impl<B: Budget> Huffman<B> {
         None
     }
 
-    // Full-width symbols for bounded readers and rare wide sparse alphabets.
-    // Keep the scan out of the always-inlined unrestricted lookup path.
+    // Rare wide sparse alphabets. Kept out of the always-inlined lookup path.
     #[inline(never)]
     fn decode_scan(&self, peek: u32) -> Option<(usize, usize)> {
         for len in 1..=15 {
@@ -241,6 +249,16 @@ impl<B: Budget> Huffman<B> {
     }
 }
 
+/// For a caller that writes every element, so nothing is cleared first.
+fn resize_for_overwrite<T: Copy + Default>(buffer: &mut Buffer<T>, len: usize) -> Result<()> {
+    if buffer.capacity() < len {
+        *buffer = Buffer::filled(len, T::default(), &buffer.allowance())?;
+    } else {
+        buffer.resize(len, T::default())?;
+    }
+    Ok(())
+}
+
 pub(super) fn validate_counts(counts: &[u16; 16], oversubscribed: &'static str) -> Result<()> {
     let mut available = 1i32;
     for &count in counts.iter().skip(1) {
@@ -255,6 +273,44 @@ pub(super) fn validate_counts(counts: &[u16; 16], oversubscribed: &'static str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counts_of(lengths: &[u8]) -> [u16; 16] {
+        let mut counts = [0; 16];
+        for &length in lengths.iter().filter(|&&length| length != 0) {
+            counts[usize::from(length)] += 1;
+        }
+        counts
+    }
+
+    #[test]
+    fn a_table_assigned_new_lengths_matches_one_built_from_them() {
+        let shapes: [&[u8]; 5] = [
+            &[0, 0, 0],
+            &[1, 1],
+            &[3, 0, 1, 3, 2],
+            &[2, 2, 2, 2, 0, 0, 0, 0],
+            // Codes past the quick table's width leave its slots for them empty.
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 12],
+        ];
+        let allowance = Allowance::default();
+        for before in shapes {
+            for after in shapes {
+                let mut table =
+                    Huffman::from_counts_with_lookup(before, counts_of(before), &allowance)
+                        .unwrap();
+                table.assign_with_lookup(after, counts_of(after)).unwrap();
+                let built =
+                    Huffman::from_counts_with_lookup(after, counts_of(after), &allowance).unwrap();
+                let case = format!("{before:?} then {after:?}");
+                assert_eq!(&*table.symbols, &*built.symbols, "{case}");
+                assert_eq!(table.first_code, built.first_code, "{case}");
+                assert_eq!(table.first_index, built.first_index, "{case}");
+                assert_eq!(table.counts, built.counts, "{case}");
+                assert_eq!(&*table.quick, &*built.quick, "{case}");
+                assert_eq!(table.quick_has_wide_symbols, built.quick_has_wide_symbols);
+            }
+        }
+    }
 
     #[test]
     fn pinned_codes_keep_alphabet_indices_and_consume_only_their_bits() {
@@ -317,11 +373,11 @@ mod tests {
 
     #[test]
     fn table_and_checkpoint_allocations_are_admitted_and_released() {
-        fn build_lookup<B: Budget>(
+        fn build_lookup(
             lengths: &[u8],
             counts: [u16; 16],
-            allowance: &B,
-        ) -> Result<Huffman<B>> {
+            allowance: &Allowance,
+        ) -> Result<Huffman> {
             let mut table = Huffman::from_counts(lengths, counts, allowance)?;
             table.build_lookup()?;
             Ok(table)

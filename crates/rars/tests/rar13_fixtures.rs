@@ -1,7 +1,11 @@
-use rars::rar13::{extract_volumes_to, file_checksum, Archive, Entry};
+use crate::sinks;
+use sinks::Capture;
+
+use rars::rar13::{extract_volumes_to, file_checksum, Archive, Entry, ExtractedEntryMeta};
 use rars::{detect_archive_family, find_archive_start, ArchiveFamily, Error};
 use std::cell::RefCell;
-use std::io::{Result as IoResult, Write};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
 use std::rc::Rc;
 
 const EMPTY: &[u8] = include_bytes!("fixtures/rar13/EMPTY.RAR");
@@ -18,7 +22,6 @@ const README_EXPECTED: &[u8] = include_bytes!("fixtures/rar13/README");
 const CMULTI_EXPECTED: &[u8] = include_bytes!("fixtures/rar13/CMULTI.TXT");
 #[cfg(feature = "encryption")]
 const STOREPWD: &[u8] = include_bytes!("fixtures/rar13/STOREPWD.RAR");
-const SFXSRC: &[u8] = include_bytes!("fixtures/rar13/SFXSRC.EXE");
 const SOLID: &[u8] = include_bytes!("fixtures/rar13/SOLID.RAR");
 const SOLID_FLAG_CLEARED: &[u8] = include_bytes!("fixtures/rar13/solid_flag_cleared.rar");
 const MULTIVOL_RAR: &[u8] = include_bytes!("fixtures/rar13/MULTIVOL.RAR");
@@ -42,10 +45,6 @@ const ENCRYPTED_SPLIT: [&[u8]; 3] = [
     include_bytes!("fixtures/rar13/encrypted_split/ESPLIT.R01"),
 ];
 
-struct CollectWriter {
-    data: Rc<RefCell<Vec<u8>>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CollectedEntry {
     name: Vec<u8>,
@@ -55,14 +54,15 @@ struct CollectedEntry {
     is_directory: bool,
 }
 
-impl Write for CollectWriter {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        self.data.borrow_mut().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
+impl CollectedEntry {
+    fn new((meta, data): (ExtractedEntryMeta, Vec<u8>)) -> Self {
+        Self {
+            name: meta.name,
+            data,
+            file_time: meta.file_time,
+            file_attr: meta.file_attr,
+            is_directory: meta.is_directory,
+        }
     }
 }
 
@@ -114,46 +114,16 @@ fn collect_extract(
     archive: &Archive,
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    archive.extract_to(password, |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(CollectWriter { data }))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time,
-            file_attr: meta.file_attr,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries = sinks::collect(|open| archive.extract_to(password, open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn collect_extract_volumes(
     archives: &[Archive],
     password: Option<&[u8]>,
 ) -> Result<Vec<CollectedEntry>, Error> {
-    let entries = RefCell::new(Vec::new());
-    extract_volumes_to(archives, password, |meta| {
-        let data = Rc::new(RefCell::new(Vec::new()));
-        entries.borrow_mut().push((meta.clone(), Rc::clone(&data)));
-        Ok(Box::new(CollectWriter { data }))
-    })?;
-    Ok(entries
-        .into_inner()
-        .into_iter()
-        .map(|(meta, data)| CollectedEntry {
-            name: meta.name,
-            data: data.borrow().clone(),
-            file_time: meta.file_time,
-            file_attr: meta.file_attr,
-            is_directory: meta.is_directory,
-        })
-        .collect())
+    let entries = sinks::collect(|open| extract_volumes_to(archives, password, open))?;
+    Ok(entries.into_iter().map(CollectedEntry::new).collect())
 }
 
 fn collect_entry(
@@ -162,13 +132,7 @@ fn collect_entry(
     password: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
     let data = Rc::new(RefCell::new(Vec::new()));
-    entry.write_to(
-        archive,
-        password,
-        &mut CollectWriter {
-            data: Rc::clone(&data),
-        },
-    )?;
+    entry.write_to(archive, password, &mut Capture(Rc::clone(&data)))?;
     let data = data.borrow().clone();
     Ok(data)
 }
@@ -474,27 +438,13 @@ fn decodes_real_rar1402_encrypted_compressed_file() {
 #[test]
 #[cfg(feature = "encryption")]
 fn extract_to_decodes_real_rar1402_encrypted_compressed_file() {
-    #[derive(Clone)]
-    struct SharedWriter(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
-
-    impl std::io::Write for SharedWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     let archive =
         Archive::parse(README_PASSWORD).expect("parse encrypted compressed RAR 1.402 archive");
-    let extracted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let extracted = Rc::new(RefCell::new(Vec::new()));
     archive
         .extract_to(Some(b"password"), |meta| {
             assert_eq!(meta.name, b"README");
-            Ok(Box::new(SharedWriter(extracted.clone())))
+            Ok(Box::new(Capture(extracted.clone())))
         })
         .expect("stream encrypted compressed archive");
 
@@ -565,11 +515,20 @@ fn decodes_real_rar1402_encrypted_stored_file() {
 
 #[test]
 fn detects_and_parses_rar14_sfx_archive() {
-    let sig = find_archive_start(SFXSRC, 128 * 1024).expect("SFX embedded signature");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar13/SFXSRC.EXE");
+    let sfx = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            eprintln!("SFXSRC.EXE is not shipped in the published crate; skipping");
+            return;
+        }
+        Err(error) => panic!("read SFXSRC.EXE: {error}"),
+    };
+    let sig = find_archive_start(&sfx, 128 * 1024).expect("SFX embedded signature");
     assert_eq!(sig.family, ArchiveFamily::Rar13);
     assert_eq!(sig.offset, 6491);
 
-    let archive = Archive::parse(SFXSRC).expect("parse RAR 1.402 SFX archive");
+    let archive = Archive::parse(&sfx).expect("parse RAR 1.402 SFX archive");
     assert_eq!(archive.sfx_offset, 6491);
     assert_eq!(archive.entries.len(), 1);
     let entry = &archive.entries[0];

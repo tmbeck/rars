@@ -1,16 +1,32 @@
 //! RAR compression codecs, filters, PPMd, and RARVM components used by `rars`.
 
+mod bit_reader;
+#[cfg(any(test, feature = "write"))]
+mod bit_writer;
+#[cfg(feature = "write")]
+pub(crate) mod byte_stats;
+mod cached_bits;
 mod canonical;
 pub(crate) mod fast;
 pub mod filters;
 #[cfg(any(test, feature = "write"))]
 mod huffman;
+#[cfg(feature = "write")]
+mod lazy_parse;
+mod lz_copy;
+mod lz_slots;
 #[cfg(any(test, feature = "write"))]
 mod match_finder;
+#[cfg(any(test, feature = "write"))]
+pub(crate) mod noise;
 #[cfg(feature = "write")]
 pub(crate) mod packed_chain;
 pub(crate) mod packed_window;
 mod ppmd;
+/// For tests that count memory with a global allocator, which cannot see a
+/// PPMd pool mapped outside it.
+#[doc(hidden)]
+pub use ppmd::pool_mapped_bytes;
 pub mod rar13;
 pub mod rar20;
 pub mod rar29;

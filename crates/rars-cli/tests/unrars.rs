@@ -1,13 +1,22 @@
 //! `unrars` as callers run it: the commands, output lines and exit codes they rely on.
 
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
+
 #[path = "support/scratch.rs"]
 mod scratch;
 use rars::{ArchiveVersion, Builder};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn unrars(dir: &Path, args: &[&str]) -> Output {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    unrars_os(dir, &args)
+}
+
+fn unrars_os(dir: &Path, args: &[&OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_unrars"))
         .current_dir(dir)
         .args(args)
@@ -323,8 +332,8 @@ fn reports_damage_passwords_and_non_archives() {
 
     fs::write(dir.join("junk.rar"), b"not an archive").unwrap();
     let output = unrars(&dir, &["x", "-idp", "junk.rar", "out/"]);
-    assert_eq!(output.status.code(), Some(10));
-    assert!(stderr(&output).contains("junk.rar is not RAR archive"));
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "\nERROR: Bad archive junk.rar\n");
     assert_eq!(unrars(&dir, &["q", "junk.rar"]).status.code(), Some(7));
 }
 
@@ -690,6 +699,11 @@ type HandMember<'a> = (&'a [u8], &'a [u8], &'a [u8], u64);
 /// headers rars doesn't write: file version records, hard links, or
 /// compression methods from later versions. Each member's CRC32 is of its data.
 fn rar5_by_hand(path: &Path, members: &[HandMember<'_>]) {
+    rar5_by_hand_as(path, 1, 0o100644, members);
+}
+
+/// [`rar5_by_hand`] with every member from `host` with `attributes`.
+fn rar5_by_hand_as(path: &Path, host: u64, attributes: u64, members: &[HandMember<'_>]) {
     fn vint(mut value: u64, out: &mut Vec<u8>) {
         loop {
             let byte = (value & 0x7f) as u8;
@@ -723,13 +737,13 @@ fn rar5_by_hand(path: &Path, members: &[HandMember<'_>]) {
             vint(extra.len() as u64, &mut header);
         }
         vint(data.len() as u64, &mut header);
-        // Flags (CRC32 present), size, attributes, CRC32, compression, Unix host.
+        // Flags (CRC32 present), size, attributes, CRC32, compression, host.
         vint(0x04, &mut header);
         vint(data.len() as u64, &mut header);
-        vint(0o100644, &mut header);
+        vint(attributes, &mut header);
         header.extend_from_slice(&rars::crc32::crc32(data).to_le_bytes());
         vint(compression, &mut header);
-        vint(1, &mut header);
+        vint(host, &mut header);
         vint(name.len() as u64, &mut header);
         header.extend_from_slice(name);
         header.extend_from_slice(&extra);
@@ -1552,7 +1566,6 @@ fn unsupported_selection_switches_are_refused() {
         "-u",
         "-ep3",
         "-ad1",
-        "-ola",
         "-cl",
     ] {
         let output = unrars(&dir, &["x", switch, "tree.rar", "out/"]);
@@ -1564,7 +1577,7 @@ fn unsupported_selection_switches_are_refused() {
         assert!(!dir.join("out").exists(), "{switch}");
     }
     // Cosmetic ones are still accepted.
-    let output = unrars(&dir, &["x", "-idq", "-ai", "-c-", "tree.rar", "out/"]);
+    let output = unrars(&dir, &["x", "-idq", "-c-", "tree.rar", "out/"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
 }
 
@@ -1591,6 +1604,37 @@ fn ol_minus_leaves_symlinks_out() {
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+/// A Windows host's symlink target separates its parts with `\`: `-ol` skips
+/// one that leads out, and `-ola` makes it as stored.
+#[test]
+fn windows_host_link_targets_are_windows_paths() {
+    let dir = scratch::case("unrars-windows-host-links");
+    for (archive, target) in [("up.rar", r"..\x"), ("in.rar", r"sub\x")] {
+        // A symlink record: Windows symlink kind, no flags, the target.
+        let mut record = vec![5, 2, 0, target.len() as u8];
+        record.extend_from_slice(target.as_bytes());
+        rar5_by_hand_as(&dir.join(archive), 0, 0x420, &[(b"lnk", b"", &record, 0)]);
+    }
+    let link = |out: &str| fs::read_link(dir.join(out).join("lnk"));
+
+    let output = unrars(&dir, &["x", "-idq", "up.rar", "up/"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains(r"'..\x'"), "{}", stderr(&output));
+    assert!(fs::symlink_metadata(dir.join("up/lnk")).is_err());
+
+    let output = unrars(&dir, &["x", "-idq", "-ola", "up.rar", "all/"]);
+    if stderr(&output).contains("os error 1314") {
+        // This account may not make symbolic links.
+        return;
+    }
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(link("all").unwrap().as_os_str(), &*native("../x"));
+
+    let output = unrars(&dir, &["x", "-idq", "in.rar", "in/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(link("in").unwrap().as_os_str(), &*native("sub/x"));
 }
 
 /// Issue #568: `-ierr` sends every message to stderr, listings included;
@@ -1765,6 +1809,568 @@ fn a_listing_without_the_header_password_names_the_archive() {
     );
 }
 
+/// A made-up stub to put before an archive. unrar 7.20 takes an archive
+/// that starts 7 bytes or more into a file for an SFX, and a RAR 1.3 one
+/// only when `RSFX` sits at offset 28.
+fn sfx_stub() -> Vec<u8> {
+    let mut stub = vec![0; 64];
+    stub[..2].copy_from_slice(b"MZ");
+    stub[28..32].copy_from_slice(b"RSFX");
+    stub
+}
+
+fn write_sfx(dir: &Path, name: &str, archive: &[u8]) {
+    fs::write(dir.join(name), [sfx_stub().as_slice(), archive].concat()).unwrap();
+}
+
+/// Issue #983: an archive after a stub is an SFX, in every family, and
+/// unrar notes it after `solid`.
+#[test]
+fn details_note_an_sfx() {
+    let dir = scratch::case("unrars-details-sfx");
+    for (version, name, details) in [
+        (ArchiveVersion::Rar14, "rar14.exe", "RAR 1.4, solid, SFX"),
+        (ArchiveVersion::Rar29, "rar29.exe", "RAR 1.5, solid, SFX"),
+        (ArchiveVersion::Rar50, "rar50.exe", "RAR 5, solid, SFX"),
+    ] {
+        let mut builder = Builder::new(version).solid(true);
+        for name in ["a.txt", "b.txt"] {
+            builder
+                .add_bytes(name.into(), b"hello\n".to_vec(), None, None)
+                .unwrap();
+        }
+        write_sfx(&dir, name, &builder.to_bytes().unwrap());
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains(&format!("\nDetails: {details}\n")), "{text}");
+    }
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures/rar13");
+    let output = unrars(&fixture, &["l", "-idc", "SFXSRC.EXE"]);
+    let text = stdout(&output);
+    assert!(text.contains("\nDetails: RAR 1.4, SFX\n"), "{text}");
+}
+
+/// Sets `flags` in the main header of a RAR 1.5-4 archive that starts at
+/// offset 0, and the header's CRC to match.
+fn add_rar4_main_flags(archive: &mut [u8], flags: u16) {
+    let main = &mut archive[7..];
+    let old = u16::from_le_bytes([main[3], main[4]]);
+    main[3..5].copy_from_slice(&(old | flags).to_le_bytes());
+    let size = usize::from(u16::from_le_bytes([main[5], main[6]]));
+    let crc = rars::crc32::crc32(&main[2..size]) as u16;
+    main[..2].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Issue #983: RAR 1.5-4 keeps the main header in the clear, so a listing
+/// without the header password still notes what it says.
+#[test]
+fn details_without_the_header_password_read_the_rar4_main_header() {
+    let dir = scratch::case("unrars-details-locked-rar4");
+    let mut builder = Builder::new(ArchiveVersion::Rar29)
+        .password(Some(b"secret".to_vec()))
+        .header_encryption(true)
+        .solid(true);
+    // Noise, so the member spans volumes.
+    let mut state = 0x2545_f491_u32;
+    let noise = (0..20_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    builder
+        .add_bytes(b"big.bin".to_vec(), noise, None, None)
+        .unwrap();
+    let mut volumes = builder
+        .volume_size(Some(8 * 1024))
+        .build_volumes(None)
+        .unwrap();
+    assert!(volumes.len() >= 2);
+    for volume in &mut volumes {
+        // The writer makes neither, so mark them: recovery record, lock.
+        add_rar4_main_flags(volume, 0x0040 | 0x0004);
+    }
+    fs::write(dir.join("set.part1.rar"), &volumes[0]).unwrap();
+    fs::write(dir.join("set.part2.rar"), &volumes[1]).unwrap();
+    write_sfx(&dir, "set.exe", &volumes[0]);
+    for (name, details) in [
+        (
+            "set.part1.rar",
+            "RAR 1.5, solid, volume, recovery record, lock, encrypted headers",
+        ),
+        (
+            "set.part2.rar",
+            "RAR 1.5, solid, volume, recovery record, lock, encrypted headers",
+        ),
+        (
+            "set.exe",
+            "RAR 1.5, solid, SFX, volume, recovery record, lock, encrypted headers",
+        ),
+    ] {
+        let output = unrars(&dir, &["l", "-idc", "-p-", name]);
+        assert_eq!(
+            stderr(&output),
+            format!(
+                "Checksum error in the encrypted file {name}. Corrupt file or wrong password.\n"
+            )
+        );
+        assert_eq!(
+            stdout(&output),
+            format!("\nArchive: {name}\nDetails: {details}\n  0 files\n\n")
+        );
+        let output = unrars(&dir, &["l", "-idc", "-psecret", name]);
+        assert!(
+            stdout(&output).contains(&format!("\nDetails: {details}\n")),
+            "{}",
+            stdout(&output)
+        );
+    }
+
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures/rar15_40/rar300");
+    for name in [
+        "header_encrypted_multivol_rar300.rar",
+        "header_encrypted_newnaming_rar300.part02.rar",
+    ] {
+        let output = unrars(&fixture, &["l", "-idc", "-p-", name]);
+        assert!(
+            stdout(&output).contains("\nDetails: RAR 1.5, volume, encrypted headers\n"),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
+/// Issue #983: RAR 5 encrypts its main header too, so without the password
+/// only the stub before it shows.
+#[test]
+fn details_without_the_header_password_note_a_rar5_sfx() {
+    let dir = scratch::case("unrars-details-locked-rar5");
+    let archive = builder(Some(b"secret"))
+        .header_encryption(true)
+        .to_bytes()
+        .unwrap();
+    write_sfx(&dir, "henc.exe", &archive);
+    let output = unrars(&dir, &["l", "-idc", "-p-", "henc.exe"]);
+    assert_eq!(stderr(&output), "Incorrect password for henc.exe\n");
+    assert_eq!(
+        stdout(&output),
+        "\nArchive: henc.exe\nDetails: RAR 5, SFX, encrypted headers\n  0 files\n\n"
+    );
+}
+
+/// `archive` after a stub of `len` zero bytes, with `RSFX` at offset 28 if
+/// `rsfx`.
+fn write_stubbed(dir: &Path, name: &str, len: usize, rsfx: bool, archive: &[u8]) {
+    let mut bytes = vec![0; len];
+    if rsfx {
+        bytes[28..32].copy_from_slice(b"RSFX");
+    }
+    bytes.extend_from_slice(archive);
+    fs::write(dir.join(name), bytes).unwrap();
+}
+
+/// Issue #1004: unrar 7.20 looks for an archive past a stub only from offset
+/// 7 to 4 MiB - 9, where its signature must end, and takes a RAR 1.3 one
+/// there only at offset 7 or behind `RSFX` at offset 28. It lists anything
+/// else as no archive, and so does unrars, though rars finds more.
+#[test]
+fn archives_past_a_stub_are_found_only_where_unrar_looks() {
+    let dir = scratch::case("unrars-signature-limits");
+    let archive = |version| {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let rar14 = archive(ArchiveVersion::Rar14);
+    let rar29 = archive(ArchiveVersion::Rar29);
+    let rar50 = archive(ArchiveVersion::Rar50);
+    let last = 4 * 1024 * 1024 - 16;
+    let mut cases = Vec::new();
+    for archive in [&rar29, &rar50] {
+        for (len, found) in [(0, true), (1, false), (6, false), (7, true), (64, true)] {
+            cases.push((archive, len, false, found));
+        }
+        cases.push((archive, last, false, true));
+        cases.push((archive, last + 1, false, false));
+    }
+    for (len, rsfx, found) in [
+        (0, false, true),
+        (6, false, false),
+        (7, false, true),
+        (8, false, false),
+        (64, false, false),
+        (64, true, true),
+        (last + 3, true, true),
+        (last + 4, true, false),
+    ] {
+        cases.push((&rar14, len, rsfx, found));
+    }
+    for (index, (archive, len, rsfx, found)) in cases.into_iter().enumerate() {
+        let name = format!("{index}.exe");
+        write_stubbed(&dir, &name, len, rsfx, archive);
+        let output = unrars(&dir, &["l", "-idc", &name]);
+        let case = format!("{name}: stub of {len}, RSFX {rsfx}");
+        assert_eq!(output.status.code(), Some(0), "{case}: {}", stderr(&output));
+        assert_eq!(stderr(&output), "", "{case}");
+        let text = stdout(&output);
+        if found {
+            assert!(text.contains("a.txt"), "{case}: {text}");
+        } else {
+            assert_eq!(text, format!("\n{name} is not RAR archive\n"), "{case}");
+        }
+        fs::remove_file(dir.join(&name)).unwrap();
+    }
+
+    // RAR 1.3's signature in the stub stands in for neither a later archive
+    // nor one too far in.
+    let stub = [vec![0; 100], b"RE~^".to_vec()].concat();
+    let found = [stub.as_slice(), &vec![0; 900], &rar50].concat();
+    fs::write(dir.join("rar13.exe"), found).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.exe"]);
+    assert!(
+        stdout(&output).contains("\nDetails: RAR 5, SFX\n"),
+        "{}",
+        stdout(&output)
+    );
+    let refused = [stub.as_slice(), &vec![0; last], &rar50].concat();
+    fs::write(dir.join("rar13.exe"), refused).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.exe"]);
+    assert_eq!(stdout(&output), "\nrar13.exe is not RAR archive\n");
+}
+
+/// Issue #1004: what unrar 7.20 does with a file it finds no archive in.
+/// Listings say so on stdout and succeed, unless they list several archives;
+/// anything else names it a bad archive, which fails the run with 13.
+#[test]
+fn files_unrar_finds_no_archive_in_are_bad_archives() {
+    let dir = scratch::case("unrars-bad-archives");
+    write_stubbed(
+        &dir,
+        "bad.rar",
+        3,
+        false,
+        &builder(None).to_bytes().unwrap(),
+    );
+    let output = unrars(&dir, &["lt", "-idc", "bad.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "\nbad.rar is not RAR archive\n");
+    let output = unrars(&dir, &["lb", "bad.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout(&output), "");
+    for command in ["x", "e", "t"] {
+        let output = unrars(&dir, &[command, "-idc", "bad.rar", "out/"]);
+        assert_eq!(output.status.code(), Some(13), "{command}");
+        assert_eq!(
+            stderr(&output),
+            "\nERROR: Bad archive bad.rar\n",
+            "{command}"
+        );
+        assert_eq!(stdout(&output), "\nNo files to extract\n", "{command}");
+    }
+    let output = unrars(&dir, &["p", "bad.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "\nERROR: Bad archive bad.rar\n\n");
+    assert_eq!(stdout(&output), "");
+    assert!(!dir.join("out").exists());
+
+    write(&dir, "good.rar", None);
+    let output = unrars(&dir, &["l", "-idc", "*.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    let text = stdout(&output);
+    assert!(text.contains("Archive: good.rar"), "{text}");
+    assert!(!text.contains("bad.rar"), "{text}");
+    let output = unrars(&dir, &["t", "-idc", "*.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "\nERROR: Bad archive bad.rar\n");
+    let text = stdout(&output);
+    assert!(text.contains("Testing archive good.rar"), "{text}");
+    assert!(text.ends_with("Total errors: 1\n"), "{text}");
+}
+
+/// Issue #1004: a volume set's volumes are found where a single archive is,
+/// and a later volume unrar finds no archive in stops the run.
+#[test]
+fn stubbed_volumes_are_found_only_where_unrar_looks() {
+    let dir = scratch::case("unrars-stubbed-volumes");
+    let volumes = builder(None)
+        .volume_size(Some(8 * 1024))
+        .build_volumes(None)
+        .unwrap();
+    assert!(volumes.len() >= 3);
+    let set = |first: usize, second: usize| {
+        for (index, bytes) in volumes.iter().enumerate() {
+            let len = [first, second].get(index).copied().unwrap_or(0);
+            let name = format!("set.part{}.rar", index + 1);
+            write_stubbed(&dir, &name, len, false, bytes);
+        }
+    };
+
+    set(64, 64);
+    let output = unrars(&dir, &["t", "-idc", "set.part1.rar"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    set(3, 0);
+    let output = unrars(&dir, &["t", "-idc", "set.part1.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "\nERROR: Bad archive set.part1.rar\n");
+    // Named by a later volume, the set is read from its first.
+    let output = unrars(&dir, &["t", "-idc", "set.part2.rar"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "\nERROR: Bad archive set.part1.rar\n");
+    assert_eq!(
+        stdout(&output),
+        "\nTesting archive set.part2.rar\n\nNo files to extract\n"
+    );
+
+    set(0, 3);
+    for args in [&["t", "-idc"][..], &["l", "-idc", "-v"]] {
+        let output = unrars(&dir, &[args, &["set.part1.rar"]].concat());
+        assert_eq!(output.status.code(), Some(13), "{args:?}");
+        assert_eq!(
+            stderr(&output),
+            "\nERROR: Bad archive set.part2.rar\n",
+            "{args:?}"
+        );
+        let text = stdout(&output);
+        assert!(text.ends_with("\nProgram aborted\n"), "{args:?}: {text}");
+        assert!(!text.contains("Archive: set.part2.rar"), "{args:?}: {text}");
+    }
+    let output = unrars(&dir, &["p", "set.part1.rar", "sub/b.bin"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "\nERROR: Bad archive set.part2.rar\n");
+    assert!(payload().starts_with(&output.stdout));
+}
+
+const UNEXPECTED_END: &str = "Unexpected end of archive";
+const CORRUPT_HEADER: &str = "Corrupt header is found";
+const MAIN_CORRUPT: &str = "Main archive header is corrupt";
+
+/// Bytes that stand in for random ones, the same on every run.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_u32;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as u8
+        })
+        .collect()
+}
+
+/// Checks every command on `name` against what unrar 7.20 does with an
+/// archive whose main header it can't read: `lines` on stderr, exit `code`,
+/// and nothing listed or extracted.
+fn assert_unreadable_main(dir: &Path, name: &str, details: &str, lines: &[&str], code: i32) {
+    let errors: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let heading = format!("\nArchive: {name}\nDetails: {details}\n");
+    let cases: [(&[&str], String); 8] = [
+        (&["l", "-idc"], format!("{heading}  0 files\n\n")),
+        (&["v", "-idc"], format!("{heading}  0 files\n\n")),
+        (&["lt", "-idc"], format!("{heading}\n")),
+        (&["lb"], String::new()),
+        (
+            &["t", "-idc"],
+            format!("\nTesting archive {name}\n\nNo files to extract\n"),
+        ),
+        (
+            &["x", "-idc", "-o+"],
+            format!("\nExtracting from {name}\n\nNo files to extract\n"),
+        ),
+        (
+            &["e", "-idc", "-o+"],
+            format!("\nExtracting from {name}\n\nNo files to extract\n"),
+        ),
+        (&["p"], String::new()),
+    ];
+    for (args, listing) in cases {
+        let mut args = [args, &[name]].concat();
+        if matches!(args[0], "x" | "e") {
+            args.push("out/");
+        }
+        let output = unrars(dir, &args);
+        let case = format!("{name} {args:?}");
+        assert_eq!(stderr(&output), errors, "{case}");
+        assert_eq!(output.status.code(), Some(code), "{case}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), listing, "{case}");
+    }
+    assert!(!dir.join("out").exists(), "{name}");
+}
+
+/// Issue #1012: unrar 7.20 takes a RAR 1.5-4 signature that no readable
+/// main header follows as a damaged archive, not as a file with no archive
+/// in it, and says what it found where the header should be.
+#[test]
+fn a_rar4_signature_without_a_main_header_is_a_damaged_archive() {
+    let dir = scratch::case("unrars-rar4-unreadable-main");
+    let signature = b"Rar!\x1a\x07\x00";
+    let text = b"hello world, this is just some text that follows the signature\n".repeat(2);
+    // A whole main header whose checksum is wrong, and nothing after it.
+    let mut main = [0x00, 0x00, 0x73, 0x00, 0x00, 13, 0, 0, 0, 0, 0, 0, 0];
+    let crc = rars::crc32::crc32(&main[2..]) as u16;
+    main[..2].copy_from_slice(&(!crc).to_le_bytes());
+    let cases: [(&str, Vec<u8>, &[&str], i32); 7] = [
+        (
+            "bare.rar",
+            Vec::new(),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            1,
+        ),
+        (
+            "cut.rar",
+            b"\xcf\x90\x73\x00".to_vec(),
+            &[CORRUPT_HEADER, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        (
+            "zeros.rar",
+            vec![0; 100],
+            &[CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER],
+            3,
+        ),
+        (
+            "text.rar",
+            text,
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        (
+            "ff.rar",
+            vec![0xff; 100],
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        (
+            "noise.rar",
+            noise(100),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        ("checksum.rar", main.to_vec(), &[MAIN_CORRUPT], 3),
+    ];
+    for (name, tail, lines, code) in cases {
+        fs::write(dir.join(name), [&signature[..], &tail].concat()).unwrap();
+        assert_unreadable_main(&dir, name, "RAR 1.5", lines, code);
+    }
+
+    // A RAR 1.3 signature alone is still no archive.
+    fs::write(dir.join("rar13.rar"), b"RE~^").unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.rar"]);
+    assert_eq!(stdout(&output), "\nrar13.rar is not RAR archive\n");
+    let output = unrars(&dir, &["x", "-idc", "rar13.rar", "out/"]);
+    assert_eq!(output.status.code(), Some(13));
+    assert_eq!(stderr(&output), "\nERROR: Bad archive rar13.rar\n");
+}
+
+/// Issue #1012: the same for RAR 5, where unrar reports, and passes over,
+/// each header that fails its checksum before the one it gives up on.
+#[test]
+fn a_rar5_signature_without_a_main_header_is_a_damaged_archive() {
+    let dir = scratch::case("unrars-rar5-unreadable-main");
+    let signature = b"Rar!\x1a\x07\x01\x00";
+    let text = b"hello world, this is just some text that follows the signature\n".repeat(2);
+    let cases: [(&str, Vec<u8>, &[&str], i32); 6] = [
+        (
+            "bare.rar",
+            Vec::new(),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            1,
+        ),
+        (
+            "cut.rar",
+            b"\xcf\x90\x73\x00".to_vec(),
+            &[UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            1,
+        ),
+        (
+            "zeros.rar",
+            vec![0; 100],
+            &[CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER],
+            3,
+        ),
+        (
+            "ff.rar",
+            vec![0xff; 100],
+            &[CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER],
+            3,
+        ),
+        (
+            "text.rar",
+            text,
+            &[CORRUPT_HEADER, UNEXPECTED_END, MAIN_CORRUPT, UNEXPECTED_END],
+            3,
+        ),
+        // A 3-byte header whose checksum is wrong, then the end of the file.
+        (
+            "checksum.rar",
+            b"\x11\x22\x33\x44\x03\x00\x00\x00".to_vec(),
+            &[CORRUPT_HEADER, MAIN_CORRUPT],
+            3,
+        ),
+    ];
+    for (name, tail, lines, code) in cases {
+        fs::write(dir.join(name), [&signature[..], &tail].concat()).unwrap();
+        assert_unreadable_main(&dir, name, "RAR 5", lines, code);
+    }
+}
+
+/// Issue #1012: unrar opens a false signature in an SFX stub as the
+/// archive, and doesn't look on for the real one after it.
+#[test]
+fn a_false_signature_in_a_stub_hides_the_archive_after_it() {
+    let dir = scratch::case("unrars-false-signature");
+    let archive = |version| {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let cases: [(&str, &[u8], ArchiveVersion, &str); 2] = [
+        (
+            "rar4.exe",
+            b"Rar!\x1a\x07\x00",
+            ArchiveVersion::Rar29,
+            "RAR 1.5, SFX",
+        ),
+        (
+            "rar5.exe",
+            b"Rar!\x1a\x07\x01\x00",
+            ArchiveVersion::Rar50,
+            "RAR 5, SFX",
+        ),
+    ];
+    for (name, signature, version, details) in cases {
+        let bytes = [&[0; 100][..], signature, &[0; 200], &archive(version)].concat();
+        fs::write(dir.join(name), bytes).unwrap();
+        let lines = [CORRUPT_HEADER, MAIN_CORRUPT, CORRUPT_HEADER];
+        assert_unreadable_main(&dir, name, details, &lines, 3);
+    }
+}
+
+/// Issue #1012: a RAR 1.5-4 main header that fails its checksum, followed by
+/// headers that read, is only corrupt to unrar, which reads on past it.
+#[test]
+fn a_rar4_main_header_checksum_is_named_alone() {
+    let dir = scratch::case("unrars-rar4-main-checksum");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    bytes[7] ^= 1;
+    fs::write(dir.join("main.rar"), bytes).unwrap();
+    let output = unrars(&dir, &["t", "-idc", "main.rar"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    assert!(stdout(&output).contains("a.txt"), "{}", stdout(&output));
+}
+
 /// Issue #567: RAR 5 times are UTC and listed in local time.
 #[cfg(unix)]
 #[test]
@@ -1802,6 +2408,7 @@ fn listings_show_rar5_times_in_local_time() {
 
 /// Runs `unrars` with stdout piped, reads `keep` bytes of it, then closes
 /// the pipe, as `| head -c` does. Returns the exit code and stderr.
+#[cfg(unix)]
 fn unrars_into_closed_pipe(dir: &Path, args: &[&str], keep: usize) -> (Option<i32>, String) {
     use std::io::Read;
     let mut child = Command::new(env!("CARGO_BIN_EXE_unrars"))
@@ -2147,4 +2754,1165 @@ fn comments_show_as_unrar_shows_them() {
         tested.starts_with(&format!("{shown}\nTesting archive c.rar\n")),
         "{tested:?}"
     );
+}
+
+/// `-o-` and `-o+` over existing files and repeated paths, in a RAR 2.9
+/// archive and volume set, print and leave the same at every thread count.
+#[test]
+fn legacy_overwrite_switches_match_one_thread() {
+    let dir = scratch::case("unrars-legacy-threads");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    for index in 0..30u32 {
+        let name = format!("d{}/f{}.txt", index % 3, index % 25);
+        builder
+            .add_bytes(
+                name.into_bytes(),
+                format!("member {index} ").repeat(20).into_bytes(),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    // `-o-` keeps the directory the member before it made.
+    for (name, data) in [("d2/x/y", "inner"), ("d2/x", "outer")] {
+        builder
+            .add_bytes(name.into(), data.into(), None, None)
+            .unwrap();
+    }
+    builder.write_to_path(&dir.join("plain.rar"), None).unwrap();
+    for (index, bytes) in builder
+        .volume_size(Some(4 * 1024))
+        .build_volumes(None)
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let name = match index {
+            0 => "set.rar".to_string(),
+            index => format!("set.r{:02}", index - 1),
+        };
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+    for archive in ["plain.rar", "set.rar"] {
+        for switch in ["-o-", "-o+"] {
+            let mut runs = Vec::new();
+            for threads in ["1", "2", "8"] {
+                let out = format!("out-{archive}{switch}{threads}");
+                fs::create_dir_all(dir.join(&out).join("d1")).unwrap();
+                fs::write(dir.join(&out).join("d1/f4.txt"), b"mine").unwrap();
+                let output = Command::new(env!("CARGO_BIN_EXE_unrars"))
+                    .current_dir(&dir)
+                    .env("RAYON_NUM_THREADS", threads)
+                    .args(["x", "-idp", switch, archive, &format!("{out}/")])
+                    .output()
+                    .unwrap();
+                let mut files = Vec::new();
+                let mut pending = vec![dir.join(&out)];
+                while let Some(directory) = pending.pop() {
+                    for entry in fs::read_dir(&directory).unwrap() {
+                        let path = entry.unwrap().path();
+                        let relative = path.strip_prefix(dir.join(&out)).unwrap().to_owned();
+                        if path.is_dir() {
+                            files.push((relative, Vec::new()));
+                            pending.push(path);
+                        } else {
+                            files.push((relative, fs::read(&path).unwrap()));
+                        }
+                    }
+                }
+                files.sort();
+                let shown = stdout(&output).replace(&out, "OUT");
+                runs.push((threads, output.status.code(), shown, stderr(&output), files));
+            }
+            let (_, code, shown, errors, files) = runs.remove(0);
+            for run in &runs {
+                let case = format!("{archive} {switch} threads={}", run.0);
+                assert_eq!(run.1, code, "{case}");
+                assert_eq!(run.2, shown, "{case}");
+                assert_eq!(run.3, errors, "{case}");
+                assert_eq!(run.4, files, "{case}");
+            }
+        }
+    }
+}
+
+fn one_member(dir: &Path, name: &[u8]) -> PathBuf {
+    use rars::rar13::{write_stored_archive, StoredEntry, WriterOptions};
+    let bytes = write_stored_archive(
+        &[StoredEntry {
+            name,
+            data: b"payload\n",
+            file_time: 0,
+            file_attr: 0x20,
+            password: None,
+            file_comment: None,
+        }],
+        WriterOptions::default(),
+    )
+    .unwrap();
+    let archive = dir.join("one.rar");
+    fs::write(&archive, bytes).unwrap();
+    archive
+}
+
+/// As unrar does: a name that would climb out is rewritten inside, one that
+/// rewrites to nothing is passed over, and one that can't be created fails.
+#[test]
+fn unsafe_names_are_rewritten_passed_over_or_refused_as_unrar_does() {
+    for (index, (name, code, written)) in [
+        (b"../evil.txt".as_slice(), 0, Some("evil.txt")),
+        (b"/abs/x.txt", 0, Some("abs/x.txt")),
+        (b"a/../../b.txt", 0, Some("b.txt")),
+        (b"x/..", 10, None),
+        (b"..", 9, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = scratch::case("unrars-unsafe-names").join(index.to_string());
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let archive = one_member(&dir, name);
+        let output = unrars(&dir.join("out"), &["x", "-y", archive.to_str().unwrap()]);
+        let label = String::from_utf8_lossy(name);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{label}: {}",
+            stdout(&output)
+        );
+        match written {
+            Some(path) => assert_eq!(
+                fs::read(dir.join("out").join(path)).unwrap(),
+                b"payload\n",
+                "{label}"
+            ),
+            None => assert_eq!(fs::read_dir(dir.join("out")).unwrap().count(), 0, "{label}"),
+        }
+        assert!(
+            !dir.join("evil.txt").exists() && !dir.join("b.txt").exists(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn lists_attributes_by_the_host_that_wrote_them() {
+    use rars::rar15_40::{write_stored_archive, StoredEntry, WriterOptions};
+    let dir = scratch::case("unrars-attribute-hosts");
+    // unrar reads BeOS (5) attributes as a Unix mode, OS/2 (2) ones as DOS
+    // letters, and prints `?` for a host it doesn't know.
+    for (host, file_attr, shown) in [
+        (5, 0o100640, "-rw-r-----"),
+        (2, 0x21, "..A...R"),
+        (2, 0x2837, "ICADSHR"),
+        (2, 0x08, "......."),
+        (9, 0x21, "?"),
+    ] {
+        let entry = StoredEntry {
+            name: b"a.txt",
+            data: b"data",
+            file_time: 0,
+            file_attr,
+            host_os: host,
+            password: None,
+            file_comment: None,
+        };
+        let name = format!("host{host}.rar");
+        fs::write(
+            dir.join(&name),
+            write_stored_archive(&[entry], WriterOptions::default()).unwrap(),
+        )
+        .unwrap();
+        let output = unrars(&dir, &["l", "-idc", &name]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!("\n {shown:>10} {:>10}  ", 4)),
+            "host {host}: {text}"
+        );
+    }
+}
+
+/// Checks every command on `name` against what unrar 7.20 does with a RAR
+/// 1.3 archive it reads no files from: the comment and `details` a listing
+/// shows, and for `x`, `e` and `t` the comment and no files to extract,
+/// with `Main archive header is corrupt` on stderr where `corrupt`.
+fn assert_empty_rar13(dir: &Path, name: &str, details: &str, comment: Option<&str>, corrupt: bool) {
+    let errors = if corrupt {
+        format!("{MAIN_CORRUPT}\n")
+    } else {
+        String::new()
+    };
+    let comment = comment.map_or(String::new(), |comment| {
+        format!("\nArchive comment:\n{comment}\n")
+    });
+    let heading = format!("{comment}\nArchive: {name}\nDetails: {details}\n");
+    let cases: [(&[&str], String, i32); 8] = [
+        (&["l", "-idc"], format!("{heading}  0 files\n\n"), 0),
+        (&["v", "-idc"], format!("{heading}  0 files\n\n"), 0),
+        (&["lt", "-idc"], format!("{heading}\n"), 0),
+        (&["lb"], String::new(), 0),
+        (
+            &["t", "-idc"],
+            format!("{comment}\nTesting archive {name}\n\nNo files to extract\n"),
+            10,
+        ),
+        (
+            &["x", "-idc", "-o+"],
+            format!("{comment}\nExtracting from {name}\n\nNo files to extract\n"),
+            10,
+        ),
+        (
+            &["e", "-idc", "-o+"],
+            format!("{comment}\nExtracting from {name}\n\nNo files to extract\n"),
+            10,
+        ),
+        (&["p"], String::new(), 10),
+    ];
+    for (args, listing, code) in cases {
+        let mut args = [args, &[name]].concat();
+        if matches!(args[0], "x" | "e") {
+            args.push("out/");
+        }
+        let output = unrars(dir, &args);
+        let case = format!("{name} {args:?}");
+        assert_eq!(stderr(&output), errors, "{case}");
+        assert_eq!(output.status.code(), Some(code), "{case}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), listing, "{case}");
+    }
+    assert!(!dir.join("out").exists(), "{name}");
+}
+
+/// A RAR 1.3 main header: its size, which counts the signature, and flags.
+fn rar13_main(size: u16, flags: u8, rest: &[u8]) -> Vec<u8> {
+    let mut bytes = b"RE~^".to_vec();
+    bytes.extend_from_slice(&size.to_le_bytes());
+    bytes.push(flags);
+    bytes.extend_from_slice(rest);
+    bytes
+}
+
+/// Issue #1018: RAR 1.3 headers carry no checksum, so unrar 7.20 reads
+/// whatever follows a RAR 1.3 signature as a main header: its flags give the
+/// `Details:` notes and the comment, and where no file header follows it the
+/// archive is listed as empty. A size under 7 is corrupt, and then nothing
+/// is taken from it.
+#[test]
+fn rar13_garbage_after_the_signature_is_an_empty_archive() {
+    let dir = scratch::case("unrars-rar13-garbage-main");
+    let text = b"hello world, this is just some text that follows the signature\n".repeat(2);
+    // Size 0x6568 runs past the file, so no file header follows; flags 0x6c
+    // are solid and lock.
+    let cases: [(&str, Vec<u8>, &str, Option<&str>); 8] = [
+        (
+            "hello.rar",
+            b"RE~^hello world".to_vec(),
+            "RAR 1.4, solid, lock",
+            None,
+        ),
+        (
+            "text.rar",
+            [&b"RE~^"[..], &text].concat(),
+            "RAR 1.4, solid, lock",
+            None,
+        ),
+        (
+            "noise.rar",
+            [&b"RE~^"[..], &noise(100)].concat(),
+            "RAR 1.4, volume",
+            None,
+        ),
+        // A packed comment, unpacked from the 0xff bytes the file holds.
+        (
+            "ff.rar",
+            [&b"RE~^"[..], &[0xff; 100]].concat(),
+            "RAR 1.4, solid, volume, lock",
+            Some("\x01"),
+        ),
+        // The comment runs on to the end of the file, past the header's size.
+        (
+            "comment.rar",
+            rar13_main(18, 0x06, b"\x32\x00a comment"),
+            "RAR 1.4, lock",
+            Some("a comment"),
+        ),
+        (
+            "nul.rar",
+            rar13_main(100, 0x02, b"\x09\x00abc\x00defgh"),
+            "RAR 1.4",
+            Some("abc"),
+        ),
+        (
+            "blank.rar",
+            rar13_main(100, 0x02, b"\x00\x00qqqqq"),
+            "RAR 1.4",
+            None,
+        ),
+        // Past a stub, in a file of at most 38 bytes.
+        (
+            "stub.exe",
+            [&[0; 8][..], b"RE~^hello world"].concat(),
+            "RAR 1.4, solid, SFX, lock",
+            None,
+        ),
+    ];
+    for (name, bytes, details, comment) in cases {
+        fs::write(dir.join(name), bytes).unwrap();
+        assert_empty_rar13(&dir, name, details, comment, false);
+    }
+
+    // Sizes under 7: the flags and comment these claim are ignored, and the
+    // zeros after the first are no file header.
+    for (name, bytes) in [
+        ("zeros.rar", [&b"RE~^"[..], &[0; 100]].concat()),
+        ("flags.rar", rar13_main(3, 0x0e, b"\x05\x00hello")),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+        assert_empty_rar13(&dir, name, "RAR 1.4", None, true);
+    }
+
+    // Too short to hold flags, or past a stub in a longer file, it is still
+    // no archive.
+    for (name, bytes) in [
+        ("short.rar", b"RE~^\x07\x00".to_vec()),
+        ("far.rar", [&[0; 24][..], b"RE~^hello world"].concat()),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(stdout(&output), format!("\n{name} is not RAR archive\n"));
+        let output = unrars(&dir, &["t", "-idc", name]);
+        assert_eq!(output.status.code(), Some(13), "{name}");
+        assert_eq!(stderr(&output), format!("\nERROR: Bad archive {name}\n"));
+    }
+}
+
+/// Issue #1018: unrar lists an archive with no files to list as `0 files`,
+/// with no table.
+#[test]
+fn a_listing_with_no_files_says_so() {
+    let dir = scratch::case("unrars-no-files-listed");
+    fs::write(dir.join("empty.rar"), rar13_main(7, 0x08, b"")).unwrap();
+    assert_empty_rar13(&dir, "empty.rar", "RAR 1.4, solid", None, false);
+
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    fs::write(dir.join("a.rar"), builder.to_bytes().unwrap()).unwrap();
+    for command in ["l", "v"] {
+        let output = unrars(&dir, &[command, "-idc", "a.rar", "nothing"]);
+        assert_eq!(output.status.code(), Some(0), "{command}");
+        assert_eq!(
+            stdout(&output),
+            "\nArchive: a.rar\nDetails: RAR 5\n  0 files\n\n",
+            "{command}"
+        );
+    }
+}
+
+/// Issue #1032: unrar 7.20 counts a file it finds no archive in as a bad
+/// archive only when its extension is `.rar`, in any case. Any other name
+/// it passes over as a listing does, so the run has no files to extract.
+#[test]
+fn a_non_archive_is_a_bad_archive_only_when_named_rar() {
+    let dir = scratch::case("unrars-non-archive-names");
+    for name in ["a.bin", "a.exe", "noext", "a.rar.bin", "a.r00"] {
+        fs::write(dir.join(name), b"hello\n").unwrap();
+        for command in ["t", "x", "e"] {
+            let output = unrars(&dir, &[command, "-idc", name, "out/"]);
+            assert_eq!(output.status.code(), Some(10), "{command} {name}");
+            assert_eq!(
+                stdout(&output),
+                format!("\n{name} is not RAR archive\nNo files to extract\n"),
+                "{command} {name}"
+            );
+            assert_eq!(stderr(&output), "", "{command} {name}");
+        }
+        let output = unrars(&dir, &["p", "-idc", name]);
+        assert_eq!(output.status.code(), Some(10), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        assert_eq!(stderr(&output), "", "{name}");
+        let output = unrars(&dir, &["t", "-idq", name]);
+        assert_eq!(output.status.code(), Some(10), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        assert_eq!(stderr(&output), "", "{name}");
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        assert_eq!(stdout(&output), format!("\n{name} is not RAR archive\n"));
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+    for name in ["a.RAR", "b.Rar", "c.part1.rar"] {
+        fs::write(dir.join(name), b"hello\n").unwrap();
+        let output = unrars(&dir, &["t", "-idc", name]);
+        assert_eq!(output.status.code(), Some(13), "{name}");
+        assert_eq!(stdout(&output), "\nNo files to extract\n", "{name}");
+        assert_eq!(stderr(&output), format!("\nERROR: Bad archive {name}\n"));
+        // Where stdout is kept free of messages, the blank line after the
+        // error goes to stderr.
+        for switch in ["-idq", "-ierr"] {
+            let output = unrars(&dir, &["t", "-idc", switch, name]);
+            assert_eq!(output.status.code(), Some(13), "{name} {switch}");
+            assert_eq!(stdout(&output), "", "{name} {switch}");
+            let tail = if switch == "-ierr" {
+                "No files to extract\n"
+            } else {
+                ""
+            };
+            assert_eq!(
+                stderr(&output),
+                format!("\nERROR: Bad archive {name}\n\n{tail}"),
+                "{name} {switch}"
+            );
+        }
+        let output = unrars(&dir, &["p", "-idc", name]);
+        assert_eq!(output.status.code(), Some(13), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        assert_eq!(stderr(&output), format!("\nERROR: Bad archive {name}\n\n"));
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+
+    // `*` stands for `*.rar`; only the bad archive named `.rar` counts as an
+    // error, the others are passed over.
+    write(&dir, "good.rar", None);
+    for name in ["a.bin", "b.rar", "c.exe"] {
+        fs::write(dir.join(name), b"hello\n").unwrap();
+    }
+    let output = unrars(&dir, &["t", "-idc", "*"]);
+    assert_eq!(output.status.code(), Some(13));
+    let text = stdout(&output);
+    assert!(text.contains("Testing archive good.rar"), "{text}");
+    assert!(!text.contains("a.bin") && !text.contains("c.exe"), "{text}");
+    assert!(text.ends_with("Total errors: 1\n"), "{text}");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive b.rar\n");
+    let output = unrars(&dir, &["t", "-idc", "*.*"]);
+    assert_eq!(output.status.code(), Some(13));
+    let text = stdout(&output);
+    assert!(text.contains("\na.bin is not RAR archive\n"), "{text}");
+    assert!(text.contains("\nc.exe is not RAR archive\n"), "{text}");
+    assert!(text.ends_with("Total errors: 1\n"), "{text}");
+    assert_eq!(stderr(&output), "\nERROR: Bad archive b.rar\n");
+    let output = unrars(&dir, &["t", "-idc", "*.bin"]);
+    assert_eq!(output.status.code(), Some(10));
+    assert_eq!(
+        stdout(&output),
+        "\na.bin is not RAR archive\nNo files to extract\n"
+    );
+
+    // A wildcard that matches nothing, and a file that isn't there: a
+    // listing never says it has no files to extract.
+    for (command, code, text) in [
+        ("t", 10, "\nNo files to extract\n"),
+        ("l", 0, "\n"),
+        ("lb", 0, ""),
+    ] {
+        let output = unrars(&dir, &[command, "-idc", "*.zip"]);
+        assert_eq!(output.status.code(), Some(code), "{command}");
+        assert_eq!(stdout(&output), text, "{command}");
+        assert_eq!(stderr(&output), "", "{command}");
+    }
+    // The reason's line ends with the line after it: on stderr only for `p`.
+    for (command, text, ended) in [
+        ("t", "\nNo files to extract\n", false),
+        ("l", "\n", false),
+        ("lb", "", false),
+        ("p", "", true),
+    ] {
+        let output = unrars(&dir, &[command, "-idc", "missing.bin"]);
+        assert_eq!(output.status.code(), Some(10), "{command}");
+        assert_eq!(stdout(&output), text, "{command}");
+        let errors = stderr(&output);
+        assert!(
+            errors.starts_with("\nCannot open missing.bin\n"),
+            "{command}: {errors}"
+        );
+        assert_eq!(errors.lines().count(), 3, "{command}: {errors}");
+        assert_eq!(errors.ends_with('\n'), ended, "{command}: {errors}");
+    }
+}
+
+/// Issue #1031: unrar 7.20 shows each byte of a name, path or comment that
+/// isn't part of valid UTF-8 as U+E000 plus the byte, with U+FFFE before the
+/// first of them. It shows a RAR 5 comment up to the first such byte.
+// macOS refuses file names that aren't UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn bytes_that_are_not_utf8_show_as_unrar_shows_them() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch::case("unrars-not-utf8");
+    let time = Some(rars::Timestamp::from_unix_seconds(1_600_000_000));
+    for version in [ArchiveVersion::Rar14, ArchiveVersion::Rar29] {
+        let mut builder = Builder::new(version)
+            .store(true)
+            .comment(Some(b"ok \x81\x82 x\nline2 \xe9".to_vec()));
+        for member in [&b"caf\xe9-\xc3\xa9.txt"[..], b"d\x90/f\x91.txt"] {
+            builder
+                .add_bytes(member.to_vec(), b"hello\n".to_vec(), time, None)
+                .unwrap();
+        }
+        let file = [&b"arc\xe9"[..], format!("{version:?}.rar").as_bytes()].concat();
+        let file = OsStr::from_bytes(&file);
+        builder.write_to_path(&dir.join(file), None).unwrap();
+        let shown = format!("arc\u{fffe}\u{e0e9}{version:?}.rar");
+        let run = |args: &[&str]| {
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            unrars_os(&dir, &[&args[..1], &[file], &args[1..]].concat())
+        };
+
+        let output = run(&["lb"]);
+        assert_eq!(
+            stdout(&output),
+            "caf\u{fffe}\u{e0e9}-\u{e9}.txt\nd\u{fffe}\u{e090}/f\u{e091}.txt\n"
+        );
+        let output = run(&["l", "-idc"]);
+        let text = stdout(&output);
+        let comment = "\nArchive comment:\nok \u{fffe}\u{e081}\u{e082} x\nline2 \u{e0e9}\n";
+        assert!(text.starts_with(comment), "{text}");
+        assert!(text.contains(&format!("\nArchive: {shown}\n")), "{text}");
+
+        let output = run(&["x", "-idc", "-o+", "out/"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!("\nExtracting from {shown}\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nExtracting  out/d\u{fffe}\u{e090}/f\u{e091}.txt "),
+            "{text}"
+        );
+        // On disk, the name keeps its bytes.
+        let written = dir.join(OsStr::from_bytes(b"out/d\x90/f\x91.txt"));
+        assert_eq!(fs::read(written).unwrap(), b"hello\n");
+        // `e` leaves out the directory that has the mark.
+        let output = run(&["e", "-idc", "-o+", "flat/"]);
+        let text = stdout(&output);
+        assert!(text.contains("\nExtracting  flat/f\u{e091}.txt "), "{text}");
+
+        let output = run(&["t", "-idc"]);
+        let text = stdout(&output);
+        assert!(text.starts_with(comment), "{text}");
+        assert!(
+            text.contains("\nTesting     caf\u{fffe}\u{e0e9}-\u{e9}.txt "),
+            "{text}"
+        );
+    }
+
+    // RAR 1.3 garbage that unrar lists as an empty archive shows its
+    // comment the same way.
+    fs::write(
+        dir.join("rar13.rar"),
+        rar13_main(100, 0x02, b"\x02\x00M\xbd"),
+    )
+    .unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar13.rar"]);
+    assert!(
+        stdout(&output).starts_with("\nArchive comment:\nM\u{fffe}\u{e0bd}\n"),
+        "{}",
+        stdout(&output)
+    );
+
+    let mut builder = Builder::new(ArchiveVersion::Rar50)
+        .store(true)
+        .comment(Some(b"ok \x81 x".to_vec()));
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), time, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("rar5.rar"), None).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "rar5.rar"]);
+    assert!(
+        stdout(&output).starts_with("\nArchive comment:\nok\n\nArchive: rar5.rar\n"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+/// Issue #1019: a main header that fails its checksum, with readable headers
+/// after it. unrar 7.20 names it and reads on, counting an error for each
+/// line it names it with, and `p` never prints the count.
+#[test]
+fn a_damaged_main_header_that_readable_headers_follow() {
+    let dir = scratch::case("unrars-damaged-main-read-on");
+    let one = |version| {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        builder.to_bytes().unwrap()
+    };
+    let rar5 = one(ArchiveVersion::Rar50);
+    // The CRC, and the flags byte claiming an extra area it hasn't got.
+    for (name, at, bit) in [("crc5.rar", 8, 1), ("flags5.rar", 14, 1)] {
+        let mut bytes = rar5.clone();
+        bytes[at] ^= bit;
+        fs::write(dir.join(name), bytes).unwrap();
+        let named = format!("{CORRUPT_HEADER}\n{MAIN_CORRUPT}\n");
+        let output = unrars(&dir, &["l", "-idc", name]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        assert_eq!(stderr(&output), named, "{name}");
+        assert!(stdout(&output).contains(" a.txt\n"), "{name}");
+        for command in ["t", "x"] {
+            let output = unrars(&dir, &[command, "-idc", "-o+", name, "out/"]);
+            assert_eq!(output.status.code(), Some(3), "{command} {name}");
+            assert_eq!(stderr(&output), named, "{command} {name}");
+            let text = stdout(&output);
+            assert!(text.contains("a.txt "), "{command} {name}: {text}");
+            assert!(
+                text.ends_with("\nTotal errors: 2\n"),
+                "{command} {name}: {text}"
+            );
+        }
+        assert_eq!(fs::read(dir.join("out/a.txt")).unwrap(), b"hello\n");
+        fs::remove_dir_all(dir.join("out")).unwrap();
+        let output = unrars(&dir, &["p", name]);
+        assert_eq!(output.status.code(), Some(3), "{name}");
+        assert_eq!(output.stdout, b"hello\n", "{name}");
+    }
+
+    let mut rar4 = one(ArchiveVersion::Rar29);
+    rar4[7] ^= 1;
+    fs::write(dir.join("crc4.rar"), rar4).unwrap();
+    let output = unrars(&dir, &["p", "crc4.rar"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"hello\n");
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    let output = unrars(&dir, &["t", "-idc", "crc4.rar"]);
+    assert!(stdout(&output).ends_with("\nTotal errors: 1\n"));
+}
+
+/// Issue #1030: unrar 7.20 reads past a RAR 1.3 main header whose size is
+/// under 7, from 7 bytes in, and lists, tests and extracts the members after
+/// it. It shows a DOS time of 0 as 1979-11-30 00:00, RAR 1.3's checksum as
+/// `????????`, and its format as `RAR 5.0(v13)`.
+#[test]
+fn rar13_members_after_a_short_main_header_and_dos_time_zero() {
+    let dir = scratch::case("unrars-rar13-short-main");
+    let one = |time| {
+        let mut builder = Builder::new(ArchiveVersion::Rar14).store(true);
+        builder
+            .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), time, None)
+            .unwrap();
+        let bytes = builder.to_bytes().unwrap();
+        let size = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+        bytes[size..].to_vec()
+    };
+    let member = one(Some(rars::Timestamp::from_unix_seconds(1_600_000_000)));
+    let short = [&b"RE~^\x03\x00\x0a"[..], &member].concat();
+    fs::write(dir.join("short.rar"), short).unwrap();
+    let output = unrars(&dir, &["l", "-idc", "short.rar"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    let text = stdout(&output);
+    // The flags it ignores don't make it solid or locked.
+    assert!(text.contains("\nDetails: RAR 1.4\n"), "{text}");
+    assert!(text.contains(" a.txt\n"), "{text}");
+    let output = unrars(&dir, &["x", "-idc", "short.rar", "out/"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stderr(&output), format!("{MAIN_CORRUPT}\n"));
+    assert!(stdout(&output).ends_with("All OK\n"), "{}", stdout(&output));
+    assert_eq!(fs::read(dir.join("out/a.txt")).unwrap(), b"hello\n");
+
+    let zero = [&b"RE~^\x07\x00\x00"[..], &one(None)].concat();
+    fs::write(dir.join("zero.rar"), zero).unwrap();
+    let output = unrars(&dir, &["v", "-idc", "zero.rar"]);
+    let text = stdout(&output);
+    assert!(
+        text.contains("  1979-11-30 00:00  ????????  a.txt\n"),
+        "{text}"
+    );
+    let output = unrars(&dir, &["lt", "-idc", "zero.rar"]);
+    let text = stdout(&output);
+    assert!(
+        text.contains("\n       mtime: 1979-11-30 00:00:00,000000000\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n Compression: RAR 5.0(v13) -m0 -md=64k\n"),
+        "{text}"
+    );
+}
+
+/// unrar 7.23 names a RAR 7 coded file `RAR 5.0(v70)`, and a RAR5-compat
+/// one, a version 1 header over RAR 5 coded data, `RAR 5.0(v50)`.
+#[test]
+fn lt_names_the_coding_of_rar5_compat_and_rar7_files() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures/rar50");
+    let output = unrars(&fixture, &["lt", "-idc", "rar723_rar5_compat_solid.rar"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with(" Compression: "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            " Compression: RAR 5.0(v50) -m1 -md=4224m",
+            " Compression: RAR 5.0(v50) -m1 -md=4224m",
+            " Compression: RAR 5.0(v70) -m1 -md=4224m",
+        ],
+        "{text}"
+    );
+
+    let output = unrars(&fixture, &["t", "-idc", "rar723_rar5_compat_solid.rar"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).ends_with("All OK\n"), "{}", stdout(&output));
+}
+
+/// Issue #1040: unrar 7.20 prints a `Creating` line for each directory `x`
+/// makes, outermost first and before the line of the member it makes it
+/// for: the destination, and parents no directory member names. It prints
+/// none for a directory that was there, a directory member's own included.
+#[test]
+fn directories_x_makes_are_named_as_it_makes_them() {
+    let dir = scratch::case("unrars-creating");
+    let time = Some(rars::Timestamp::from_unix_seconds(1_600_000_000));
+    for version in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let separator = if version == ArchiveVersion::Rar50 {
+            "/"
+        } else {
+            "\\"
+        };
+        let mut builder = Builder::new(version).store(true);
+        for (name, directory) in [
+            ("a/b/f.txt", false),
+            ("a/c/g.txt", false),
+            ("a/b/h.txt", false),
+            ("d/f.txt", false),
+            ("d", true),
+            ("e", true),
+        ] {
+            let name = name.replace('/', separator).into_bytes();
+            match directory {
+                true => builder.add_directory(name, time, None),
+                false => builder.add_bytes(name, b"hello\n".to_vec(), time, None),
+            }
+            .unwrap();
+        }
+        let archive = format!("{version:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+        // The lines `x` prints for members and directories, each as its
+        // verb and path.
+        let lines = |args: &[&str]| {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+            stdout(&output)
+                .lines()
+                .filter(|line| line.starts_with("Creating ") || line.starts_with("Extracting  "))
+                .map(|line| {
+                    let words: Vec<&str> = line.split_whitespace().take(2).collect();
+                    words.join(" ").replace('\\', "/")
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let new = format!("new-{version:?}");
+        let target = format!("{new}/sub/");
+        assert_eq!(
+            lines(&["x", "-idc", &archive, &target]),
+            [
+                format!("Creating {new}"),
+                format!("Creating {new}/sub"),
+                format!("Creating {new}/sub/a"),
+                format!("Creating {new}/sub/a/b"),
+                format!("Extracting {new}/sub/a/b/f.txt"),
+                format!("Creating {new}/sub/a/c"),
+                format!("Extracting {new}/sub/a/c/g.txt"),
+                format!("Extracting {new}/sub/a/b/h.txt"),
+                format!("Creating {new}/sub/d"),
+                format!("Extracting {new}/sub/d/f.txt"),
+                format!("Creating {new}/sub/e"),
+            ],
+            "{version:?}"
+        );
+
+        let old = format!("old-{version:?}");
+        fs::create_dir_all(dir.join(&old).join("a/b")).unwrap();
+        fs::create_dir_all(dir.join(&old).join("e")).unwrap();
+        assert_eq!(
+            lines(&["x", "-idc", &archive, &format!("{old}/")]),
+            [
+                format!("Extracting {old}/a/b/f.txt"),
+                format!("Creating {old}/a/c"),
+                format!("Extracting {old}/a/c/g.txt"),
+                format!("Extracting {old}/a/b/h.txt"),
+                format!("Creating {old}/d"),
+                format!("Extracting {old}/d/f.txt"),
+            ],
+            "{version:?}"
+        );
+
+        // In place, opening a member makes its directories, so they are
+        // looked for before.
+        let kept = format!("kept-{version:?}");
+        let made = lines(&["x", "-idc", "-kb", &archive, &format!("{kept}/")]);
+        assert_eq!(
+            made[..3],
+            [
+                format!("Creating {kept}"),
+                format!("Creating {kept}/a"),
+                format!("Creating {kept}/a/b"),
+            ]
+        );
+
+        let flat = format!("flat-{version:?}");
+        assert_eq!(
+            lines(&["e", "-idc", "-o+", &archive, &format!("{flat}/")]),
+            [
+                format!("Creating {flat}"),
+                format!("Extracting {flat}/f.txt"),
+                format!("Extracting {flat}/g.txt"),
+                format!("Extracting {flat}/h.txt"),
+                format!("Extracting {flat}/f.txt"),
+            ],
+            "{version:?}"
+        );
+        assert!(lines(&["x", "-inul", "-o+", &archive, &format!("{flat}/")]).is_empty());
+    }
+}
+
+/// Issue #1040: in a RAR 1.5-4 technical listing unrar 7.20 calls host 0
+/// `DOS` and host 6 `WinCE`.
+#[test]
+fn rar4_hosts_are_named_as_unrar_names_them() {
+    let dir = scratch::case("unrars-host-names");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    let u16_at =
+        |bytes: &[u8], at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+    // Past the signature and any header before the file's.
+    let mut at = 7;
+    while bytes[at + 2] != 0x74 {
+        let data = match u16_at(&bytes, at + 3) & 0x8000 {
+            0 => 0,
+            _ => u32::from_le_bytes(bytes[at + 7..at + 11].try_into().unwrap()) as usize,
+        };
+        at += u16_at(&bytes, at + 5) + data;
+    }
+    let size = u16_at(&bytes, at + 5);
+    for (host, name) in [(0, "DOS"), (6, "WinCE")] {
+        bytes[at + 15] = host;
+        let crc = rars::crc32::crc32(&bytes[at + 2..at + size]) as u16;
+        bytes[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+        let archive = format!("host{host}.rar");
+        fs::write(dir.join(&archive), &bytes).unwrap();
+        let output = unrars(&dir, &["lt", "-idc", &archive]);
+        let text = stdout(&output);
+        assert!(
+            text.contains(&format!("\n     Host OS: {name}\n")),
+            "{text}"
+        );
+    }
+}
+
+/// Issue #1039: unrar 7.20 writes a RAR 5 name marked with U+FFFE as its
+/// bytes whatever the host, and shows the part of the name it keeps as
+/// stored, mark and all. A Windows host's backslash becomes `_`.
+// macOS refuses file names that aren't UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn marked_rar5_names_are_written_as_bytes_for_any_host() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch::case("unrars-marked-rar5");
+    let name = rars::filename::encode_rar50(b"d\x90/x\\y\x92.txt").into_owned();
+    for (mode, written, backslash) in [
+        (None, &b"x_y\x92.txt"[..], "_"),
+        (Some(0o644), b"x\\y\x92.txt", "\\"),
+    ] {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        builder
+            .add_bytes(name.clone(), b"hello\n".to_vec(), None, mode)
+            .unwrap();
+        let archive = format!("{mode:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+
+        let output = unrars(&dir, &["x", "-idc", &archive, "out/"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        let line = format!("\nExtracting  out/\u{fffe}d\u{e090}/x{backslash}y\u{e092}.txt ");
+        assert!(text.contains(&line), "{text}");
+        let path = dir.join("out").join(OsStr::from_bytes(b"d\x90"));
+        assert_eq!(
+            fs::read(path.join(OsStr::from_bytes(written))).unwrap(),
+            b"hello\n"
+        );
+        fs::remove_dir_all(dir.join("out")).unwrap();
+
+        // `e` leaves out the directory that has the mark.
+        let output = unrars(&dir, &["e", "-idc", &archive, "flat/"]);
+        let text = stdout(&output);
+        let line = format!("\nExtracting  flat/x{backslash}y\u{e092}.txt ");
+        assert!(text.contains(&line), "{text}");
+        fs::remove_dir_all(dir.join("flat")).unwrap();
+    }
+}
+
+/// A directory shows the CRC32 its header stores, as a file does: always
+/// from RAR 1.5 on, where `Builder` stores 0. RAR 1.3 stores none.
+#[test]
+fn directories_show_the_crc_their_header_stores() {
+    let dir = scratch::case("unrars-directory-crc");
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).store(true);
+        builder.add_directory(b"d".to_vec(), None, None).unwrap();
+        builder.add_directory(b"d/e".to_vec(), None, None).unwrap();
+        let archive = format!("{version:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+        let stored = version != ArchiveVersion::Rar13;
+
+        let text = stdout(&unrars(&dir, &["lt", &archive]));
+        let lines = text.matches("\n       CRC32: 00000000\n").count();
+        assert_eq!(lines, if stored { 2 } else { 0 }, "{version:?}: {text}");
+        let text = stdout(&unrars(&dir, &["v", &archive]));
+        for name in ["d", "d/e"] {
+            let shown = format!("  00000000  {name}\n");
+            assert_eq!(text.contains(&shown), stored, "{version:?}: {text}");
+        }
+    }
+}
+
+/// A RAR 5 backslash is `_` for a Windows host and a character for any
+/// other, as unrar writes it on Linux. Windows can't hold one in a name.
+#[test]
+fn rar5_backslashes_are_kept_for_hosts_other_than_windows() {
+    let dir = scratch::case("unrars-rar5-host-backslash");
+    for host in [0, 1, 2, 5, 100] {
+        let archive = format!("host{host}.rar");
+        rar5_by_hand_as(
+            &dir.join(&archive),
+            host,
+            0o100644,
+            &[(br"x\y.txt", b"one\n", b"", 0)],
+        );
+        let out = format!("out{host}/");
+        let output = unrars(&dir, &["x", "-idc", &archive, &out]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let written = if host == 0 || cfg!(windows) {
+            "x_y.txt"
+        } else {
+            r"x\y.txt"
+        };
+        assert_eq!(
+            fs::read(dir.join(&out).join(written)).unwrap(),
+            b"one\n",
+            "host {host}"
+        );
+        if cfg!(unix) {
+            let line = format!("\nExtracting  {out}{written} ");
+            assert!(
+                stdout(&output).contains(&line),
+                "host {host}: {}",
+                stdout(&output)
+            );
+        }
+    }
+}
+
+/// `e`, `-ep` and `p` make nothing of a directory, so with only directories
+/// to work on unrar has no files to extract, and makes no destination. `x`
+/// and `t` are all OK.
+#[test]
+fn directories_alone_leave_e_no_files_to_extract() {
+    let dir = scratch::case("unrars-directories-alone");
+    for version in [
+        ArchiveVersion::Rar13,
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).store(true);
+        builder.add_directory(b"d".to_vec(), None, None).unwrap();
+        builder.add_directory(b"d/e".to_vec(), None, None).unwrap();
+        builder
+            .add_bytes(b"g/a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+            .unwrap();
+        let archive = format!("{version:?}.rar");
+        builder.write_to_path(&dir.join(&archive), None).unwrap();
+        let no_files = format!("\nExtracting from {archive}\n\nNo files to extract\n");
+        for args in [
+            &["e", "-idc", &archive, "d", "out/"][..],
+            &["x", "-ep", "-idc", &archive, "d", "out/"],
+            &["e", "-idc", "-x*.txt", &archive, "out/"],
+        ] {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(10), "{version:?} {args:?}");
+            assert_eq!(stdout(&output), no_files, "{version:?} {args:?}");
+            assert_eq!(stderr(&output), "", "{version:?} {args:?}");
+            assert!(!dir.join("out").exists(), "{version:?} {args:?}");
+        }
+        for args in [
+            &["e", "-idq", &archive, "d"][..],
+            &["e", "-inul", &archive, "d"],
+            &["p", &archive, "d"],
+            &["p", "-inul", &archive, "d"],
+        ] {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(10), "{version:?} {args:?}");
+            assert_eq!(output.stdout, b"", "{version:?} {args:?}");
+            assert_eq!(stderr(&output), "", "{version:?} {args:?}");
+        }
+        for args in [
+            &["x", "-idc", &archive, "d", "out/"][..],
+            &["t", "-idc", &archive, "d"],
+        ] {
+            let output = unrars(&dir, args);
+            assert_eq!(output.status.code(), Some(0), "{version:?} {args:?}");
+            assert!(
+                stdout(&output).ends_with("\nAll OK\n"),
+                "{version:?} {args:?}"
+            );
+        }
+        assert!(dir.join("out/d/e").is_dir(), "{version:?}");
+        fs::remove_dir_all(dir.join("out")).unwrap();
+    }
+}
+
+/// RAR 5 keeps a backslash as part of a name. unrar shows it, and matches
+/// masks against it, as `_` for a Windows host and as itself for any other,
+/// where a mask with no wildcards still takes it to end a directory.
+#[test]
+fn rar5_backslashes_show_and_match_as_unrar_does() {
+    let dir = scratch::case("unrars-rar5-backslashes");
+    for (mode, archive, backslash) in [(None, "windows.rar", "_"), (Some(0o644), "unix.rar", "\\")]
+    {
+        let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+        builder
+            .add_bytes(br"x\y.txt".to_vec(), b"one\n".to_vec(), None, mode)
+            .unwrap();
+        builder
+            .add_directory(br"d\e".to_vec(), None, mode.map(|_| 0o755))
+            .unwrap();
+        builder
+            .add_bytes(br"d\e/f.txt".to_vec(), b"two\n".to_vec(), None, mode)
+            .unwrap();
+        builder.write_to_path(&dir.join(archive), None).unwrap();
+        let name = |name: &str| name.replace('\\', backslash);
+
+        let listed = unrars(&dir, &["lb", archive]);
+        assert_eq!(stdout(&listed), name("x\\y.txt\nd\\e\nd\\e/f.txt\n"));
+        for command in ["l", "v"] {
+            let text = stdout(&unrars(&dir, &[command, archive]));
+            for member in [r"x\y.txt", r"d\e", r"d\e/f.txt"] {
+                assert!(
+                    text.contains(&format!("  {}\n", name(member))),
+                    "{command} {archive}: {text}"
+                );
+            }
+        }
+        let text = stdout(&unrars(&dir, &["lt", archive]));
+        assert!(
+            text.contains(&format!("        Name: {}\n", name(r"d\e/f.txt"))),
+            "{archive}: {text}"
+        );
+
+        let tested = unrars(&dir, &["t", "-idc", archive]);
+        assert_eq!(tested.status.code(), Some(0), "{}", stderr(&tested));
+        let text = stdout(&tested);
+        assert!(
+            text.contains(&format!("\nTesting     {:<57} OK\n", name(r"d\e"))),
+            "{archive}: {text}"
+        );
+        for member in [r"x\y.txt", r"d\e/f.txt"] {
+            let start = format!("\nTesting     {} ", name(member));
+            assert!(text.contains(&start), "{archive}: {text}");
+        }
+
+        // What each mask selects from the Unix and Windows host archives.
+        // On Windows, a backslash in a mask is a separator.
+        for (mask, unix, windows) in [
+            ("x", "x\\y.txt\n", ""),
+            ("x*", "x\\y.txt\n", "x_y.txt\n"),
+            ("y*", "", ""),
+            ("x_y.txt", "", "x_y.txt\n"),
+            ("d/e", "", ""),
+            ("d", "d\\e\nd\\e/f.txt\n", ""),
+            (r"x\*", "x\\y.txt\n", ""),
+            (r"d\e", "d\\e\nd\\e/f.txt\n", ""),
+        ] {
+            if cfg!(windows) && mask.contains('\\') {
+                continue;
+            }
+            let selected = if backslash == "_" { windows } else { unix };
+            let output = unrars(&dir, &["lb", archive, mask]);
+            assert_eq!(stdout(&output), selected, "{archive} {mask}");
+        }
+        let output = unrars(&dir, &["t", "-idc", archive, "d"]);
+        let code = if backslash == "_" { 10 } else { 0 };
+        assert_eq!(output.status.code(), Some(code), "{archive}");
+    }
+
+    // A link's target shows as stored, whatever the host.
+    let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
+    builder
+        .add_unix_symlink(br"ln\k".to_vec(), br"t\u.txt".to_vec(), false, None, None)
+        .unwrap();
+    builder.write_to_path(&dir.join("link.rar"), None).unwrap();
+    let text = stdout(&unrars(&dir, &["lt", "link.rar"]));
+    assert!(
+        text.contains(
+            "        Name: ln\\k\n        Type: Unix symbolic link\n      Target: t\\u.txt\n"
+        ),
+        "{text}"
+    );
+}
+
+/// Issue #1053: RAR 3.x keeps a DOS time's odd second, and ctime and atime
+/// with their fractions, in the extended time record. unrar 7.20 shows all
+/// three in `lt`.
+#[test]
+fn rar3_extended_times_are_listed_as_unrar_lists_them() {
+    let dir = scratch::case("unrars-rar3-extended-times");
+    let mut builder = Builder::new(ArchiveVersion::Rar29).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let mut bytes = builder.to_bytes().unwrap();
+    let u16_at =
+        |bytes: &[u8], at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+    let mut at = 7;
+    while bytes[at + 2] != 0x74 {
+        let data = match u16_at(&bytes, at + 3) & 0x8000 {
+            0 => 0,
+            _ => u32::from_le_bytes(bytes[at + 7..at + 11].try_into().unwrap()) as usize,
+        };
+        at += u16_at(&bytes, at + 5) + data;
+    }
+    assert_eq!(u16_at(&bytes, at + 3) & 0x1000, 0);
+    let end = at + u16_at(&bytes, at + 5);
+    // 2026-12-04 00:24:34 as DOS fields.
+    bytes[at + 20..at + 24].copy_from_slice(&0x5d84_0311u32.to_le_bytes());
+    // mtime: an odd second. ctime: 01:21:20, an odd second and three
+    // fraction bytes. atime: 01:21:20 and one fraction byte.
+    let record = [
+        0x90, 0xcf, 0xaa, 0x0a, 0x84, 0x5d, 4, 5, 6, 0xaa, 0x0a, 0x84, 0x5d, 7,
+    ];
+    bytes.splice(end..end, record);
+    let flags = (u16_at(&bytes, at + 3) | 0x1000) as u16;
+    bytes[at + 3..at + 5].copy_from_slice(&flags.to_le_bytes());
+    let size = (end - at + record.len()) as u16;
+    bytes[at + 5..at + 7].copy_from_slice(&size.to_le_bytes());
+    let crc = rars::crc32::crc32(&bytes[at + 2..at + usize::from(size)]) as u16;
+    bytes[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+    fs::write(dir.join("times.rar"), &bytes).unwrap();
+
+    let text = stdout(&unrars(&dir, &["lt", "-idc", "times.rar"]));
+    let lines = "       mtime: 2026-12-04 00:24:35,000000000\n       \
+                 ctime: 2026-12-04 01:21:21,039450000\n       \
+                 atime: 2026-12-04 01:21:20,045875200\n";
+    assert!(text.contains(lines), "{text}");
+    let text = stdout(&unrars(&dir, &["l", "-idc", "times.rar"]));
+    assert!(text.contains("  2026-12-04 00:24  a.txt\n"), "{text}");
 }

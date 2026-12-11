@@ -4,8 +4,9 @@ use rars::rar50::{self, ArchiveEntry, ArchiveExtras, WriterOptions};
 use rars::{ArchiveVersion, Builder, EntrySource, Error, FeatureSet, WriterResources};
 use std::io::{Cursor, Seek, SeekFrom, Write};
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
+use data::xorshift;
 
 struct WriteOnly(Cursor<Vec<u8>>);
 
@@ -22,18 +23,6 @@ impl Seek for WriteOnly {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         self.0.seek(to)
     }
-}
-
-fn noise(len: usize, seed: u32) -> Vec<u8> {
-    let mut state = seed | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
 }
 
 fn text(len: usize, seed: u32) -> Vec<u8> {
@@ -129,7 +118,9 @@ fn on_two_threads<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 fn a_readable_output_needs_no_mirror_of_the_archive() {
     // Too large to mirror under the cap, but the members in flight and the
     // record fit.
-    let members: Vec<_> = (0..48).map(|index| noise(64 * 1024, index)).collect();
+    let members: Vec<_> = (0..48)
+        .map(|index| xorshift(64 * 1024, index | 1))
+        .collect();
     let entries = entries(&members, None);
     // Stored members hashed on their copy are held as sources, so at level 0
     // only a mirror can exceed the cap.
@@ -209,10 +200,6 @@ fn a_damaged_copy_written_to_a_readable_output_repairs_from_its_record() {
     };
     for quick_open in [false, true] {
         for &header_encryption in &header_encryption {
-            // Quick open is refused with encrypted headers.
-            if quick_open && header_encryption {
-                continue;
-            }
             let password = header_encryption.then_some(b"secret".as_slice());
             let case = format!("quick open {quick_open}, header encryption {header_encryption}");
             let archive = write(
@@ -250,7 +237,7 @@ fn a_builder_writing_to_a_path_reads_its_record_back() {
         builder
             .add_bytes(
                 format!("member{index:02}.bin").into_bytes(),
-                noise(64 * 1024, index),
+                xorshift(64 * 1024, index | 1),
                 None,
                 None,
             )

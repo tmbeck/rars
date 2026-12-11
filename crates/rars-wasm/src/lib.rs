@@ -5,6 +5,8 @@
 //! facade assembled by `scripts/build-npm.sh`; wasm-bindgen classes are not
 //! exposed from the npm package.
 
+use rars_rs::extract_engine::walk_volumes;
+use rars_rs::filename::LegacyNameEncoding;
 use rars_rs::{ArchiveVersion, Builder};
 use wasm_bindgen::prelude::*;
 
@@ -62,25 +64,19 @@ pub fn check_password(
 /// volume's name as RAR derives them.
 #[wasm_bindgen(js_name = volumeNames)]
 pub fn volume_names(first_name: &str, total: usize, version: &str) -> Result<Vec<String>, JsValue> {
-    let version = parse_format(version)?;
+    use rars_rs::volume_name::{for_writing, VolumeNaming};
+    let naming = VolumeNaming::of(parse_format(version)?);
     let first = std::path::Path::new(first_name);
-    let part = matches!(version, ArchiveVersion::Rar50 | ArchiveVersion::Rar70);
-    let width = total.to_string().len().max(2);
     (0..total)
         .map(|index| {
-            let name = if part {
-                rars_rs::volume_name::part_style(first, index, width)
-            } else {
-                rars_rs::volume_name::old_style(first, index)
-            };
-            name.map(|name| name.to_string_lossy().into_owned())
+            for_writing(first, naming, index, total)
+                .map(|name| name.to_string_lossy().into_owned())
                 .ok_or_else(|| {
                     binding_error(
                         "INVALID_OPTION",
-                        if part {
-                            "volume output needs a file name"
-                        } else {
-                            "old-style volume names run out after .z99"
+                        match naming {
+                            VolumeNaming::Part => "volume output needs a file name",
+                            VolumeNaming::Old => "old-style volume names run out after .z99",
                         },
                     )
                 })
@@ -127,41 +123,88 @@ fn binding_error(code: &str, message: &str) -> JsValue {
 }
 
 // Keep the wire names and exact byte counts testable without a JavaScript host.
-fn total_output_error_details(limit: u64, required: u64, used: u64) -> [(&'static str, String); 3] {
-    [
-        ("limitBytes", limit.to_string()),
-        ("requiredBytes", required.to_string()),
-        ("usedBytes", used.to_string()),
-    ]
-}
-
-fn header_count_error_details(limit: u64, required: u64) -> [(&'static str, String); 2] {
-    [
-        ("limitHeaders", limit.to_string()),
-        ("requiredHeaders", required.to_string()),
-    ]
+fn limit_error_details(detail: &rars_rs::LimitDetail) -> Vec<(&'static str, String)> {
+    let (limit, required) = if detail.kind == rars_rs::LimitKind::HeaderCount {
+        ("limitHeaders", "requiredHeaders")
+    } else {
+        ("limitBytes", "requiredBytes")
+    };
+    let mut fields = vec![
+        ("limitKind", detail.kind.code().to_owned()),
+        (limit, detail.limit.to_string()),
+        (required, detail.required.to_string()),
+    ];
+    if let Some(used) = detail.used {
+        fields.push(("usedBytes", used.to_string()));
+    }
+    if let Some(dictionary) = detail.dictionary_size {
+        fields.push(("dictionaryBytes", dictionary.to_string()));
+    }
+    fields
 }
 
 #[cfg(test)]
 mod error_detail_tests {
+    fn details(error: rars_rs::Error) -> Vec<(&'static str, String)> {
+        super::limit_error_details(&error.limit_detail().unwrap())
+    }
+
     #[test]
     fn header_count_details_keep_header_units_and_exact_integer_counts() {
         assert_eq!(
-            super::header_count_error_details(9_007_199_254_740_993, u64::MAX),
+            details(rars_rs::Error::HeaderCountLimitExceeded {
+                limit: 9_007_199_254_740_993,
+                required: u64::MAX,
+            }),
             [
+                ("limitKind", "header_count".to_owned()),
                 ("limitHeaders", "9007199254740993".to_owned()),
                 ("requiredHeaders", "18446744073709551615".to_owned()),
             ]
         );
     }
+
     #[test]
     fn total_output_details_preserve_counts_above_javascript_integer_precision() {
         assert_eq!(
-            super::total_output_error_details(u64::MAX - 1, u64::MAX, 9_007_199_254_740_993),
+            details(rars_rs::Error::TotalOutputLimitExceeded {
+                limit: u64::MAX - 1,
+                required: u64::MAX,
+                used: 9_007_199_254_740_993,
+            }),
             [
+                ("limitKind", "total_output".to_owned()),
                 ("limitBytes", "18446744073709551614".to_owned()),
                 ("requiredBytes", "18446744073709551615".to_owned()),
                 ("usedBytes", "9007199254740993".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn limits_the_variant_list_missed_carry_their_numbers() {
+        assert_eq!(
+            details(rars_rs::Error::SolidSkipBudgetExceeded {
+                limit: 1,
+                required: 2,
+            }),
+            [
+                ("limitKind", "solid_skip_budget".to_owned()),
+                ("limitBytes", "1".to_owned()),
+                ("requiredBytes", "2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            details(rars_rs::Error::MemoryLimitExceeded {
+                limit: 1,
+                required: 2,
+                dictionary_size: 3,
+            }),
+            [
+                ("limitKind", "memory".to_owned()),
+                ("limitBytes", "1".to_owned()),
+                ("requiredBytes", "2".to_owned()),
+                ("dictionaryBytes", "3".to_owned()),
             ]
         );
     }
@@ -180,16 +223,11 @@ fn js_error(error: rars_rs::Error) -> JsValue {
     let record = binding_error(code, &error.to_string());
     let details = js_sys::Object::new();
     let contexts = js_sys::Array::new();
-    let mut cause = &error;
-    // The innermost volume, where the fault is rather than where reading began.
-    let mut volume_index = None;
-    loop {
+    for wrapper in error.contexts() {
         let context = js_sys::Object::new();
-        match cause {
+        match wrapper {
             rars_rs::Error::AtEntry {
-                name,
-                operation,
-                source,
+                name, operation, ..
             } => {
                 set_error_field(&context, "kind", &"entry".into());
                 // Ordinary arrays survive worker messaging without transferring
@@ -200,94 +238,32 @@ fn js_error(error: rars_rs::Error) -> JsValue {
                 }
                 set_error_field(&context, "nameBytes", &bytes);
                 set_error_field(&context, "operation", &(*operation).into());
-                cause = source;
             }
-            rars_rs::Error::AtArchiveOffset { offset, source } => {
+            rars_rs::Error::AtArchiveOffset { offset, .. } => {
                 set_error_field(&context, "kind", &"archiveOffset".into());
                 set_error_field(&context, "offset", &offset.to_string().into());
-                cause = source;
             }
-            rars_rs::Error::InVolume { index, source } => {
+            rars_rs::Error::InVolume { index, .. } => {
                 set_error_field(&context, "kind", &"volume".into());
                 set_error_field(&context, "index", &(*index as f64).into());
-                volume_index = Some(*index);
-                cause = source;
             }
-            _ => break,
+            _ => unreachable!("contexts yields only context wrappers"),
         }
         contexts.push(&context);
     }
     if contexts.length() != 0 {
         set_error_field(&details, "contexts", &contexts);
     }
-    match cause {
-        // Python's MissingVolume and VolumeOrderError carry it as `volume_index`.
-        rars_rs::Error::MissingVolume | rars_rs::Error::VolumeOutOfOrder => {
-            if let Some(index) = volume_index {
-                set_error_field(&details, "volumeIndex", &(index as f64).into());
-            }
+    if let Some(limit) = error.limit_detail() {
+        for (name, value) in limit_error_details(&limit) {
+            set_error_field(&details, name, &value.into());
         }
-        rars_rs::Error::Codec(rars_rs::codec::Error::WorkspaceLimitExceeded(detail)) => {
-            for (name, value) in
-                total_output_error_details(detail.limit, detail.required, detail.used)
-            {
-                set_error_field(&details, name, &value.into());
-            }
-        }
-        rars_rs::Error::MemoryLimitExceeded {
-            limit,
-            required,
-            dictionary_size,
-        } => {
-            set_error_field(&details, "limitBytes", &limit.to_string().into());
-            set_error_field(&details, "requiredBytes", &required.to_string().into());
-            set_error_field(
-                &details,
-                "dictionaryBytes",
-                &dictionary_size.to_string().into(),
-            );
-        }
-        rars_rs::Error::WriterPreparationLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::WriterPreparedHeaderLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::WriterSpoolMemoryLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::WriterSpoolLimitExceeded {
-            limit,
-            required,
-            used,
-        }
-        | rars_rs::Error::TotalOutputLimitExceeded {
-            limit,
-            required,
-            used,
-        } => {
-            for (name, value) in total_output_error_details(*limit, *required, *used) {
-                set_error_field(&details, name, &value.into());
-            }
-        }
-        rars_rs::Error::MemberOutputLimitExceeded { limit, required }
-        | rars_rs::Error::HeaderBytesLimitExceeded { limit, required }
-        | rars_rs::Error::Rar50DictionaryLimitExceeded { limit, required }
-        | rars_rs::Error::Rar50BufferedDecodeLimitExceeded { limit, required } => {
-            set_error_field(&details, "limitBytes", &limit.to_string().into());
-            set_error_field(&details, "requiredBytes", &required.to_string().into());
-        }
-        rars_rs::Error::HeaderCountLimitExceeded { limit, required } => {
-            for (name, value) in header_count_error_details(*limit, *required) {
-                set_error_field(&details, name, &value.into());
-            }
-        }
+    }
+    // Python's errors carry it as `volume_index`.
+    if let Some(index) = error.volume_index() {
+        set_error_field(&details, "volumeIndex", &(index as f64).into());
+    }
+    match error.root_cause() {
         rars_rs::Error::MemberCutShort { packed, present } => {
             set_error_field(&details, "packedBytes", &packed.to_string().into());
             set_error_field(&details, "presentBytes", &present.to_string().into());
@@ -314,15 +290,6 @@ fn parse_format(name: &str) -> Result<ArchiveVersion, JsValue> {
             &format!("unsupported RAR format: {name}"),
         )
     })
-}
-
-fn family_name(family: rars_rs::ArchiveFamily) -> &'static str {
-    match family {
-        rars_rs::ArchiveFamily::Rar13 => "rar13",
-        rars_rs::ArchiveFamily::Rar15To40 => "rar15_40",
-        rars_rs::ArchiveFamily::Rar50Plus => "rar50_plus",
-        _ => "unknown",
-    }
 }
 
 /// What is known about one member without decoding it.
@@ -469,6 +436,8 @@ pub struct RarFile {
     archives: Vec<rars_rs::Archive>,
     password: Option<Vec<u8>>,
     infos: Vec<RarInfo>,
+    encoding: Option<LegacyNameEncoding>,
+    detect_encoding: bool,
     /// Each member's first part: its volume, and its index within that volume.
     places: Vec<(usize, usize)>,
     /// The split members `salvage` left out, as part of each is in a volume not given.
@@ -533,15 +502,21 @@ impl RarFile {
         let options = read_options(password.as_deref(), &settings)?;
         let mut archives =
             vec![rars_rs::ArchiveReader::read_owned_with_options(data, options).map_err(js_error)?];
+        let detect_encoding = options.legacy_name_encoding == Some(LegacyNameEncoding::Detect);
+        let encoding = if detect_encoding {
+            rars_rs::detect_volume_legacy_name_encoding(&archives)
+        } else {
+            options.legacy_name_encoding
+        };
         // A volume on its own reads as a lone archive once its split members are gone.
         let incomplete = if options.salvage {
-            drop_incomplete(&mut archives, options.legacy_name_encoding).map_err(js_error)?
+            drop_incomplete(&mut archives, encoding).map_err(js_error)?
         } else {
             Vec::new()
         };
         let infos = archives[0]
             .members()
-            .map(|member| info_with_encoding(member, options.legacy_name_encoding))
+            .map(|member| info_with_encoding(member, encoding))
             .collect::<rars_rs::Result<Vec<_>>>()
             .map_err(js_error)?;
         let places = (0..infos.len()).map(|index| (0, index)).collect();
@@ -549,6 +524,8 @@ impl RarFile {
             archives,
             password,
             infos,
+            encoding,
+            detect_encoding,
             places,
             incomplete,
         })
@@ -564,7 +541,7 @@ impl RarFile {
         let password = password_bytes(password)?;
         let options = read_options(password.as_deref(), &settings)?;
         let mut archives = Vec::with_capacity(volumes.length() as usize);
-        for value in volumes.iter() {
+        for (index, value) in volumes.iter().enumerate() {
             if !value.is_instance_of::<js_sys::Uint8Array>() {
                 return Err(binding_error(
                     "INVALID_OPTION",
@@ -572,13 +549,24 @@ impl RarFile {
                 ));
             }
             let data = js_sys::Uint8Array::unchecked_from_js(value).to_vec();
-            archives.push(
-                rars_rs::ArchiveReader::read_owned_with_options(data, options).map_err(js_error)?,
-            );
+            let volume = rars_rs::ArchiveReader::read_owned_with_options(data, options);
+            archives.push(volume.map_err(|error| match index {
+                0 => js_error(error),
+                _ => js_error(rars_rs::Error::InVolume {
+                    index,
+                    source: Box::new(error),
+                }),
+            })?);
         }
+        let detect_encoding = options.legacy_name_encoding == Some(LegacyNameEncoding::Detect);
+        let encoding = if detect_encoding {
+            rars_rs::detect_volume_legacy_name_encoding(&archives)
+        } else {
+            options.legacy_name_encoding
+        };
         // A salvaged set may begin late or end early: what it holds only part of is left out.
         let incomplete = if options.salvage {
-            drop_incomplete(&mut archives, options.legacy_name_encoding).map_err(js_error)?
+            drop_incomplete(&mut archives, encoding).map_err(js_error)?
         } else {
             Vec::new()
         };
@@ -599,7 +587,7 @@ impl RarFile {
             .into_iter()
             .zip(places.iter().map(|&(volume, _)| volume))
             .map(|(member, volume_index)| {
-                info_with_encoding(member, options.legacy_name_encoding).map(|info| RarInfo {
+                info_with_encoding(member, encoding).map(|info| RarInfo {
                     volume_index,
                     ..info
                 })
@@ -610,9 +598,17 @@ impl RarFile {
             archives,
             password,
             infos,
+            encoding,
+            detect_encoding,
             places,
             incomplete,
         })
+    }
+
+    /// The resolved source encoding for legacy filenames.
+    #[wasm_bindgen(getter, js_name = legacyNameEncoding)]
+    pub fn legacy_name_encoding(&self) -> Option<String> {
+        self.encoding.map(|encoding| encoding.as_str().to_owned())
     }
 
     /// Where the file ends early, or undefined: `{ block, name, offset, started,
@@ -858,13 +854,20 @@ impl RarFile {
         member_error: Option<js_sys::Function>,
     ) -> Result<(), JsValue> {
         let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let options = read_options(password.as_deref(), &settings)?;
+        let mut options = read_options(password.as_deref(), &settings)?;
+        let mut next_volume = next_volume;
+        let volumes = self.resolve_call_encoding(&mut options, &mut next_volume)?;
         let report =
             member_errors::Reporting::start(member_error, options.legacy_name_encoding, false);
         let options = report
             .as_ref()
             .map_or(options, |report| report.handling(options));
-        let result = self.test_with(options, progress, next_volume);
+        let result = Self::test_with(
+            volumes.as_deref().unwrap_or(&self.archives),
+            options,
+            progress,
+            next_volume,
+        );
         if let Some(report) = report {
             report.finish()?;
         }
@@ -949,7 +952,7 @@ impl RarFile {
             ));
         }
         member
-            .supported_redirection()
+            .readable_redirection()
             .map(|link| link.target_name.clone())
             .ok_or_else(|| {
                 binding_error(
@@ -967,11 +970,18 @@ impl RarFile {
 
     /// Decodes the entries at `indices` (every entry when undefined) in one pass and hands
     /// each to `deliver(entry, bytes)` once the core has verified it. `entry` is
-    /// `{ path, stored, isDirectory, mtime }` for a file or directory, where `path` is the
-    /// safe relative output path, `/`-separated, and `stored` the same before flattening.
+    /// `{ path, stored, isDirectory, mtime, mode, modeEarly }` for a file or directory, where
+    /// `path` is the safe relative output path, `/`-separated, and `stored` the same before
+    /// flattening. `mode` is the permission bits to give it, if any, and `modeEarly` whether
+    /// a file can take them before it is published; otherwise they wait for the end, so
+    /// later members can still read it.
     /// A link comes as `{ path, stored, link: { kind, target, directory } }` with no bytes,
     /// `kind` one of `symlink`, `junction`, `hardlink` or `copy`, or with `skipped: true`
     /// and its raw target when following it could leave the output directory.
+    /// `symlinks` is `inside`, `all` or `skip`, as unrar's `-ol`, `-ola` and `-ol-`:
+    /// `all` delivers a symlink or junction leading outside with its stored target
+    /// instead of skipping it; `skip` leaves them out undelivered, and a hard link or
+    /// copy to one fails as its own member.
     /// `readLink(path)` answers for that check: the target of the symbolic link already at
     /// `path` under the output directory, or undefined.
     ///
@@ -987,6 +997,7 @@ impl RarFile {
         settings: JsValue,
         flatten: bool,
         posix: bool,
+        symlinks: String,
         deliver: js_sys::Function,
         read_link: js_sys::Function,
         next_volume: Option<js_sys::Function>,
@@ -994,12 +1005,25 @@ impl RarFile {
         member_error: Option<js_sys::Function>,
         keep_broken: bool,
     ) -> Result<(), JsValue> {
-        use rars_rs::ExtractedLink;
+        use rars_rs::{ExtractedLink, SymlinkPolicy};
         use std::cell::RefCell;
+        let symlinks = match symlinks.as_str() {
+            "inside" => SymlinkPolicy::Inside,
+            "all" => SymlinkPolicy::All,
+            "skip" => SymlinkPolicy::Skip,
+            _ => {
+                return Err(js_sys::TypeError::new(
+                    "symlinks must be \"inside\", \"all\" or \"skip\"",
+                )
+                .into())
+            }
+        };
         use std::collections::HashSet;
         use std::rc::Rc;
         let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let options = read_options(password.as_deref(), &settings)?;
+        let mut options = read_options(password.as_deref(), &settings)?;
+        let mut next_volume = next_volume;
+        let volumes = self.resolve_call_encoding(&mut options, &mut next_volume)?;
         let report = member_errors::Reporting::start(
             member_error,
             options.legacy_name_encoding,
@@ -1018,17 +1042,19 @@ impl RarFile {
         });
         let chosen = |name: &[u8]| selected.as_ref().is_none_or(|set| set.contains(name));
         // Later volumes still to arrive have members not listed yet.
-        let total = next_volume.is_none().then(|| {
+        let total = (next_volume.is_none() && volumes.is_none()).then(|| {
             self.infos
                 .iter()
                 .filter(|info| chosen(&info.name) && !info.link && !info.directory)
                 .map(|info| info.size as u64)
                 .sum()
         });
-        let family = self.archives[0].family();
+        let archives = volumes.as_deref().unwrap_or(&self.archives);
+        let family = archives[0].family();
         let encoding = options.legacy_name_encoding;
         let tree = JsTree(read_link);
         let raised: RefCell<Option<JsValue>> = RefCell::new(None);
+        let skipped_symlinks: RefCell<HashSet<String>> = RefCell::default();
         // The entry, its bytes, and its stored name, which a failure report names.
         type Pending = (JsValue, Rc<RefCell<Vec<u8>>>, Vec<u8>);
         let pending: RefCell<Option<Pending>> = RefCell::new(None);
@@ -1059,17 +1085,24 @@ impl RarFile {
             hand_over(&entry, &bytes)
         };
         let describe =
-            |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<(js_sys::Object, String)> {
-                let (stored, path) = output_paths(meta, family, encoding, flatten, posix)?;
+            |meta: &rars_rs::ExtractedEntryMeta| -> rars_rs::Result<Option<(js_sys::Object, String, String)>> {
+                let Some((stored, path)) = output_paths(meta, family, encoding, flatten, posix)? else {
+                    return Ok(None);
+                };
                 let entry = js_sys::Object::new();
                 set_error_field(&entry, "path", &path.as_str().into());
-                set_error_field(&entry, "stored", &stored.into());
+                set_error_field(&entry, "stored", &stored.as_str().into());
                 set_error_field(&entry, "isDirectory", &meta.is_directory.into());
                 if let Some(time) = meta.modified {
                     let seconds = time.unix_seconds() as f64 + f64::from(time.nanoseconds()) / 1e9;
                     set_error_field(&entry, "mtime", &seconds.into());
                 }
-                Ok((entry, path))
+                if let Some(mode) = rars_rs::output_modes::restored_mode(meta) {
+                    set_error_field(&entry, "mode", &mode.into());
+                    let early = !rars_rs::output_modes::waits_for_end(mode);
+                    set_error_field(&entry, "modeEarly", &early.into());
+                }
+                Ok(Some((entry, stored, path)))
             };
         let result = progress::watching(progress, || {
             let count = progress::ReadCount::with_total("extracting", total);
@@ -1079,7 +1112,10 @@ impl RarFile {
                     if !chosen(&meta.name) {
                         return Ok(Box::new(std::io::sink()));
                     }
-                    let (entry, _) = describe(meta)?;
+                    // A member whose name leaves nothing to write it under is passed over.
+                    let Some((entry, _, _)) = describe(meta)? else {
+                        return Ok(Box::new(std::io::sink()));
+                    };
                     let buffer = Rc::new(RefCell::new(Vec::new()));
                     *pending.borrow_mut() =
                         Some((entry.into(), Rc::clone(&buffer), meta.name.clone()));
@@ -1090,7 +1126,13 @@ impl RarFile {
                 if !chosen(&meta.name) {
                     return Ok(());
                 }
-                let (entry, path) = describe(meta)?;
+                let Some((entry, stored, path)) = describe(meta)? else {
+                    return Ok(());
+                };
+                if symlinks == SymlinkPolicy::Skip && link.is_symlink() {
+                    skipped_symlinks.borrow_mut().insert(stored);
+                    return Ok(());
+                }
                 let target = rars_rs::output_links::link_target_in(
                     &tree,
                     std::path::Path::new(""),
@@ -1100,14 +1142,34 @@ impl RarFile {
                     family,
                     flatten,
                 )?;
+                let target = match target {
+                    None if symlinks == SymlinkPolicy::All => {
+                        rars_rs::output_links::stored_symlink_target(link, family)
+                    }
+                    target => target,
+                };
                 // A kind this build doesn't know is skipped like an unsafe one.
                 let kind = match link {
-                    ExtractedLink::Symlink { directory, .. } => Some(("symlink", directory)),
+                    ExtractedLink::Symlink { directory, .. }
+                    | ExtractedLink::WindowsSymlink { directory, .. } => {
+                        Some(("symlink", directory))
+                    }
                     ExtractedLink::Junction { .. } => Some(("junction", true)),
                     ExtractedLink::HardLink { .. } => Some(("hardlink", false)),
                     ExtractedLink::FileCopy { .. } => Some(("copy", false)),
                     _ => None,
                 };
+                let links_to_skipped = matches!(
+                    link,
+                    ExtractedLink::HardLink { .. } | ExtractedLink::FileCopy { .. }
+                ) && target
+                    .as_ref()
+                    .is_some_and(|target| skipped_symlinks.borrow().contains(&slash_path(target)));
+                if links_to_skipped {
+                    return Err(rars_rs::Error::InvalidArgument(
+                        "hard link or file copy target is a symbolic link left out",
+                    ));
+                }
                 match target.zip(kind) {
                     Some((target, (kind, directory))) => {
                         let detail = js_sys::Object::new();
@@ -1128,20 +1190,24 @@ impl RarFile {
                 // A salvaged set may end early: it is the volumes it was opened with, and
                 // waits for no more. A volume on its own reads as a lone archive once its
                 // split members are gone.
-                Ok(if self.archives.len() == 1 {
-                    self.archives[0].extract_with_links(options, open, link)
+                Ok(if archives.len() == 1 {
+                    archives[0].extract_with_links(options, open, link)
                 } else {
-                    rars_rs::extract_volumes_with_links(&self.archives, options, open, link)
+                    let mut link = link;
+                    walk_volumes(archives, options, &mut |_, meta| open(meta), &mut link)
                 }
                 .and_then(|()| flush()))
             } else {
-                with_later_volumes(&self.archives, options, next_volume, |later| {
-                    rars_rs::output_links::extract_arriving_with_links(
-                        &self.archives[0],
-                        later,
+                with_later_volumes(archives, options, next_volume, |mut later| {
+                    let mut link = link;
+                    walk_volumes(
+                        rars_rs::extract_engine::Arriving {
+                            first: &archives[0],
+                            later: &mut *later,
+                        },
                         options,
-                        open,
-                        link,
+                        &mut |_, meta| open(meta),
+                        &mut link,
                     )
                     .and_then(|()| flush())
                 })
@@ -1149,9 +1215,10 @@ impl RarFile {
             if matches!(result, Ok(Ok(()))) {
                 count.finish();
             }
-            result
+            (result, progress::thrown())
         });
-        if let Some(error) = raised.into_inner() {
+        let (result, thrown) = result;
+        if let Some(error) = raised.into_inner().or(thrown) {
             return Err(error);
         }
         if let Some(report) = report {
@@ -1209,7 +1276,7 @@ impl RarFile {
     /// `rar15_40` or `rar50_plus`.
     #[wasm_bindgen(getter)]
     pub fn family(&self) -> String {
-        family_name(self.archives[0].family()).to_string()
+        self.archives[0].family().as_str().to_string()
     }
 }
 
@@ -1233,22 +1300,67 @@ impl RarFile {
         Ok(())
     }
 
+    fn resolve_call_encoding(
+        &self,
+        options: &mut rars_rs::ArchiveReadOptions<'_>,
+        next_volume: &mut Option<js_sys::Function>,
+    ) -> Result<Option<Vec<rars_rs::Archive>>, JsValue> {
+        match options.legacy_name_encoding {
+            Some(LegacyNameEncoding::Detect) if next_volume.is_some() => {
+                let volumes = with_later_volumes(
+                    &self.archives,
+                    *options,
+                    next_volume.take(),
+                    |mut later| {
+                        let mut volumes = vec![self.archives[0].clone()];
+                        while volumes
+                            .last()
+                            .expect("the first volume is present")
+                            .has_next_volume()
+                            != Some(false)
+                        {
+                            let Some(volume) = later.next() else { break };
+                            volumes.push(volume?);
+                        }
+                        Ok(volumes)
+                    },
+                )?
+                .map_err(js_error)?;
+                options.legacy_name_encoding =
+                    rars_rs::detect_volume_legacy_name_encoding(&volumes);
+                Ok(Some(volumes))
+            }
+            Some(LegacyNameEncoding::Detect) => {
+                options.legacy_name_encoding = if self.detect_encoding {
+                    self.encoding
+                } else {
+                    rars_rs::detect_volume_legacy_name_encoding(&self.archives)
+                };
+                Ok(None)
+            }
+            None => {
+                options.legacy_name_encoding = self.encoding;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// `test` once its options are settled.
     fn test_with(
-        &self,
+        archives: &[rars_rs::Archive],
         options: rars_rs::ArchiveReadOptions<'_>,
         progress: Option<js_sys::Function>,
         next_volume: Option<js_sys::Function>,
     ) -> Result<(), JsValue> {
         // A volume on its own is the start of its set, so running out of it is a
         // missing volume, as extraction and Python have it. Salvage stops there.
-        let lone_volume =
-            !options.salvage && self.archives.len() == 1 && self.archives[0].is_volume();
+        let lone_volume = !options.salvage && archives.len() == 1 && archives[0].is_volume();
         if next_volume.is_some() || lone_volume {
             return progress::watching(progress, || {
                 let count = progress::ReadCount::with_total("testing", None);
-                let result = with_later_volumes(&self.archives, options, next_volume, |later| {
-                    self.archives[0].extract_with_volumes(later, options, |_| {
+                let result = with_later_volumes(archives, options, next_volume, |later| {
+                    archives[0].extract_with_volumes(later, options, |_| {
                         Ok(count.counted(Box::new(std::io::sink())))
                     })
                 });
@@ -1260,15 +1372,13 @@ impl RarFile {
             .map_err(js_error);
         }
         if progress.is_some() {
-            return progress::watching(progress, || test_counted(&self.archives, options))
+            return progress::watching(progress, || test_counted(archives, options))
                 .map_err(js_error);
         }
-        if self.archives.len() == 1 {
-            return self.archives[0]
-                .test_with_options(options)
-                .map_err(js_error);
+        if archives.len() == 1 {
+            return archives[0].test_with_options(options).map_err(js_error);
         }
-        rars_rs::extract_volumes_to_with_options(&self.archives, options, |_| {
+        rars_rs::extract_volumes_to_with_options(archives, options, |_| {
             Ok(Box::new(std::io::sink()) as Box<dyn std::io::Write>)
         })
         .map_err(js_error)
@@ -1302,7 +1412,8 @@ impl RarFile {
             ));
         }
         let password = password_bytes(password)?.or_else(|| self.password.clone());
-        let options = read_options(password.as_deref(), settings)?;
+        let mut options = read_options(password.as_deref(), settings)?;
+        self.resolve_call_encoding(&mut options, &mut None)?;
         let salvage = options.salvage;
         let report =
             member_errors::Reporting::start(member_error, options.legacy_name_encoding, false);
@@ -1346,8 +1457,8 @@ fn test_counted(
     archives: &[rars_rs::Archive],
     options: rars_rs::ArchiveReadOptions<'_>,
 ) -> rars_rs::Result<()> {
-    // The callback names regular entries and directories in archive order, skipping
-    // redirections, a member at a time; each counts as it is verified.
+    // The callback names directories and every member with a payload in archive
+    // order, a member at a time; each counts as it is verified.
     let members: Vec<rars_rs::ArchiveMember> = if archives.len() == 1 {
         archives[0].members().collect()
     } else {
@@ -1355,13 +1466,13 @@ fn test_counted(
     };
     let mut sizes = members
         .iter()
-        .filter(|member| !member.meta.is_redirection)
+        .filter(|member| member.meta.is_directory || member.meta.has_payload())
         .map(|member| (!member.meta.is_directory).then_some(member.meta.unpacked_size))
         .collect::<Vec<_>>()
         .into_iter();
     let total = members
         .iter()
-        .filter(|member| !member.meta.is_redirection && !member.meta.is_directory)
+        .filter(|member| member.meta.has_payload())
         .map(|member| member.meta.unpacked_size)
         .sum();
     let count = progress::ReadCount::new("testing", total);
@@ -1475,42 +1586,51 @@ impl rars_rs::output_links::OutputTree for JsTree {
 }
 
 /// A relative path as `/`-separated text, the form the worker joins onto its directory.
+/// An absolute path, as an `all` link's target may be, keeps its one leading `/`.
 fn slash_path(path: &std::path::Path) -> String {
-    path.components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut slashed = String::new();
+    for part in path.components() {
+        if part == std::path::Component::RootDir {
+            slashed.push('/');
+            continue;
+        }
+        if !slashed.is_empty() && !slashed.ends_with('/') {
+            slashed.push('/');
+        }
+        slashed.push_str(&part.as_os_str().to_string_lossy());
+    }
+    slashed
 }
 
-/// The member's stored and output paths, `/`-separated, by the rules Python's extraction
-/// uses: the name is validated, RAR 5 names are made native, older ones decoded, and the
-/// path must stay inside the output directory. They differ only when flattening.
+/// The member's stored and output paths, `/`-separated, as the library's extraction maps
+/// them for the host Node runs on. They differ only when flattening. `None` when nothing is
+/// left of the name.
 fn output_paths(
     meta: &rars_rs::ExtractedEntryMeta,
     family: rars_rs::ArchiveFamily,
     encoding: Option<rars_rs::filename::LegacyNameEncoding>,
     flatten: bool,
     posix: bool,
-) -> rars_rs::Result<(String, String)> {
-    rars_rs::validate_entry_name(meta.name.clone())?;
-    let rar50 = family == rars_rs::ArchiveFamily::Rar50Plus;
-    let name = if !rar50 {
-        rars_rs::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?.into_owned()
-    } else if posix && meta.attr_source == rars_rs::AttrSource::Unix {
-        rars_rs::filename::decode_rar50(&meta.name).into_owned()
-    } else {
-        rars_rs::output_links::rar50_native_name(&meta.name, false)
+) -> rars_rs::Result<Option<(String, String)>> {
+    let Some((_, stored)) = rars_rs::extract_engine::member_output_path(
+        meta,
+        family,
+        encoding,
+        if posix {
+            rars_rs::filename::NameRules::ANY
+        } else {
+            rars_rs::filename::NameRules::WINDOWS
+        },
+    )?
+    else {
+        return Ok(None);
     };
-    let stored = rars_rs::filename::relative_path(&name, !rar50)?;
-    if stored.components().next().is_none() {
-        return Err(rars_rs::Error::UnsafePath("empty output path"));
-    }
     let relative = if flatten {
         rars_rs::output_staging::flat_relative(&stored)
     } else {
         stored.clone()
     };
-    Ok((slash_path(&stored), slash_path(&relative)))
+    Ok(Some((slash_path(&stored), slash_path(&relative))))
 }
 
 /// Selected members decoded in one pass, counted as they decode. Unselected solid
@@ -1520,68 +1640,18 @@ fn read_counted(
     indices: &[usize],
     options: rars_rs::ArchiveReadOptions<'_>,
 ) -> rars_rs::Result<Vec<Option<Vec<u8>>>> {
-    use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
-    use std::rc::Rc;
-    struct Shared(Rc<RefCell<Vec<u8>>>);
-    impl std::io::Write for Shared {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.borrow_mut().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let selected: HashSet<usize> = indices.iter().copied().collect();
-    let readable =
-        |member: &rars_rs::ArchiveMember| !member.meta.is_directory && !member.meta.is_redirection;
-    let members: Vec<_> = archive.members().collect();
-    let total = members
-        .iter()
+    let selected: std::collections::HashSet<usize> = indices.iter().copied().collect();
+    let total = archive
+        .members()
         .enumerate()
-        .filter(|(index, member)| selected.contains(index) && readable(member))
+        .filter(|(index, member)| selected.contains(index) && member.meta.has_payload())
         .map(|(_, member)| member.meta.unpacked_size)
         .sum();
-    let last = members
-        .iter()
-        .enumerate()
-        .filter(|(index, member)| selected.contains(index) && readable(member))
-        .map(|(index, _)| index)
-        .next_back();
     let count = progress::ReadCount::new("reading", total);
-    let mut buffers: HashMap<usize, Rc<RefCell<Vec<u8>>>> = HashMap::new();
-    if let Some(last) = last {
-        let solid = archive.is_solid();
-        let mut current = 0;
-        archive.extract_with_control(options, |member| {
-            let index = current;
-            current += 1;
-            if index > last {
-                return Ok(rars_rs::ExtractionDecision::Stop);
-            }
-            if !readable(member) {
-                return Ok(rars_rs::ExtractionDecision::Skip);
-            }
-            if selected.contains(&index) {
-                let buffer = Rc::new(RefCell::new(Vec::new()));
-                buffers.insert(index, Rc::clone(&buffer));
-                return Ok(rars_rs::ExtractionDecision::Extract(
-                    count.counted(Box::new(Shared(buffer))),
-                ));
-            }
-            Ok(if solid {
-                rars_rs::ExtractionDecision::Extract(Box::new(std::io::sink()))
-            } else {
-                rars_rs::ExtractionDecision::Skip
-            })
-        })?;
-    }
+    let data =
+        archive.read_members_at_wrapped(indices, options, |_, writer| count.counted(writer))?;
     count.finish();
-    Ok(indices
-        .iter()
-        .map(|index| buffers.get(index).map(|buffer| buffer.borrow().clone()))
-        .collect())
+    Ok(data)
 }
 
 fn info_with_encoding(
@@ -1596,15 +1666,7 @@ fn info_with_encoding(
 
 fn info_from_member(member: rars_rs::ArchiveMember) -> RarInfo {
     let solid = member.is_solid();
-    // RAR 1.3 checksums are 16 bit and RAR 5 may carry a BLAKE2sp hash instead
-    // of a CRC, so the one field JavaScript sees is the CRC-32 where the format
-    // has one and null everywhere else.
-    let crc = match member.detail {
-        rars_rs::ArchiveMemberDetail::Rar13 { .. } => None,
-        rars_rs::ArchiveMemberDetail::Rar15To40 { crc32, .. } => Some(crc32),
-        rars_rs::ArchiveMemberDetail::Rar50Plus { crc32, .. } => crc32,
-        _ => None,
-    };
+    let crc = member.crc32();
     // A malformed extended time record still leaves the main header's time.
     let times = member.times().unwrap_or_else(|_| rars_rs::FileTimes {
         modified: member.meta.modification_time(),
@@ -1863,7 +1925,9 @@ impl RarBuilder {
     /// settings and encryption, and refuses an archive whose settings can't be
     /// kept; otherwise it writes RAR 5 at level 3. Payloads are decoded and
     /// verified when the archive is written, held in memory, up to
-    /// `maxStagedBytes` when given.
+    /// `maxStagedBytes` when given. With `preserve`, the files of a single
+    /// non-solid archive keep their packed data instead, copied as it is
+    /// written; an encrypted one only once the password is shown to open it.
     #[wasm_bindgen(js_name = fromArchive)]
     pub fn from_archive(
         archive: &RarFile,
@@ -1873,7 +1937,8 @@ impl RarBuilder {
         max_staged_bytes: Option<f64>,
     ) -> Result<RarBuilder, JsValue> {
         let password = password_bytes(password)?.or_else(|| archive.password.clone());
-        let options = read_options(password.as_deref(), &settings)?;
+        let mut options = read_options(password.as_deref(), &settings)?;
+        archive.resolve_call_encoding(&mut options, &mut None)?;
         let (first, later) = archive
             .archives
             .split_first()
@@ -1895,9 +1960,12 @@ impl RarBuilder {
                 ));
             }
         }
-        let (inner, payloads) = first
-            .rewrite_builder(later, options, preserve)
-            .map_err(js_error)?;
+        let (inner, payloads) = if preserve && later.is_empty() {
+            first.rewrite_builder_copying(options)
+        } else {
+            first.rewrite_builder(later, options, preserve)
+        }
+        .map_err(js_error)?;
         Ok(Self {
             inner,
             resources: rars_rs::WriterResources::default(),
@@ -2103,14 +2171,10 @@ fn repair_core(
     data: &[u8],
     password: Option<&[u8]>,
 ) -> rars_rs::Result<rars_rs::RecoveryRepairResult> {
-    let options = || match password {
-        Some(password) => rars_rs::ArchiveReadOptions::with_password(password),
-        None => rars_rs::ArchiveReadOptions::new(),
-    };
-    match rars_rs::ArchiveReader::read_with_options(data, options()) {
-        Ok(archive) => archive.repair_recovery_with_report(password),
-        Err(_) => rars_rs::rar50::repair_inline_recovery_bytes_with_options(data, options()),
-    }
+    rars_rs::ArchiveReader::repair_with_options(
+        data,
+        rars_rs::ArchiveReadOptions::with_optional_password(password),
+    )
 }
 
 #[wasm_bindgen]
@@ -2347,6 +2411,8 @@ mod host_tests {
         let file = super::RarFile {
             places: (0..infos.len()).map(|index| (0, index)).collect(),
             infos,
+            encoding: None,
+            detect_encoding: false,
             archives: vec![archive],
             password: None,
             incomplete: Vec::new(),

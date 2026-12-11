@@ -9,6 +9,10 @@ fn normal_encoder_round_trips_terminal_literal_flag_groups() {
     }
 }
 
+/// Match-heavy input drives `nlzb` above `nhfb`, which widens the literal
+/// flag to two bits, which is what lets a flag reach the last bit of a
+/// flags byte with a bit still to place. The encoder must not pad the byte:
+/// the decoder reads padding as a flag.
 #[test]
 fn final_literal_flag_crosses_into_a_terminal_flags_group() {
     let first = match_heavy_payload(176, 8000);
@@ -51,7 +55,8 @@ fn final_literal_flag_crosses_into_a_terminal_flags_group() {
     );
     partial.state.target = input.len();
     let mut tail = Vec::new();
-    partial.state.decode_step(&mut tail).unwrap();
+    partial.state.decode_step().unwrap();
+    partial.state.flush_output(&mut tail).unwrap();
     assert_eq!(tail, b"Z");
     assert_eq!(
         partial.state.flags_cnt, 7,
@@ -124,7 +129,7 @@ fn public_decoder_renormalizes_repeated_flags_without_losing_the_alphabet() {
 
 #[test]
 fn invalid_flag_rank_preserves_the_table_and_match_overrun_writes_nothing() {
-    let mut bits = super::BitWriter::new();
+    let mut bits = super::BitWriter::default();
     super::emit_decode_num(&mut bits, 256, 5, super::DEC_HF2, super::POS_HF2);
     let packed = bits.finish();
     let mut decoder = super::Unpack15::new();
@@ -209,7 +214,8 @@ fn consecutive_minimum_long_matches_cross_the_distance_threshold() {
         super::ReaderBits::with_allowance(&payload, &decoder.state.window.allowance()).unwrap();
     let mut output = Vec::new();
     for index in 0..178 {
-        decoder.state.long_lz(&mut output).unwrap();
+        decoder.state.long_lz().unwrap();
+        decoder.state.flush_output(&mut output).unwrap();
         if index < 177 {
             assert_eq!(decoder.state.max_dist3, 0x2001);
         }
@@ -371,11 +377,11 @@ fn long_length_cost_matches_emitted_bits_and_decoder_at_every_mode_boundary() {
         encoder.avr_ln2 = average;
         for code in 0..=255 {
             let length = encoder.long_lz_length_bit_cost(code);
-            let mut bits = super::BitWriter::new();
+            let mut bits = super::BitWriter::default();
             super::emit_long_lz_length(&mut bits, average, code);
-            assert_eq!(bits.bit_pos, length);
-            let field = (u32::from(bits.output[0]) << 8)
-                | u32::from(bits.output.get(1).copied().unwrap_or(0));
+            assert_eq!(bits.bit_len(), length);
+            let bytes = bits.finish();
+            let field = (u32::from(bytes[0]) << 8) | u32::from(bytes.get(1).copied().unwrap_or(0));
             if average >= 64 {
                 let (start, thresholds, ranks) = if average >= 122 {
                     (3, DEC_L2, POS_L2)
@@ -580,11 +586,11 @@ fn public_decoder_clone_keeps_independent_solid_history_and_tables() {
 
 #[test]
 fn reader15_workspace_refusals_release_window_input_output_and_checkpoint() {
-    use crate::codec::workspace::{Allowance, RefusingBudget};
+    use crate::codec::workspace::Allowance;
     let data = b"legacy reader owned capacity\n".repeat(32);
     let packed = unpack15_encode(&data).unwrap();
     for streaming in [false, true] {
-        let run = |budget: &RefusingBudget| -> super::Result<()> {
+        let run = |budget: &Allowance| -> super::Result<()> {
             let mut decoder = super::Reader15State::with_allowance(budget)?;
             if streaming {
                 let mut output = super::Buffer::new(budget);
@@ -603,13 +609,13 @@ fn reader15_workspace_refusals_release_window_input_output_and_checkpoint() {
             assert_eq!(checkpoint.window, decoder.window);
             Ok(())
         };
-        let baseline = RefusingBudget::new(usize::MAX);
+        let baseline = Allowance::refusing(usize::MAX);
         run(&baseline).unwrap();
         let attempts = baseline.attempts();
         assert!(attempts >= 5);
         assert_eq!(baseline.used(), 0);
         for index in 0..attempts {
-            let budget = RefusingBudget::new(index);
+            let budget = Allowance::refusing(index);
             assert!(
                 matches!(run(&budget), Err(Error::Cancelled)),
                 "allocation {index}, streaming={streaming}"
@@ -680,9 +686,9 @@ fn cancellation_interrupts_buffered_symbol_work() {
 use super::{
     decode_num_bit_cost, find_long_lz, find_long_lz_with_buckets, find_lz_token, find_old_dist_lz,
     find_short_lz, flag_fits, long_lz_buckets, should_lazy_emit_literal, unpack15_decode,
-    unpack15_encode, unpack15_encode_with_options, EncodeOptions, LongLz, LzPlanState, MatchToken,
-    OldDistLz, Rar13MatchFinder, ShortLz, Unpack15, Unpack15Encoder, DEC_HF0, DEC_HF1, DEC_HF2,
-    DEC_HF3, DEC_HF4, DEC_L1, DEC_L2, POS_HF0, POS_HF1, POS_HF2, POS_HF3, POS_HF4, POS_L1, POS_L2,
+    unpack15_encode, EncodeOptions, LongLz, LzPlanState, MatchToken, OldDistLz, Rar13MatchFinder,
+    ShortLz, Unpack15, Unpack15Encoder, DEC_HF0, DEC_HF1, DEC_HF2, DEC_HF3, DEC_HF4, DEC_L1,
+    DEC_L2, POS_HF0, POS_HF1, POS_HF2, POS_HF3, POS_HF4, POS_L1, POS_L2,
 };
 
 fn decode_num_prefix_is_stable(
@@ -1280,14 +1286,6 @@ fn planner_emits_safe_old_distance_token() {
 }
 
 #[test]
-fn encoder_exits_stmode_when_literal_runs_trigger_decoder_mode() {
-    let input: Vec<_> = (0..96).map(|index| (index * 73 + 19) as u8).collect();
-    let packed = unpack15_encode(&input).unwrap();
-
-    assert_eq!(unpack15_decode(&packed, input.len()).unwrap(), input);
-}
-
-#[test]
 fn encoder_emits_stmode_literals_for_long_literal_runs() {
     let input: Vec<_> = (0..128).map(|index| (index * 73 + 19) as u8).collect();
     let mut encoder = Unpack15Encoder::new();
@@ -1479,26 +1477,6 @@ fn encoder_round_trips_source_shaped_payload() {
         .position(|(actual, expected)| actual != expected);
     assert_eq!(first_diff, None, "first differing byte in decoded payload");
     assert_eq!(decoded, input);
-}
-
-/// Match-heavy input drives `nlzb` above `nhfb`, which widens the literal
-/// flag to two bits, which is what lets a flag reach the last bit of a
-/// flags byte with a bit still to place. The encoder must not pad the byte:
-/// the decoder reads padding as a flag.
-#[test]
-fn a_flag_straddling_two_flags_bytes_round_trips() {
-    let input = match_heavy_payload(176, 8000);
-
-    let packed =
-        unpack15_encode_with_options(&input, EncodeOptions::new().with_lazy_matching(false))
-            .unwrap();
-    let decoded = unpack15_decode(&packed, input.len()).unwrap();
-
-    let first_diff = decoded
-        .iter()
-        .zip(&input)
-        .position(|(actual, expected)| actual != expected);
-    assert_eq!(first_diff, None, "first differing byte in decoded payload");
 }
 
 fn match_heavy_payload(seed: u64, len: usize) -> Vec<u8> {

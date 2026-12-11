@@ -66,18 +66,76 @@ async function writeAtomic(target, bytes, overwrite) {
   }
 }
 
+// `target` with (n) before the last dot of its name, or at its end when it has none, so
+// .bashrc becomes (1).bashrc, as the core numbers it.
+function numbered(target, n) {
+  const name = path.basename(target);
+  const dot = name.lastIndexOf(".");
+  const split = dot === -1 ? name.length : dot;
+  return path.join(path.dirname(target), `${name.slice(0, split)}(${n})${name.slice(split)}`);
+}
+
+let probes = 0;
+// The bits of 0o777 a directory made in `parent` keeps: the umask, or a default ACL, clears
+// the rest. Reading the umask itself means setting it, which races every thread creating
+// files.
+function keptDirectoryBits(fsSync, parent) {
+  const { threadId } = require("node:worker_threads");
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const probe = path.join(parent, `.rars-mode-${process.pid}-${threadId}-${probes++}`);
+    try {
+      fsSync.mkdirSync(probe, 0o777);
+    } catch (error) {
+      if (error.code === "EEXIST") continue;
+      throw error;
+    }
+    try {
+      return fsSync.lstatSync(probe).mode & 0o777;
+    } finally {
+      fsSync.rmdirSync(probe);
+    }
+  }
+  throw alreadyExists(parent);
+}
+
 // Writes verified entries under `directory`, as Python's extractall does: an existing file
 // is refused unless overwrite is true, or kept with the new one beside it as name(N).ext
 // under "rename". Directory times are set last, after their contents are written.
-function extractor(directory, { overwrite, restoreTimes }) {
+// A file takes its mode through its own descriptor before it is published; a mode denying
+// its owner read waits for the end, as do directories', set deepest first and less what
+// the umask clears, as unrar 7.20's are.
+function extractor(directory, { overwrite, flatten, restoreTimes, restoreModes }) {
   const root = path.resolve(directory);
   const written = [];
   const directories = [];
+  const modes = restoreModes && process.platform !== "win32";
+  const lateModes = [];
   const skipped = [];
   // Where each stored path went, for hard links and copies that name an earlier member.
   const created = new Map();
+  // Output paths members were stored for, to refuse a repeat as the engine does.
+  const outputPaths = new Set();
+  // Symlinks and junctions this call made, by output path.
+  const madeLinks = new Set();
   const fsSync = require("node:fs");
   const under = (relative) => path.join(root, ...relative.split("/"));
+  // The next number "rename" tries for each target, so an archive repeating one name costs
+  // linear time.
+  const nextNumber = new Map();
+  // Tries `target`, then numbered names, until `make(path)` does not fail with EEXIST.
+  function claim(target, make) {
+    for (let number = overwrite === "rename" ? nextNumber.get(target) ?? 0 : 0; ; number++) {
+      const candidate = number === 0 ? target : numbered(target, number);
+      try {
+        make(candidate);
+        nextNumber.set(target, number + 1);
+        return candidate;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        if (overwrite !== "rename") throw alreadyExists(candidate);
+      }
+    }
+  }
   // Places something new at `target` under the overwrite policy, by calling `make(path)`,
   // which must fail with EEXIST when something is already there.
   function place(target, make) {
@@ -86,18 +144,7 @@ function extractor(directory, { overwrite, restoreTimes }) {
       make(target);
       return target;
     }
-    const parsed = path.parse(target);
-    for (let number = 0; ; number++) {
-      const candidate = number === 0 ? target
-        : path.join(parsed.dir, `${parsed.name}(${number})${parsed.ext}`);
-      try {
-        make(candidate);
-        return candidate;
-      } catch (error) {
-        if (error.code !== "EEXIST") throw error;
-        if (overwrite !== "rename") throw alreadyExists(candidate);
-      }
-    }
+    return claim(target, make);
   }
   function link(entry, target) {
     const { kind, target: to, directory } = entry.link;
@@ -116,6 +163,25 @@ function extractor(directory, { overwrite, restoreTimes }) {
       : undefined;
     return place(target, (file) => fsSync.symlinkSync(to.split("/").join(path.sep), file, type));
   }
+  // As unrar does, a link this call made gives way to a directory when a later member is
+  // stored under it, so nothing is ever written through one.
+  function replaceMadeLinks(relative, isDirectory) {
+    if (madeLinks.size === 0) return;
+    const parts = relative.split("/");
+    for (let end = 1; end <= parts.length - (isDirectory ? 0 : 1); end++) {
+      const above = parts.slice(0, end).join("/");
+      if (!madeLinks.delete(above)) continue;
+      const file = under(above);
+      try {
+        if (!fsSync.lstatSync(file).isSymbolicLink()) continue;
+      } catch (error) {
+        if (error.code === "ENOENT") continue;
+        throw error;
+      }
+      // A directory link on Windows is removed as a directory.
+      try { fsSync.unlinkSync(file); } catch { fsSync.rmdirSync(file); }
+    }
+  }
   function setTime(file, mtime) {
     if (restoreTimes && mtime !== undefined) fsSync.utimesSync(file, mtime, mtime);
   }
@@ -124,19 +190,9 @@ function extractor(directory, { overwrite, restoreTimes }) {
       fsSync.renameSync(temporary, target);
       return target;
     }
-    const parsed = path.parse(target);
-    for (let number = 0; ; number++) {
-      const candidate = number === 0 ? target
-        : path.join(parsed.dir, `${parsed.name}(${number})${parsed.ext}`);
-      try {
-        fsSync.linkSync(temporary, candidate);
-        fsSync.unlinkSync(temporary);
-        return candidate;
-      } catch (error) {
-        if (error.code !== "EEXIST") throw error;
-        if (overwrite !== "rename") throw alreadyExists(candidate);
-      }
-    }
+    const placed = claim(target, (candidate) => fsSync.linkSync(temporary, candidate));
+    fsSync.unlinkSync(temporary);
+    return placed;
   }
   return {
     deliver(entry, bytes) {
@@ -149,24 +205,51 @@ function extractor(directory, { overwrite, restoreTimes }) {
         skipped.push({ name: entry.stored, target: entry.target });
         return;
       }
+      // Flattened names repeat by design, and go by the overwrite policy.
+      if (outputPaths.has(entry.path) && !flatten && overwrite !== true) {
+        throw Object.assign(new Error("multiple archive entries map to the same output path"),
+          { code: "INVALID_ARCHIVE" });
+      }
+      outputPaths.add(entry.path);
+      replaceMadeLinks(entry.path, entry.isDirectory === true);
+      const mode = modes ? entry.mode : undefined;
       if (entry.link) {
         fsSync.mkdirSync(path.dirname(target), { recursive: true });
         const placed = link(entry, target);
+        if (entry.link.kind === "symlink" || entry.link.kind === "junction") {
+          madeLinks.add(path.relative(root, placed).split(path.sep).join("/"));
+        }
+        // A hard link shares its source's mode; a copy has its own.
+        if (entry.link.kind === "copy" && mode !== undefined) {
+          if (entry.modeEarly) {
+            const descriptor = fsSync.openSync(placed, "r+");
+            try { fsSync.fchmodSync(descriptor, mode); } finally { fsSync.closeSync(descriptor); }
+          } else {
+            lateModes.push([placed, mode]);
+          }
+        }
         created.set(entry.stored, placed);
         written.push(placed);
         return;
       }
       if (entry.isDirectory) {
         fsSync.mkdirSync(target, { recursive: true });
-        directories.push([target, entry.mtime]);
+        directories.push([target, entry.mtime, mode]);
         return;
       }
       fsSync.mkdirSync(path.dirname(target), { recursive: true });
       const temporary = `${target}.rars-${process.pid}-${Date.now()}.tmp`;
       try {
-        fsSync.writeFileSync(temporary, bytes, { flag: "wx" });
+        const descriptor = fsSync.openSync(temporary, "wx");
+        try {
+          fsSync.writeFileSync(descriptor, bytes);
+          if (mode !== undefined && entry.modeEarly) fsSync.fchmodSync(descriptor, mode);
+        } finally {
+          fsSync.closeSync(descriptor);
+        }
         setTime(temporary, entry.mtime);
         const placed = publish(temporary, target);
+        if (mode !== undefined && !entry.modeEarly) lateModes.push([placed, mode]);
         created.set(entry.stored, placed);
         written.push(placed);
       } catch (error) {
@@ -187,34 +270,57 @@ function extractor(directory, { overwrite, restoreTimes }) {
       }
     },
     finish() {
-      for (const [target, mtime] of directories.reverse()) setTime(target, mtime);
+      // The probe changes its parent's modified time, so it comes before times are set.
+      let kept = 0o777;
+      for (const [target, , mode] of directories) {
+        if (mode === undefined) continue;
+        try {
+          kept = keptDirectoryBits(fsSync, target);
+          break;
+        } catch {}
+      }
+      const depth = (directory) => directory.split(path.sep).length;
+      directories.sort(([left], [right]) => depth(right) - depth(left));
+      for (const [target, mtime] of directories) setTime(target, mtime);
+      for (const [file, mode] of lateModes) fsSync.chmodSync(file, mode);
+      for (const [target, , mode] of directories) {
+        if (mode !== undefined) fsSync.chmodSync(target, mode & kept);
+      }
       return { written, skipped };
     },
+    written,
   };
 }
 
 // The next volume of a set, waited for while the main thread pulls it from the caller's
 // iterator: the engine runs synchronously, so this blocks the worker until it arrives.
-function nextVolume(feed) {
+// `stopped` is polled while it waits, and the call ends with `cancelledError()` once it says so.
+function nextVolume(feed, stopped = () => false, cancelledError) {
   if (feed === undefined) return undefined;
   const { receiveMessageOnPort } = require("node:worker_threads");
   const fsSync = require("node:fs");
-  return () => {
+  const pull = () => {
     Atomics.store(feed.flag, 0, 0);
     feed.port.postMessage("next");
     for (;;) {
-      Atomics.wait(feed.flag, 0, 0);
+      while (Atomics.wait(feed.flag, 0, 0, 50) === "timed-out") {
+        if (stopped()) throw cancelledError();
+      }
       const received = receiveMessageOnPort(feed.port);
       if (received !== undefined) {
         const reply = received.message;
         if (reply.error) throw new Error("volumes raised an exception");
         if (reply.done) return undefined;
+        pull.paths.push(reply.path);
         return reply.path !== undefined ? new Uint8Array(fsSync.readFileSync(reply.path)) : reply.bytes;
       }
       // The reply is posted before the flag is set, but may not be readable yet.
       Atomics.wait(feed.flag, 0, 1, 5);
     }
   };
+  // The file each volume pulled was read from, or undefined for bytes.
+  pull.paths = [];
+  return pull;
 }
 
 startWorker({

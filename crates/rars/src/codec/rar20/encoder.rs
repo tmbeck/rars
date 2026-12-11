@@ -1,7 +1,9 @@
 //! RAR20 member encoding and bit emission.
 use super::super::workspace::{Allowance, Buffer};
-use super::super::{huffman, match_finder};
+use super::super::{huffman, lz_slots, match_finder};
 use super::*;
+use crate::codec::bit_writer::BitWriter;
+use crate::codec::huffman::CodeTable;
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -85,6 +87,7 @@ pub struct EncodeOptions {
     /// makes the output larger.
     pub extra_priced_passes: usize,
     pub try_audio: bool,
+    pub(crate) compact_solid_table: bool,
 }
 
 impl EncodeOptions {
@@ -97,6 +100,7 @@ impl EncodeOptions {
             optimal_parse: false,
             extra_priced_passes: 0,
             try_audio: true,
+            compact_solid_table: false,
         }
     }
 
@@ -151,7 +155,6 @@ impl Default for EncodeOptions {
 #[derive(Debug, Clone, Default)]
 pub struct Unpack20Encoder {
     history: Vec<u8>,
-    table: Option<FixedEncodeTable>,
     options: EncodeOptions,
 }
 
@@ -163,7 +166,6 @@ impl Unpack20Encoder {
     pub fn with_options(options: EncodeOptions) -> Self {
         Self {
             history: Vec::new(),
-            table: None,
             options: options.constrained(),
         }
     }
@@ -193,7 +195,7 @@ impl Unpack20Encoder {
         if len == 0 {
             return Ok(ControlFlow::Continue(()));
         }
-        let table = self.table()?;
+        let table = FixedEncodeTable::new(self.options.compact_solid_table);
         let (flow, history) = encode_streamed(
             input,
             len,
@@ -211,17 +213,6 @@ impl Unpack20Encoder {
         Ok(flow)
     }
 
-    fn table(&mut self) -> Result<FixedEncodeTable> {
-        match self.table {
-            Some(table) => Ok(table),
-            None => {
-                let table = FixedEncodeTable::new()?;
-                self.table = Some(table);
-                Ok(table)
-            }
-        }
-    }
-
     fn encode_member_inner(
         &mut self,
         input: &[u8],
@@ -230,7 +221,7 @@ impl Unpack20Encoder {
         if input.is_empty() {
             return Ok(Vec::new());
         }
-        let table = self.table()?;
+        let table = FixedEncodeTable::new(self.options.compact_solid_table);
         let packed = encode_member(
             input,
             &self.history,
@@ -260,20 +251,6 @@ impl Unpack20Encoder {
 /// from level 3 up its steps and match lists) is sized by the block, not by the
 /// member.
 const BLOCK_SIZE: usize = 1024 * 1024;
-
-/// What coding one block holds beyond the member's own bytes: the window and
-/// block, the match finders, the tokens, and from level 3 up the shortest-path
-/// parse's steps and match lists. Peak RSS on brett, coding 256 MiB streamed
-/// with 1 MiB blocks, was 18–26 MB under the greedy parse. Level 5's live heap
-/// per block, at most 45 MiB on source, word text, random and zeros, gets the
-/// same headroom.
-const fn block_workspace(optimal_parse: bool) -> u64 {
-    if optimal_parse {
-        64 * 1024 * 1024
-    } else {
-        24 * 1024 * 1024
-    }
-}
 
 fn encode_member(
     input: &[u8],
@@ -335,12 +312,119 @@ fn blocks_per_batch() -> usize {
     crate::parallel::threads().clamp(1, MAX_BLOCKS_SIDE_BY_SIDE)
 }
 
-/// A block's workspace per block coded at once, charged as if this member may fan out.
-pub(crate) fn coding_workspace(optimal_parse: bool, len: u64) -> u64 {
-    let blocks = len.div_ceil(BLOCK_SIZE as u64).max(1);
-    blocks
-        .min(blocks_per_batch() as u64)
-        .saturating_mul(block_workspace(optimal_parse))
+/// Price the largest batch, including a partial block if it fits in that batch.
+/// A streamed member has no length bound here and may retain the previous
+/// member's window allocation as history.
+pub(crate) fn coding_workspace(options: EncodeOptions, fixed_table: bool, len: Option<u64>) -> u64 {
+    let streamed = len.is_none();
+    let len = len.unwrap_or(u64::MAX);
+    let batch = len.min((blocks_per_batch() * BLOCK_SIZE) as u64) as usize;
+    let options = options.constrained();
+    let full = batch / BLOCK_SIZE;
+    let tail = batch % BLOCK_SIZE;
+    let mut workspace = full * block_workspace(options, fixed_table, len, BLOCK_SIZE);
+    if tail != 0 {
+        workspace += block_workspace(options, fixed_table, len, tail);
+    }
+    if streamed && fixed_table {
+        workspace += 2 * (batch + options.max_match_distance);
+    }
+    if fixed_table {
+        // A chain's charge otherwise sits within a few percent of its peak at
+        // one thread; leave room for allocator and platform differences.
+        workspace += SOLID_CHAIN_HEADROOM;
+    }
+    workspace as u64
+}
+
+const SOLID_CHAIN_HEADROOM: usize = 4 * 1024 * 1024;
+
+fn block_workspace(options: EncodeOptions, fixed_table: bool, len: u64, span: usize) -> usize {
+    let reach = options.max_match_distance;
+    let window_len = if fixed_table {
+        reach + span
+    } else {
+        len.min((reach + span) as u64) as usize
+    };
+    let pairs = (1 << 16) * size_of::<u32>();
+    // One token per byte at most. A pushed Vec doubles from its minimum capacity.
+    let tokens = span.max(4).next_power_of_two() * size_of::<EncodeToken>();
+    // A literal uses at most 15 bits. Match codes and their extra bits use at
+    // most that many per byte replaced. Leave room for tables and the end symbol.
+    let packed = ((15 * span).div_ceil(8) + 4 * 1024).next_power_of_two();
+    let parse = if options.optimal_parse && !fixed_table {
+        let window = (reach + 1).min(window_len);
+        let near = window.min(LONGER_FRESH_OFFSET);
+        let tree = match_finder::TreeMatchFinder::bytes_for_window(window);
+        let chain = Rar20MatchFinder::bytes_for_reach(near, near) as usize;
+        // The list lives through collection, parsing and bit emission.
+        let lists = span + span * runs_per_position(options) * size_of::<FoundMatch>();
+        let steps = (span + 1) * size_of::<EncodeToken>();
+        let shortest_path = steps + pairs + size_of::<EdgePrices>() + packed;
+        let writing = steps.max(tokens) + 3 * packed;
+        lists + (tree + chain).max(shortest_path).max(writing)
+    } else {
+        let reach = reach.max(1).min(window_len);
+        let chain = Rar20MatchFinder::bytes_for_reach(reach, reach) as usize;
+        if fixed_table {
+            tokens + (chain + pairs).max(packed)
+        } else {
+            let literal_span = span.min(
+                LITERAL_TOTALS_SPAN.max(
+                    options
+                        .lazy_lookahead
+                        .max(1)
+                        .saturating_add(MAX_ENCODER_MATCH_LENGTH),
+                ),
+            );
+            let totals = (literal_span + 1).next_power_of_two() * size_of::<u32>();
+            tokens + (chain + pairs + totals + packed).max(2 * packed)
+        }
+    };
+    let commit = if options.try_audio && !fixed_table {
+        2 * packed + span
+    } else {
+        2 * packed
+    };
+    // The batch's shared input window can double when it grows to fit
+    // history. Allow a little more for Huffman tables and small scratch buffers.
+    2 * span + parse.max(commit) + 64 * 1024
+}
+
+#[cfg(all(
+    test,
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[test]
+fn coding_workspace_prices_the_parse_and_batch() {
+    let block = BLOCK_SIZE as u64;
+    let lazy = EncodeOptions::new(32)
+        .with_lazy_matching(true)
+        .with_try_audio(false);
+    let optimal = EncodeOptions::new(256)
+        .with_lazy_matching(true)
+        .with_lazy_lookahead(2)
+        .with_optimal_parse(true)
+        .with_extra_priced_passes(2);
+    let charges = [1, 4, 16].map(|threads| {
+        crate::parallel::private_pool(threads).install(|| {
+            let low = coding_workspace(lazy, false, Some(32 * block));
+            let high = coding_workspace(optimal, false, Some(32 * block));
+            assert!(2 * low < high);
+            assert!(
+                coding_workspace(optimal, true, Some(32 * block))
+                    <= low + SOLID_CHAIN_HEADROOM as u64
+            );
+            let single = coding_workspace(lazy, false, Some(block));
+            assert!(coding_workspace(lazy, false, Some(block / 2)) < single);
+            assert_eq!(low, threads as u64 * single);
+            (low, high)
+        })
+    });
+    assert!(charges
+        .windows(2)
+        .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1));
 }
 
 /// Returns the member's last reach, which a chain's next member continues from.
@@ -508,7 +592,7 @@ impl BlockCoder {
                     continue;
                 }
                 let (bits, coder) = code_audio_block(block, channels, self.audio, more)?;
-                if bits.bytes.len() < best.bytes.len() {
+                if bits.byte_len() < best.byte_len() {
                     best = bits;
                     audio = Some(coder);
                 }
@@ -604,11 +688,11 @@ fn code_lz_block(
                 &repeat_table,
                 more,
             )?;
-            if repeated.bytes.len() < next.bytes.len() {
+            if repeated.byte_len() < next.byte_len() {
                 next = repeated;
             }
         }
-        if next.bytes.len() >= best.bytes.len() {
+        if next.byte_len() >= best.byte_len() {
             break;
         }
         best_table = next_table;
@@ -662,6 +746,9 @@ fn table_lengths_for_tokens(
     fixed_table: Option<FixedEncodeTable>,
     more: bool,
 ) -> Result<[u8; TABLE_COUNT]> {
+    if let Some(table) = fixed_table {
+        return Ok(table.lengths());
+    }
     let mut main_frequencies = [0usize; MAIN_COUNT];
     main_frequencies[269] = usize::from(more);
     let mut offset_frequencies = [0usize; OFFSET_COUNT];
@@ -694,51 +781,14 @@ fn table_lengths_for_tokens(
         }
     }
     let mut table_lengths = [0u8; TABLE_COUNT];
-    let literal_len = if let Some(table) = fixed_table {
-        table.length
-    } else {
-        let main_symbol_count = main_frequencies
-            .iter()
-            .filter(|&&frequency| frequency != 0)
-            .count()
-            + offset_frequencies
-                .iter()
-                .filter(|&&frequency| frequency != 0)
-                .count()
-            + length_frequencies
-                .iter()
-                .filter(|&&frequency| frequency != 0)
-                .count();
-        literal_code_len(main_symbol_count)
-    };
-
-    if fixed_table.is_some() {
-        for len in &mut table_lengths[..256] {
-            *len = literal_len;
-        }
-        table_lengths[256] = literal_len;
-        for len in &mut table_lengths[270..270 + LENGTH_COUNT] {
-            *len = literal_len;
-        }
-        for len in &mut table_lengths[257..269] {
-            *len = literal_len;
-        }
-        for len in &mut table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT] {
-            *len = literal_len;
-        }
-        for len in &mut table_lengths[MAIN_COUNT + OFFSET_COUNT..TABLE_COUNT] {
-            *len = literal_len;
-        }
-    } else {
-        table_lengths[..MAIN_COUNT]
-            .copy_from_slice(&huffman::lengths_for_frequency_array(&main_frequencies, 15));
-        table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT].copy_from_slice(
-            &huffman::lengths_for_frequency_array(&offset_frequencies, 15),
-        );
-        table_lengths[MAIN_COUNT + OFFSET_COUNT..TABLE_COUNT].copy_from_slice(
-            &huffman::lengths_for_frequency_array(&length_frequencies, 15),
-        );
-    }
+    table_lengths[..MAIN_COUNT]
+        .copy_from_slice(&huffman::lengths_for_frequency_array(&main_frequencies, 15));
+    table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT].copy_from_slice(
+        &huffman::lengths_for_frequency_array(&offset_frequencies, 15),
+    );
+    table_lengths[MAIN_COUNT + OFFSET_COUNT..TABLE_COUNT].copy_from_slice(
+        &huffman::lengths_for_frequency_array(&length_frequencies, 15),
+    );
     Ok(table_lengths)
 }
 
@@ -765,7 +815,7 @@ fn write_lz_block(
             bits.write_bits(len as u32, 4);
         }
         for token in level_tokens {
-            let code = level_codes[token.symbol].ok_or(Error::InvalidData(
+            let code = level_codes.get(token.symbol).ok_or(Error::InvalidData(
                 "RAR 2.0 encoder missing level Huffman code",
             ))?;
             bits.write_bits(code.code as u32, code.len);
@@ -779,13 +829,13 @@ fn write_lz_block(
     for token in tokens {
         match *token {
             EncodeToken::Literal(byte) => {
-                let code = main_codes[byte as usize].ok_or(Error::InvalidData(
+                let code = main_codes.get(byte as usize).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing literal Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
             }
             EncodeToken::RepeatLast => {
-                let code = main_codes[256].ok_or(Error::InvalidData(
+                let code = main_codes.get(256).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing repeat-last Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
@@ -795,13 +845,15 @@ fn write_lz_block(
                 length,
                 offset,
             } => {
-                let code = main_codes[257 + usize::from(index)].ok_or(Error::InvalidData(
-                    "RAR 2.0 encoder missing old-offset Huffman code",
-                ))?;
+                let code = main_codes
+                    .get(257 + usize::from(index))
+                    .ok_or(Error::InvalidData(
+                        "RAR 2.0 encoder missing old-offset Huffman code",
+                    ))?;
                 bits.write_bits(code.code as u32, code.len);
                 let (slot, extra) =
                     old_length_slot_for_match(usize::from(length), offset as usize)?;
-                let length_code = length_codes[slot].ok_or(Error::InvalidData(
+                let length_code = length_codes.get(slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing old-offset length Huffman code",
                 ))?;
                 bits.write_bits(length_code.code as u32, length_code.len);
@@ -811,7 +863,7 @@ fn write_lz_block(
             }
             EncodeToken::ShortOffset { offset } => {
                 let (slot, extra) = short_slot_for_match(offset as usize)?;
-                let code = main_codes[261 + slot].ok_or(Error::InvalidData(
+                let code = main_codes.get(261 + slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing short-offset Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
@@ -821,7 +873,7 @@ fn write_lz_block(
                 let (length, offset) = (usize::from(length), offset as usize);
                 let encoded_length = length - match_length_adjustment(offset);
                 let (slot, extra) = length_slot_for_match(encoded_length)?;
-                let code = main_codes[270 + slot].ok_or(Error::InvalidData(
+                let code = main_codes.get(270 + slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing match Huffman code",
                 ))?;
                 bits.write_bits(code.code as u32, code.len);
@@ -829,7 +881,7 @@ fn write_lz_block(
                     bits.write_bits(extra as u32, LENGTH_BITS[slot]);
                 }
                 let (offset_slot, offset_extra) = offset_slot_for_match(offset)?;
-                let offset = offset_codes[offset_slot].ok_or(Error::InvalidData(
+                let offset = offset_codes.get(offset_slot).ok_or(Error::InvalidData(
                     "RAR 2.0 encoder missing offset Huffman code",
                 ))?;
                 bits.write_bits(offset.code as u32, offset.len);
@@ -840,7 +892,7 @@ fn write_lz_block(
         }
     }
     if more {
-        let code = main_codes[269].ok_or(Error::InvalidData(
+        let code = main_codes.get(269).ok_or(Error::InvalidData(
             "RAR 2.0 encoder missing new-tables Huffman code",
         ))?;
         bits.write_bits(code.code as u32, code.len);
@@ -850,14 +902,26 @@ fn write_lz_block(
 
 #[derive(Debug, Clone, Copy)]
 struct FixedEncodeTable {
-    length: u8,
+    compact: bool,
 }
 
 impl FixedEncodeTable {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            length: literal_code_len(256 + LENGTH_COUNT + OFFSET_COUNT),
-        })
+    fn new(compact: bool) -> Self {
+        Self { compact }
+    }
+
+    fn lengths(self) -> [u8; TABLE_COUNT] {
+        let mut lengths = [9; TABLE_COUNT];
+        lengths[269] = 0; // No table switches in a fixed table.
+        if self.compact {
+            // Seven-bit match symbols fit alongside the nine-bit literals.
+            // Offsets and old-offset lengths have their own, smaller alphabets.
+            lengths[256..269].fill(7);
+            lengths[270..MAIN_COUNT].fill(7);
+            lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT].fill(fixed_code_len(OFFSET_COUNT));
+            lengths[MAIN_COUNT + OFFSET_COUNT..].fill(fixed_code_len(LENGTH_COUNT));
+        }
+        lengths
     }
 }
 
@@ -988,6 +1052,13 @@ struct MatchLists {
     runs: Vec<FoundMatch>,
 }
 
+/// Most runs a position keeps: one chain match alongside the tree's runs.
+fn runs_per_position(options: EncodeOptions) -> usize {
+    1 + options
+        .max_match_candidates
+        .min(match_finder::TREE_MAX_RUNS)
+}
+
 /// A length and an offset in four bytes, since there is one per match found.
 #[derive(Debug, Clone, Copy)]
 struct FoundMatch(u32);
@@ -1032,11 +1103,13 @@ fn collect_match_lists(
     // The chain only offers three-byte matches nearer than LONGER_FRESH_OFFSET.
     let near = window.min(LONGER_FRESH_OFFSET);
     let mut chain = Rar20MatchFinder::for_reach(near, near);
-    let mut found: Buffer<(u32, u32), Allowance> = Buffer::new(&allowance);
+    let mut found: Buffer<(u32, u32)> = Buffer::new(&allowance);
     let candidates = options.max_match_candidates;
     let mut lists = MatchLists {
         counts: Vec::with_capacity(end - start),
-        runs: Vec::new(),
+        // Reserved whole: growing by doubling would hold the old list and its
+        // copy at once, half again the list's size.
+        runs: Vec::with_capacity((end - start) * runs_per_position(options)),
     };
     for pos in 0..end {
         let max_offset = pos.min(options.max_match_distance);
@@ -1044,8 +1117,15 @@ fn collect_match_lists(
         found.clear();
         // Inserting into the tree is a search, so history positions search too.
         if max_length >= 4 && candidates != 0 {
-            tree.matches(input, pos, max_length, max_offset, candidates, &mut found)
-                .expect("unlimited match allocation");
+            tree.matches(
+                input,
+                pos,
+                max_length,
+                max_offset,
+                candidates.into(),
+                &mut found,
+            )
+            .expect("unlimited match allocation");
         }
         if pos >= start {
             let before = lists.runs.len();
@@ -1781,81 +1861,113 @@ fn best_match(
     if options.max_match_candidates == 0 || max_offset == 0 || max_length < 3 {
         return None;
     }
-    let mut best: Option<(usize, usize)> = None;
-    let mut best_score = isize::MIN;
-    let mut reach_cache = PricedReach {
-        offsets: 0..0,
-        score: isize::MIN,
-        length: 0,
+    let mut rule = FreshMatchRule {
+        input,
+        pos,
+        max_length,
+        cost_model,
+        prefix: &input[pos..pos + 3],
+        best: None,
+        best_score: isize::MIN,
+        reach_cache: PricedReach {
+            offsets: 0..0,
+            score: isize::MIN,
+            length: 0,
+        },
     };
-    let mut checked = 0usize;
-    // No match under three bytes is encodable, so a candidate that differs in
-    // its first three needs no measuring. On data with nothing to find that
-    // is every candidate at every position.
-    let prefix = &input[pos..pos + 3];
-    let mut candidate = finder.first(input, pos);
-    while candidate != match_finder::NO_POSITION {
-        // Callers search before inserting this position, so every candidate is older.
-        let offset = pos - candidate;
-        if offset > max_offset {
-            break;
-        }
-        checked += 1;
-        let best_length = best.map_or(0, |(length, _)| length);
-        // The shortest match that could still displace the best. A candidate
-        // shorter than that cannot win, and one byte decides whether it is.
-        let must_reach = match cost_model {
-            None => best_length + 1,
-            Some(model) if best_score != isize::MIN => {
+    match_finder::walk_chain(
+        input,
+        pos,
+        finder.first(input, pos),
+        max_length,
+        max_offset,
+        options.max_match_candidates,
+        |candidate| finder.previous(candidate),
+        &mut rule,
+    )
+    .unwrap_or_else(|never| match never {});
+    rule.best
+}
+
+struct FreshMatchRule<'a, 'model> {
+    input: &'a [u8],
+    pos: usize,
+    max_length: usize,
+    cost_model: Option<&'a CostModel<'model>>,
+    prefix: &'a [u8],
+    best: Option<(usize, usize)>,
+    best_score: isize,
+    reach_cache: PricedReach,
+}
+
+impl match_finder::ChainRule for FreshMatchRule<'_, '_> {
+    type Error = std::convert::Infallible;
+
+    #[inline]
+    fn probe(&mut self, offset: usize) -> Option<usize> {
+        let must_reach = match self.cost_model {
+            None => self.best.map_or(0, |(length, _)| length + 1),
+            Some(model) if self.best_score != isize::MIN => {
                 // Offsets only grow along the chain, so one slot's threshold
                 // serves every candidate until the slot or the best changes.
-                if !(reach_cache.offsets.contains(&offset) && reach_cache.score == best_score) {
-                    reach_cache = priced_reach(model, input, pos, offset, best_score, max_length);
+                if !(self.reach_cache.offsets.contains(&offset)
+                    && self.reach_cache.score == self.best_score)
+                {
+                    self.reach_cache = priced_reach(
+                        model,
+                        self.input,
+                        self.pos,
+                        offset,
+                        self.best_score,
+                        self.max_length,
+                    );
                 }
-                reach_cache.length
+                self.reach_cache.length
             }
             Some(_) => 0,
         };
-        // A best match reaching `max_length` breaks the loop, so without a
-        // cost model `must_reach` never passes it.
-        let reachable = (must_reach <= 1
-            || (must_reach <= max_length
-                && input[candidate + must_reach - 1] == input[pos + must_reach - 1]))
-            && input[candidate..candidate + 3] == *prefix;
-        if reachable {
-            let length = super::super::fast::match_length(input, pos, offset, max_length);
-            let encodable = length >= 3 + match_length_adjustment(offset);
-            let better = encodable
-                && match cost_model {
-                    Some(model) => {
-                        let score = model
-                            .selected_score(SelectedMatch::Fresh { length, offset }, input, pos)
-                            .unwrap_or(isize::MIN);
-                        let better = best.is_none()
-                            || score > best_score
-                            || (score == best_score && length > best_length);
-                        if better {
-                            best_score = score;
-                        }
-                        better
-                    }
-                    // The hash chain visits nearest matches first, so an
-                    // equal-length later candidate cannot have a smaller offset.
-                    None => length > best_length,
-                };
-            if better {
-                best = Some((length, offset));
-                if length == max_length {
-                    break;
-                }
-            }
-        }
-        if checked >= options.max_match_candidates {
-            break;
-        }
-        candidate = finder.previous(candidate);
+        (must_reach > 1).then(|| must_reach - 1)
     }
-    best
+
+    #[inline]
+    fn measure(&self, candidate: usize, offset: usize) -> usize {
+        if self.input[candidate..candidate + 3] != *self.prefix {
+            return 0;
+        }
+        match_length_at_offset(self.input, self.pos, self.max_length, offset)
+    }
+
+    #[inline]
+    fn consider(&mut self, length: usize, offset: usize) -> std::result::Result<bool, Self::Error> {
+        if length < 3 + match_length_adjustment(offset) {
+            return Ok(false);
+        }
+        let best_length = self.best.map_or(0, |(length, _)| length);
+        let better = match self.cost_model {
+            Some(model) => {
+                let score = model
+                    .selected_score(
+                        SelectedMatch::Fresh { length, offset },
+                        self.input,
+                        self.pos,
+                    )
+                    .unwrap_or(isize::MIN);
+                let better = self.best.is_none()
+                    || score > self.best_score
+                    || (score == self.best_score && length > best_length);
+                if better {
+                    self.best_score = score;
+                }
+                better
+            }
+            // The chain visits nearest matches first, so ties keep the best.
+            None => length > best_length,
+        };
+        if better {
+            self.best = Some((length, offset));
+        }
+        Ok(better && length == self.max_length)
+    }
 }
 
 struct PricedReach {
@@ -1895,7 +2007,7 @@ fn priced_reach(
 fn offset_slot_index(offset: usize) -> usize {
     offset_slot_for_match(offset)
         .map(|(slot, _)| slot)
-        .unwrap_or(OFFSET_BITS.len() - 1)
+        .unwrap_or(OFFSET_COUNT - 1)
 }
 
 fn best_old_offset_match(
@@ -2043,9 +2155,7 @@ fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
     if length > MAX_ENCODER_MATCH_LENGTH {
         return Err(Error::InvalidData("RAR 2.0 match length is too long"));
     }
-    let adjusted = length - 3;
-    let slot = LENGTH_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - LENGTH_BASES[slot]))
+    Ok(lz_slots::length_slot(length - 3))
 }
 
 fn old_length_slot_for_match(length: usize, offset: usize) -> Result<(usize, usize)> {
@@ -2065,8 +2175,7 @@ fn old_length_slot_for_match(length: usize, offset: usize) -> Result<(usize, usi
             "RAR 2.0 old-offset match length is too long",
         ));
     }
-    let slot = LENGTH_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - LENGTH_BASES[slot]))
+    Ok(lz_slots::length_slot(adjusted))
 }
 
 fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
@@ -2076,9 +2185,7 @@ fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     if offset > MAX_ENCODER_MATCH_OFFSET {
         return Err(Error::InvalidData("RAR 2.0 match offset is too large"));
     }
-    let adjusted = offset - 1;
-    let slot = OFFSET_BASES.partition_point(|&base| base <= adjusted) - 1;
-    Ok((slot, adjusted - OFFSET_BASES[slot]))
+    Ok(lz_slots::offset_slot(offset - 1))
 }
 
 fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
@@ -2087,21 +2194,15 @@ fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
             "RAR 2.0 short match offset is out of range",
         ));
     }
-    let adjusted = offset - 1;
-    let slot = short_slot_index(offset);
-    Ok((slot, adjusted - SHORT_BASES[slot]))
+    Ok(lz_slots::short_slot(offset - 1))
 }
 
 fn short_slot_index(offset: usize) -> usize {
-    let adjusted = offset - 1;
-    SHORT_BASES.partition_point(|&base| base <= adjusted) - 1
+    lz_slots::short_slot(offset - 1).0
 }
 
-fn literal_code_len(symbol_count: usize) -> u8 {
-    // A nonempty member always emits at least one token and there are at most
-    // TABLE_COUNT distinct symbols, so the result fits in u8.
-    let len = usize::BITS - (symbol_count - 1).leading_zeros();
-    len.max(1) as u8
+fn fixed_code_len(symbol_count: usize) -> u8 {
+    (usize::BITS - (symbol_count - 1).leading_zeros()) as u8
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2295,7 +2396,7 @@ fn code_audio_block(
         bits.write_bits(len as u32, 4);
     }
     for token in level_tokens {
-        let code = level_codes[token.symbol].ok_or(Error::InvalidData(
+        let code = level_codes.get(token.symbol).ok_or(Error::InvalidData(
             "RAR 2.0 encoder missing audio-level Huffman code",
         ))?;
         bits.write_bits(code.code as u32, code.len);
@@ -2308,15 +2409,19 @@ fn code_audio_block(
         .map(|channel| canonical_codes(&levels[channel * AUDIO_COUNT..(channel + 1) * AUDIO_COUNT]))
         .collect::<Result<Vec<_>>>()?;
     for (index, &delta) in deltas.iter().enumerate() {
-        let code = audio_codes[channel_of(index)][delta as usize].ok_or(Error::InvalidData(
-            "RAR 2.0 encoder missing audio Huffman code",
-        ))?;
+        let code = audio_codes[channel_of(index)]
+            .get(delta as usize)
+            .ok_or(Error::InvalidData(
+                "RAR 2.0 encoder missing audio Huffman code",
+            ))?;
         bits.write_bits(code.code as u32, code.len);
     }
     if more {
-        let code = audio_codes[coder.channel][256].ok_or(Error::InvalidData(
-            "RAR 2.0 encoder missing audio new-tables Huffman code",
-        ))?;
+        let code = audio_codes[coder.channel]
+            .get(256)
+            .ok_or(Error::InvalidData(
+                "RAR 2.0 encoder missing audio new-tables Huffman code",
+            ))?;
         bits.write_bits(code.code as u32, code.len);
     }
     Ok((bits, coder))
@@ -2407,100 +2512,11 @@ fn audio_encode(input: &[u8], channels: usize, coder: &mut AudioCoder) -> Vec<u8
     deltas
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HuffmanCode {
-    code: u16,
-    len: u8,
-}
-
-fn canonical_codes(lengths: &[u8]) -> Result<Vec<Option<HuffmanCode>>> {
-    let mut count = [0u16; 16];
-    for &len in lengths {
-        if len > 15 {
-            return Err(Error::InvalidData("RAR 2.0 Huffman length is too large"));
-        }
-        if len != 0 {
-            count[len as usize] += 1;
-        }
+fn canonical_codes(lengths: &[u8]) -> Result<CodeTable> {
+    if lengths.iter().any(|&len| len > 15) {
+        return Err(Error::InvalidData("RAR 2.0 Huffman length is too large"));
     }
-    validate_huffman_counts(&count)?;
-
-    let mut next_code = [0u16; 16];
-    let mut code = 0u16;
-    for len in 1..=15 {
-        code = (code + count[len - 1]) << 1;
-        next_code[len] = code;
-    }
-
-    let mut codes = vec![None; lengths.len()];
-    for (symbol, &len) in lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
-        }
-        let code = next_code[len as usize];
-        next_code[len as usize] += 1;
-        codes[symbol] = Some(HuffmanCode { code, len });
-    }
-    Ok(codes)
-}
-
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    bit_pos: usize,
-}
-
-impl BitWriter {
-    fn write_bits(&mut self, value: u32, count: u8) {
-        super::super::fast::write_msb_bits(
-            &mut self.bytes,
-            &mut self.bit_pos,
-            u64::from(value),
-            usize::from(count),
-        );
-    }
-
-    #[cfg(test)]
-    fn write_bit(&mut self, bit: bool) {
-        self.write_bits(u32::from(bit), 1);
-    }
-
-    /// Appends `other`'s bits, which need not start on a byte boundary here.
-    fn append(&mut self, other: &BitWriter) {
-        let whole = other.bit_pos / 8;
-        if self.bit_pos.is_multiple_of(8) {
-            self.bytes.extend_from_slice(&other.bytes[..whole]);
-            self.bit_pos += whole * 8;
-        } else {
-            for chunk in other.bytes[..whole].chunks(7) {
-                let value = chunk
-                    .iter()
-                    .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
-                super::super::fast::write_msb_bits(
-                    &mut self.bytes,
-                    &mut self.bit_pos,
-                    value,
-                    chunk.len() * 8,
-                );
-            }
-        }
-        let tail = other.bit_pos % 8;
-        if tail != 0 {
-            self.write_bits(u32::from(other.bytes[whole] >> (8 - tail)), tail as u8);
-        }
-    }
-
-    /// Takes the bytes no later bit can change, leaving a partial last byte.
-    fn take_whole_bytes(&mut self) -> Vec<u8> {
-        let whole = self.bit_pos / 8;
-        let rest = self.bytes.split_off(whole);
-        self.bit_pos -= whole * 8;
-        std::mem::replace(&mut self.bytes, rest)
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.bytes
-    }
+    CodeTable::from_lengths(lengths, &Allowance::default(), validate_huffman_counts)
 }
 
 #[cfg(test)]

@@ -1,5 +1,10 @@
 #![cfg(feature = "write")]
 
+use crate::data;
+use crate::sinks;
+use data::noise;
+use sinks::CollectByName;
+
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
@@ -25,18 +30,6 @@ fn cases() -> impl Iterator<Item = (ArchiveVersion, bool)> {
 type Members = BTreeMap<Vec<u8>, Vec<u8>>;
 type Outputs = Arc<Mutex<Members>>;
 
-fn noise(seed: u32, len: usize) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(2654435761) | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
-}
-
 fn build_set(version: ArchiveVersion, stored: bool) -> (Members, Vec<Vec<u8>>) {
     let mut builder = Builder::new(version)
         .store(stored)
@@ -61,24 +54,6 @@ fn build_set(version: ArchiveVersion, stored: bool) -> (Members, Vec<Vec<u8>>) {
     (expected, volumes)
 }
 
-struct Collect(Outputs, Vec<u8>);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap()
-            .entry(self.1.clone())
-            .or_default()
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn recording<'a>(
     pulled: &'a mut Vec<usize>,
     mut next: impl FnMut(usize) -> Option<rars::Result<Archive>> + Send + 'a,
@@ -99,7 +74,7 @@ fn collector() -> (
     let sink = outputs.clone();
     (outputs, move |meta| {
         sink.lock().unwrap().insert(meta.name.clone(), Vec::new());
-        Ok(Box::new(Collect(sink.clone(), meta.name.clone())) as Box<dyn Write>)
+        Ok(Box::new(CollectByName(sink.clone(), meta.name.clone())) as Box<dyn Write>)
     })
 }
 
@@ -471,6 +446,34 @@ fn a_missing_volume_is_reported_the_same_inside_and_between_members() {
 }
 
 #[test]
+fn a_later_volume_whose_headers_cannot_be_read_is_named() {
+    for version in VERSIONS {
+        let (_, volumes) = build_set(version, true);
+        let mut damages = vec![volumes[2][..10].to_vec()];
+        // Past the marker, in the first header's checksum, where 1.3 records none.
+        if version != ArchiveVersion::Rar13 {
+            let mut flipped = volumes[2].clone();
+            flipped[8] ^= 0xff;
+            damages.push(flipped);
+        }
+        for damaged in damages {
+            let unreadable = ArchiveReader::read_owned(damaged.clone()).unwrap_err();
+            let first = ArchiveReader::read_owned(volumes[0].clone()).unwrap();
+            let later = volumes[1..].iter().enumerate().map(|(index, volume)| {
+                ArchiveReader::read_owned(if index == 1 { &damaged } else { volume }.clone())
+            });
+            let (_, open) = collector();
+            let error = first
+                .extract_with_volumes(later, ArchiveReadOptions::new(), open)
+                .unwrap_err();
+            assert_eq!(error.volume_index(), Some(2), "{version:?}: {error}");
+            assert_eq!(error.root_cause(), unreadable.root_cause(), "{version:?}");
+            assert!(error.to_string().starts_with("in volume 3: "), "{error}");
+        }
+    }
+}
+
+#[test]
 #[cfg(feature = "encryption")]
 fn rar3_volumes_rars_writes_record_their_numbers() {
     // Each volume's number, after checking its end block's data CRC covers
@@ -527,4 +530,152 @@ fn rar3_volumes_rars_writes_record_their_numbers() {
         .write_to(&mut single, &rars::WriterResources::default(), None)
         .unwrap();
     assert_eq!(numbers(&[single], None), [None]);
+}
+
+#[test]
+fn completion_releases_prefetched_volumes_after_the_split_member() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let data = noise(7, 30_000);
+        let mut builder = Builder::new(version)
+            .store(true)
+            .volume_size(Some(VOLUME_SIZE));
+        builder
+            .add_bytes(b"split".to_vec(), data.clone(), None, None)
+            .unwrap();
+        let bytes = builder.build_volumes(None).unwrap();
+        let last = bytes.len() - 1;
+        assert!(last >= 2);
+        let (archives, retired): (Vec<_>, Vec<_>) = bytes
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let (mut archive, retired) = retirable(bytes);
+                if index != last {
+                    // Stdin volumes carry the unpacked size only in the final header.
+                    match &mut archive {
+                        Archive::Rar15To40(volume) => {
+                            for block in &mut volume.blocks {
+                                if let rars::rar15_40::Block::File(file) = block {
+                                    file.block.flags |= 0x0100;
+                                    file.unp_size = u64::MAX;
+                                    assert_eq!(file.known_unp_size(), None);
+                                }
+                            }
+                        }
+                        Archive::Rar50Plus(volume) => {
+                            for block in &mut volume.blocks {
+                                if let rars::rar50::Block::File(file) = block {
+                                    file.file_flags |= 0x0008;
+                                    assert_eq!(file.known_unpacked_size(), None);
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                (archive, retired)
+            })
+            .unzip();
+        let completed = Mutex::new(Vec::new());
+        let (outputs, open) = collector();
+        archives[0]
+            .extract_with_volumes_and_completion(
+                archives[1..].iter().map(|archive| {
+                    assert!(completed.lock().unwrap().is_empty());
+                    Ok(archive.clone())
+                }),
+                ArchiveReadOptions::new().with_max_total_output_bytes(data.len() as u64),
+                open,
+                |index| {
+                    retired[index].store(true, Ordering::SeqCst);
+                    completed.lock().unwrap().push(index);
+                },
+            )
+            .unwrap();
+        assert_eq!(outputs.lock().unwrap()[b"split".as_slice()], data);
+        assert_eq!(
+            completed.into_inner().unwrap(),
+            (0..archives.len()).collect::<Vec<_>>()
+        );
+    }
+}
+
+fn stored_split_on_disk(
+    version: ArchiveVersion,
+    root: &std::path::Path,
+) -> (Vec<u8>, Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let data = noise(66, (14 << 20) + 4321);
+    let mut builder = Builder::new(version)
+        .store(true)
+        .volume_size(Some((3 << 20) + 777));
+    builder
+        .add_bytes(b"stored".to_vec(), data.clone(), None, None)
+        .unwrap();
+    let volumes = builder.build_volumes(None).unwrap();
+    assert!(volumes.len() > 3, "{version:?}: need several volumes");
+    let write = |name: &str, volumes: &[Vec<u8>]| -> Vec<std::path::PathBuf> {
+        volumes
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let path = root.join(format!("{name}.{index:02}"));
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect()
+    };
+    let intact = write("intact", &volumes);
+    let mut corrupt = volumes.clone();
+    let middle = &mut corrupt[volumes.len() / 2];
+    let probe = &data[7 << 20..(7 << 20) + 64];
+    let start = middle
+        .windows(probe.len())
+        .position(|window| window == probe)
+        .expect("the middle volume holds the member's middle");
+    middle[start + 10] ^= 0x40;
+    (data, intact, write("corrupt", &corrupt))
+}
+
+fn extract_paths(paths: &[std::path::PathBuf], threads: usize) -> (Members, Option<String>) {
+    let volumes: Vec<Archive> = paths
+        .iter()
+        .map(|path| ArchiveReader::read_path(path).unwrap())
+        .collect();
+    let outputs: Outputs = Arc::default();
+    let result = volumes[0].extract_with_volumes_and_completion(
+        volumes[1..].iter().cloned().map(Ok),
+        ArchiveReadOptions::default().with_threads(threads),
+        |meta| Ok(Box::new(CollectByName(outputs.clone(), meta.name.clone())) as Box<dyn Write>),
+        |_| {},
+    );
+    let members = std::mem::take(&mut *outputs.lock().unwrap());
+    (members, result.err().map(|error| error.to_string()))
+}
+
+#[test]
+fn stored_split_members_on_disk_give_one_output_and_verdict_at_any_thread_count() {
+    for version in [ArchiveVersion::Rar29, ArchiveVersion::Rar50] {
+        let root = crate::scratch::case(&format!("stored-split-threads-{version:?}"));
+        let (data, intact, corrupt) = stored_split_on_disk(version, &root);
+        let mut verdicts = Vec::new();
+        for threads in [1, 2, 8] {
+            let (members, error) = extract_paths(&intact, threads);
+            assert_eq!(error, None, "{version:?} threads {threads}");
+            assert!(
+                members[&b"stored".to_vec()] == data,
+                "{version:?} threads {threads}"
+            );
+            let (members, error) = extract_paths(&corrupt, threads);
+            let error = error.unwrap_or_else(|| panic!("{version:?} threads {threads}: no error"));
+            assert!(
+                error.contains("checksum mismatch"),
+                "{version:?} threads {threads}: {error}"
+            );
+            verdicts.push((members, error));
+        }
+        assert!(
+            verdicts.windows(2).all(|pair| pair[0] == pair[1]),
+            "{version:?}: outputs or verdicts differ across thread counts"
+        );
+    }
 }

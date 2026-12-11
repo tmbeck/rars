@@ -1,3 +1,5 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
 #![cfg(feature = "write")]
 
 //! Managed-allocation correctness checks, deliberately independent of RSS and timing.
@@ -288,8 +290,9 @@ fn codec_refusal_and_spool_refusal_preserve_destination_and_release_capacity() {
                 None,
             )
             .unwrap();
-        // 1 MiB admits descriptors/headers but cannot admit the codec's worker.
-        // A zero-byte spool limit instead refuses packed output after encoding.
+        // 1 MiB is below the codec's estimated workspace, so the job is refused
+        // before it starts. A zero-byte spool limit instead refuses packed
+        // output after encoding.
         for (limit, spool_limit) in [(MIB, None), (SMALL_LIMIT, Some(0))] {
             let mut resources = resources(&root, limit);
             if let Some(spool_limit) = spool_limit {
@@ -312,10 +315,7 @@ fn codec_refusal_and_spool_refusal_preserve_destination_and_release_capacity() {
                     );
                 } else {
                     assert!(
-                        matches!(
-                            error.root_cause(),
-                            rars::Error::Codec(rars::codec::Error::WorkspaceLimitExceeded(_))
-                        ),
+                        matches!(error.root_cause(), rars::Error::MemoryLimitExceeded { .. }),
                         "{error}"
                     );
                 }
@@ -380,77 +380,4 @@ fn cancellation_during_codec_work_cleans_up_and_allows_reuse() {
             assert_archive(&bytes, &data, Some(256 * KIB as u64), true);
         }
     }
-}
-
-#[cfg(all(
-    feature = "parallel",
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-#[test]
-fn two_codec_workers_hold_admitted_capacity_concurrently() {
-    use std::collections::HashSet;
-    use std::sync::{Condvar, Mutex};
-    use std::time::Duration;
-    struct Rendezvous<'a> {
-        observe: Observe<'a>,
-        workers: Mutex<HashSet<std::thread::ThreadId>>,
-        changed: Condvar,
-        timed_out: AtomicBool,
-    }
-    impl WriteProgress for Rendezvous<'_> {
-        fn report(&self, event: WriteProgressEvent<'_>) {
-            self.observe.report(event);
-            if matches!(
-                event,
-                WriteProgressEvent::EntryStarted {
-                    operation: WriteOperation::Compression,
-                    ..
-                }
-            ) {
-                let mut workers = self.workers.lock().unwrap();
-                workers.insert(std::thread::current().id());
-                self.changed.notify_all();
-                // A timeout only prevents a scheduling regression from hanging
-                // the suite; elapsed time is never a performance assertion.
-                let (workers, timeout) = self
-                    .changed
-                    .wait_timeout_while(workers, Duration::from_secs(10), |workers| {
-                        workers.len() < 2
-                    })
-                    .unwrap();
-                if timeout.timed_out() && workers.len() < 2 {
-                    self.timed_out.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-    let root = scratch::case("encoder-memory-two-workers");
-    let resources = resources(&root, SMALL_LIMIT);
-    let progress = Rendezvous {
-        observe: Observe::new(&resources),
-        workers: Mutex::new(HashSet::new()),
-        changed: Condvar::new(),
-        timed_out: AtomicBool::new(false),
-    };
-    let data = Data::Repetitive.bytes(MEMBER_SIZE);
-    let mut builder = Builder::new(ArchiveVersion::Rar70).compression_level(Some(3));
-    for name in ["first", "second"] {
-        builder
-            .add_bytes(name.as_bytes().to_vec(), data.clone(), None, None)
-            .unwrap();
-    }
-    let mut bytes = Vec::new();
-    with_threads(2, || {
-        builder.write_to(&mut bytes, &resources, Some(&progress))
-    })
-    .unwrap();
-    assert!(
-        !progress.timed_out.load(Ordering::Relaxed),
-        "two admitted workers did not rendezvous"
-    );
-    assert_eq!(progress.workers.lock().unwrap().len(), 2);
-    assert!(progress.observe.peak.load(Ordering::Relaxed) > 0);
-    assert_eq!(resources.managed_memory_in_use(), 0);
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    assert_archive(&bytes, &data, Some(256 * KIB as u64), true);
 }

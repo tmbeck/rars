@@ -1,12 +1,16 @@
 #![cfg(feature = "write")]
 
 #[cfg(feature = "encryption")]
+use crate::data;
+use crate::sinks;
+#[cfg(feature = "encryption")]
 use rars::rar15_40::write_compressed_volumes;
 use rars::rar15_40::{
     write_compressed_volumes_to, CollectedVolumes, FileEntry, VolumeOutput, VolumeSink,
     WriterOptions,
 };
 use rars::{ArchiveVersion, FeatureSet};
+use sinks::SyncCapture;
 
 fn data() -> Vec<u8> {
     let mut state = 0x1234_5678u32;
@@ -24,15 +28,7 @@ fn data() -> Vec<u8> {
 
 #[cfg(feature = "encryption")]
 fn noise() -> Vec<u8> {
-    let mut state = 0x9e37_79b9u32;
-    (0..9_000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect()
+    data::xorshift(9_000, 0x9e37_79b9)
 }
 
 fn entry<'a>(data: &'a [u8], password: Option<&'a [u8]>) -> FileEntry<'a> {
@@ -60,7 +56,7 @@ fn features(solid: bool, header_encryption: bool) -> FeatureSet {
 ///
 /// Every set carries a producer record naming the library version, so a version
 /// bump changes these. The release hook regenerates them with the RAR 5
-/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_compressed_volumes`.
+/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_compressed_volumes::`.
 #[test]
 #[cfg(feature = "encryption")]
 fn compressed_volumes_match_the_collecting_writer_byte_for_byte() {
@@ -110,7 +106,7 @@ fn compressed_volumes_match_the_collecting_writer_byte_for_byte() {
     let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "missing golden fixture {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_compressed_volumes",
+             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_compressed_volumes::",
             path.display()
         )
     });
@@ -118,7 +114,7 @@ fn compressed_volumes_match_the_collecting_writer_byte_for_byte() {
         assert_eq!(
             produced, expected,
             "if this change is intentional, regenerate with \
-             RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_compressed_volumes"
+             RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_compressed_volumes::"
         );
     }
     assert_eq!(expected.lines().count(), produced.lines().count());
@@ -180,19 +176,7 @@ fn extract(volumes: &[Vec<u8>], password: &[u8]) -> Vec<u8> {
     rars::rar15_40::extract_volumes_to(
         &archives,
         rars::ArchiveReadOptions::with_optional_password(Some(password)),
-        |_| {
-            struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Shared {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            Ok(Box::new(Shared(out.clone())))
-        },
+        |_| Ok(Box::new(SyncCapture(out.clone()))),
     )
     .unwrap();
     std::sync::Arc::try_unwrap(out)

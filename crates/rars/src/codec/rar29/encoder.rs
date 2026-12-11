@@ -2,10 +2,14 @@
 use super::super::ppmd::{PpmdEncoder, PpmdModel};
 use super::super::{
     filters::{self, FilterOp},
-    huffman, match_finder,
+    huffman, lz_slots, match_finder,
 };
 use super::standard_filters::rgb_predict;
 use super::*;
+use crate::codec::bit_writer::BitWriter;
+use crate::codec::byte_stats::{byte_counts, counts_entropy};
+use crate::codec::huffman::{level_tokens_against, CodeTable, LevelToken, LevelTokens};
+use crate::codec::lazy_parse::{self, MatchCandidate};
 use std::io::Read;
 use std::ops::ControlFlow;
 
@@ -66,7 +70,7 @@ const PPMD_TOKEN_EMA_WEIGHT: f64 = 1.0 / 8.0;
 // after it are predicted from the token's own bytes and pay for the broken
 // context. That cost lands on the literals' ledger, not the token's, so the
 // token is charged a flat estimate of it here. 16 took matches that cost more
-// than the literals: 64 packs 4 MiB of Rust source 4% smaller.
+// than the literals.
 const PPMD_CONTEXT_BREAK_BITS: f64 = 64.0;
 // After a match is priced out, nearby positions almost always price out the
 // same way, so the search sleeps a few bytes rather than re-walking the hash
@@ -124,11 +128,7 @@ fn walks_few(options: EncodeOptions) -> bool {
 /// delta, audio or RGB filter has turned into differences are small numbers,
 /// and on noisy ones nearly every four bytes recur within a few hundred
 /// positions. Level 3's 64 newest positions sharing four bytes then match six
-/// or seven, and the copies that run on are further down. On 4 MiB of noisy
-/// 24-bit pixels through the delta filter, level 3 keyed on four took 6-7
-/// byte matches for 270,834 tokens and 8 or more for 105,776; keyed on six,
-/// 49,731 and 274,598, and it packed 930,117 bytes rather than 963,053, where
-/// level 2 packs 944,113.
+/// or seven, and the copies that run on are further down.
 fn keys_long(options: EncodeOptions, span: usize, differences: bool) -> bool {
     let walk_reaches = walks_few(options)
         || (differences && options.max_match_candidates > 0 && options.optimal_parse_passes == 0);
@@ -690,8 +690,7 @@ fn encode_ppmd_block(
 /// build a new one from the order and dictionary size that follow. Clearing it
 /// leaves the reader's model where it is, which is how a solid chain gets a
 /// model that has already read every member before this one. WinRAR does this
-/// on 67 of the 68 PPMd blocks in a solid archive of 70 small files, and the
-/// difference is most of why that archive is 18% smaller than ours was.
+/// on 67 of the 68 PPMd blocks in a solid archive of 70 small files.
 ///
 /// The model comes back out so the next block can continue it in turn.
 fn encode_ppmd_block_with_model(
@@ -759,16 +758,25 @@ fn encode_ppmd_block_with_model(
 /// How much of a member [`encode_ppmd_either_way`] codes both ways to choose.
 const PPMD_EITHER_WAY_SAMPLE: usize = 1 << 20;
 
+/// How many codings of a `len` byte member [`encode_ppmd_either_way`] holds
+/// at once: the escaped one while it codes the literals when it codes the
+/// whole member both ways, and otherwise one at a time.
+pub(crate) fn ppmd_either_way_codings(len: usize) -> u64 {
+    match len <= PPMD_EITHER_WAY_SAMPLE.saturating_mul(2) {
+        true => 2,
+        false => 1,
+    }
+}
+
 /// Codes a PPMd block with LZ escapes or as plain literals, from the same
 /// model, whichever codes the member's start smaller, escapes on a tie.
 ///
 /// An escape prices itself against costs measured off the stream it shapes,
-/// so on text that rarely repeats it can lose to literals: a 4.3 MB source
-/// tar at order 25 packs 1.8% smaller without them. Coding the whole member
-/// twice to find out costs half as much again on text where escapes win, so
-/// past twice the sample only the sample is coded both ways, from copies of
-/// the model, and the member is coded once the way it chose. The model comes
-/// back from that coding, since that is what its reader holds.
+/// so on text that rarely repeats it can lose to literals. Coding the whole
+/// member twice to find out costs half as much again on text where escapes
+/// win, so past twice the sample only the sample is coded both ways, from
+/// copies of the model, and the member is coded once the way it chose. The
+/// model comes back from that coding, since that is what its reader holds.
 fn encode_ppmd_either_way(
     input: &[u8],
     max_match_distance: usize,
@@ -920,7 +928,7 @@ pub struct EncodeOptions {
     /// four-byte chains cannot offer. A greedy parse ignores it.
     ///
     /// A parse whose chains key on six bytes (at most
-    /// [`LONG_KEY_MAX_CANDIDATES`] candidates) keeps near matches whatever
+    /// `LONG_KEY_MAX_CANDIDATES` candidates) keeps near matches whatever
     /// this says, since they are where its short matches come from.
     pub near_matches: bool,
     /// In a block that looks random, how many positions in a row may offer no
@@ -930,7 +938,7 @@ pub struct EncodeOptions {
     /// Already-compressed data offers a match now and then and nothing in
     /// between, so a parse that looks everywhere walks a chain of collisions
     /// at every byte for nothing. A long repeat is still found a few bytes in.
-    /// See [`SKIP_RANDOM_ABOVE_BITS`] for which blocks look random.
+    /// See `SKIP_RANDOM_ABOVE_BITS` for which blocks look random.
     pub skip_literal_runs: Option<usize>,
 }
 
@@ -1009,9 +1017,8 @@ impl Default for EncodeOptions {
 
 /// Which engine a member of a solid chain is coded with.
 ///
-/// A chain used to be LZ and nothing else. Both engines keep state that carries
-/// from member to member, so this is a per-member choice inside one chain
-/// rather than a property of the archive.
+/// Both engines keep state that carries from member to member, so this is a
+/// per-member choice inside one chain rather than a property of the archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainEngine {
     Lz,
@@ -1055,6 +1062,10 @@ pub struct Unpack29Encoder {
     /// The sizes a member that starts the chain's model tries, in order; the
     /// one that codes it smallest is the one the rest of the chain continues.
     ppmd_sizes: &'static [PpmdModelSize],
+    /// Whether a member that starts the model keeps only the smallest coding
+    /// while it tries the sizes, rather than its model too, and codes the
+    /// winner again for its model if a later size was tried after it.
+    ppmd_trial_one_model: bool,
 }
 
 impl Default for Unpack29Encoder {
@@ -1075,6 +1086,7 @@ impl Unpack29Encoder {
             levels: [0; TABLE_COUNT],
             ppmd: None,
             ppmd_sizes: &[PpmdModelSize::DEFAULT],
+            ppmd_trial_one_model: false,
         }
     }
 
@@ -1087,6 +1099,14 @@ impl Unpack29Encoder {
             self.ppmd_sizes = sizes;
         }
         self
+    }
+
+    /// Has a member that starts the model hold one model at a time while it
+    /// tries the sizes, at the cost of coding the winner twice when it is not
+    /// the last size tried. The packed bytes and the model are the same
+    /// either way.
+    pub(crate) fn set_ppmd_trial_one_model(&mut self, one_model: bool) {
+        self.ppmd_trial_one_model = one_model;
     }
 
     pub fn encode_member(&mut self, input: &[u8]) -> Result<Vec<u8>> {
@@ -1270,19 +1290,29 @@ impl Unpack29Encoder {
             let (packed, model) = code(Some(model), *size, progress)?;
             return Ok((packed, (model, *size)));
         }
-        let mut best: Option<(Vec<u8>, (PpmdModel, PpmdModelSize))> = None;
+        let mut best: Option<(Vec<u8>, PpmdModelSize, Option<PpmdModel>)> = None;
         for (index, &size) in self.ppmd_sizes.iter().enumerate() {
             let mut report =
                 |position: usize| progress(if index == 0 { position } else { input.len() });
+            if self.ppmd_trial_one_model {
+                if let Some((_, _, model)) = &mut best {
+                    *model = None;
+                }
+            }
             let (packed, model) = code(None, size, &mut report)?;
             if best
                 .as_ref()
-                .is_none_or(|(best, _)| packed.len() < best.len())
+                .is_none_or(|(best, _, _)| packed.len() < best.len())
             {
-                best = Some((packed, (model, size)));
+                best = Some((packed, size, Some(model)));
             }
         }
-        Ok(best.expect("a chain always has a PPMd size to try"))
+        let (packed, size, model) = best.expect("a chain always has a PPMd size to try");
+        let model = match model {
+            Some(model) => model,
+            None => code(None, size, &mut |_| progress(input.len()))?.1,
+        };
+        Ok((packed, (model, size)))
     }
 
     /// Whether the chain holds a PPMd model a member would continue.
@@ -1364,12 +1394,31 @@ impl Unpack29Encoder {
     }
 
     fn remember(&mut self, input: &[u8]) {
-        self.history.extend_from_slice(input);
-        let keep_from = self.history.len().saturating_sub(MAX_HISTORY);
-        if keep_from != 0 {
-            self.history.drain(..keep_from);
-        }
+        keep_history(&mut self.history, input, self.options.max_match_distance);
     }
+
+    /// Takes `history` as the chain's, trimmed to the reach a member can
+    /// match back and to no more room than that.
+    fn keep(&mut self, mut history: Vec<u8>) {
+        let reach = self.options.max_match_distance;
+        history.drain(..history.len().saturating_sub(reach));
+        history.shrink_to(reach);
+        self.history = history;
+    }
+}
+
+/// Appends `bytes` to `history`, keeping its last `reach` bytes in a buffer
+/// that never grows past `reach`: [`chain_member_workspace`] charges a chain's
+/// history at that size.
+fn keep_history(history: &mut Vec<u8>, bytes: &[u8], reach: usize) {
+    let bytes = &bytes[bytes.len().saturating_sub(reach)..];
+    history.drain(..(history.len() + bytes.len()).saturating_sub(reach));
+    let needed = history.len() + bytes.len();
+    if needed > history.capacity() {
+        let room = needed.max(history.capacity().saturating_mul(2)).min(reach);
+        history.reserve_exact(room - history.len());
+    }
+    history.extend_from_slice(bytes);
 }
 
 fn encode_member(input: &[u8], history: &[u8]) -> Result<Vec<u8>> {
@@ -1552,9 +1601,7 @@ impl Unpack29Encoder {
         )?;
         if flow.is_continue() {
             // Every parse reads one reach of history, which the window still holds.
-            let mut history = segments.window;
-            history.drain(..history.len().saturating_sub(reach));
-            self.history = history;
+            self.keep(segments.window);
             self.levels = levels;
         }
         Ok(flow)
@@ -1590,11 +1637,11 @@ impl Unpack29Encoder {
             filter,
             model,
             size,
-            Some(&mut history),
+            Some((&mut history, self.options.max_match_distance)),
             progress,
             out,
         )?;
-        self.history = history;
+        self.keep(history);
         if let Some(model) = model {
             self.ppmd = Some((model, size));
         }
@@ -1602,7 +1649,8 @@ impl Unpack29Encoder {
     }
 }
 
-/// `history`, when given, is left holding the last [`MAX_HISTORY`] bytes read after it.
+/// `history`, when given with a reach, is left holding that many of the last
+/// bytes read after it.
 ///
 /// `filter` is applied a record at a time as the bytes each covers are read,
 /// and each record is declared as the coder reaches it.
@@ -1614,7 +1662,7 @@ fn encode_ppmd_streamed(
     filter: Option<crate::FilterSpec>,
     model: Option<PpmdModel>,
     size: PpmdModelSize,
-    mut history: Option<&mut Vec<u8>>,
+    mut history: Option<(&mut Vec<u8>, usize)>,
     progress: &mut dyn FnMut(usize) -> bool,
     out: PackedOut<'_>,
 ) -> Result<(ControlFlow<()>, Option<PpmdModel>)> {
@@ -1663,9 +1711,8 @@ fn encode_ppmd_streamed(
         if let Some(filters) = &mut filters {
             filters.apply(&mut window, origin)?;
         }
-        if let Some(history) = history.as_deref_mut() {
-            history.extend_from_slice(&window[have..]);
-            history.drain(..history.len().saturating_sub(MAX_HISTORY));
+        if let Some((history, reach)) = history.as_mut() {
+            keep_history(history, &window[have..], *reach);
         }
         let mut declare = |encoder: &mut PpmdEncoder, at: usize, len: usize| match &mut filters {
             Some(filters) => filters.declare(encoder, origin + at, len),
@@ -1929,8 +1976,7 @@ fn for_each_block(
                 },
                 || code_blocks(blocks, &mut *levels),
             );
-            // What coded before a failure is still handed on, as it was when
-            // each piece was coded as soon as it parsed.
+            // What coded before a failure is still handed on.
             for (packed, &(piece_end, block_end)) in packed.iter().zip(&places) {
                 if out(packed, piece_end)?.is_break() {
                     return Ok(ControlFlow::Break(()));
@@ -2183,8 +2229,8 @@ fn code_block_with_table(
     };
 
     let level_lengths = level_code_lengths(&level_tokens);
-    let level_codes = canonical_codes(&level_lengths);
-    let main_codes = canonical_codes(&table_lengths[..MAIN_COUNT]);
+    let level_codes = canonical_codes(&level_lengths)?;
+    let main_codes = canonical_codes(&table_lengths[..MAIN_COUNT])?;
 
     let mut bits = BitWriter::default();
     bits.write_bit(false); // LZ block.
@@ -2195,20 +2241,22 @@ fn code_block_with_table(
     // Both passes replay the same tokens from the same initial match state.
     // Every emitted symbol was counted, and positive frequencies receive codes.
     for token in level_tokens {
-        let code = level_codes[token.symbol].expect("counted level Huffman code");
+        let code = level_codes
+            .get(token.symbol)
+            .expect("counted level Huffman code");
         bits.write_bits(code.code as u32, code.len);
         if token.extra_bits != 0 {
             bits.write_bits(token.extra_value as u32, token.extra_bits);
         }
     }
-    let offset_codes = canonical_codes(&table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT]);
+    let offset_codes = canonical_codes(&table_lengths[MAIN_COUNT..MAIN_COUNT + OFFSET_COUNT])?;
     let low_offset_codes = canonical_codes(
         &table_lengths[MAIN_COUNT + OFFSET_COUNT..MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT],
-    );
+    )?;
     let length_codes =
-        canonical_codes(&table_lengths[MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT..]);
+        canonical_codes(&table_lengths[MAIN_COUNT + OFFSET_COUNT + LOW_OFFSET_COUNT..])?;
     for filter in initial_filters {
-        let code = main_codes[257].expect("counted VM filter Huffman code");
+        let code = main_codes.get(257).expect("counted VM filter Huffman code");
         bits.write_bits(code.code as u32, code.len);
         for &byte in filter {
             bits.write_bits(u32::from(byte), 8);
@@ -2218,15 +2266,18 @@ fn code_block_with_table(
     for &token in tokens {
         match token {
             EncodeToken::Literal(byte) => {
-                let code = main_codes[byte as usize].expect("counted literal Huffman code");
+                let code = main_codes
+                    .get(byte as usize)
+                    .expect("counted literal Huffman code");
                 bits.write_bits(code.code as u32, code.len);
             }
             EncodeToken::Match { length, offset } => {
                 let (length, offset) = (length as usize, offset as usize);
                 match match_state.encode_match(length, offset)? {
                     EncodedMatch::LastLengthRepeat => {
-                        let code =
-                            main_codes[258].expect("counted last-length repeat Huffman code");
+                        let code = main_codes
+                            .get(258)
+                            .expect("counted last-length repeat Huffman code");
                         bits.write_bits(code.code as u32, code.len);
                     }
                     EncodedMatch::RepeatOffset {
@@ -2234,19 +2285,22 @@ fn code_block_with_table(
                         length_slot,
                         length_extra,
                     } => {
-                        let code =
-                            main_codes[259 + index].expect("counted repeat-offset Huffman code");
+                        let code = main_codes
+                            .get(259 + index)
+                            .expect("counted repeat-offset Huffman code");
                         bits.write_bits(code.code as u32, code.len);
-                        let length_code =
-                            length_codes[length_slot].expect("counted repeat length Huffman code");
+                        let length_code = length_codes
+                            .get(length_slot)
+                            .expect("counted repeat length Huffman code");
                         bits.write_bits(length_code.code as u32, length_code.len);
                         if LENGTH_BITS[length_slot] != 0 {
                             bits.write_bits(length_extra as u32, LENGTH_BITS[length_slot]);
                         }
                     }
                     EncodedMatch::Short { slot, extra } => {
-                        let code =
-                            main_codes[263 + slot].expect("counted short match Huffman code");
+                        let code = main_codes
+                            .get(263 + slot)
+                            .expect("counted short match Huffman code");
                         bits.write_bits(code.code as u32, code.len);
                         bits.write_bits(extra as u32, SHORT_BITS[slot]);
                     }
@@ -2256,21 +2310,24 @@ fn code_block_with_table(
                         offset_slot,
                         offset_extra,
                     } => {
-                        let code =
-                            main_codes[271 + length_slot].expect("counted match Huffman code");
+                        let code = main_codes
+                            .get(271 + length_slot)
+                            .expect("counted match Huffman code");
                         bits.write_bits(code.code as u32, code.len);
                         if LENGTH_BITS[length_slot] != 0 {
                             bits.write_bits(length_extra as u32, LENGTH_BITS[length_slot]);
                         }
-                        let offset =
-                            offset_codes[offset_slot].expect("counted offset Huffman code");
+                        let offset = offset_codes
+                            .get(offset_slot)
+                            .expect("counted offset Huffman code");
                         bits.write_bits(offset.code as u32, offset.len);
                         if offset_slot > 9 {
                             let offset_bits = OFFSET_BITS[offset_slot];
                             if offset_bits > 4 {
                                 bits.write_bits((offset_extra >> 4) as u32, offset_bits - 4);
                             }
-                            let low_offset = low_offset_codes[offset_extra & 0x0f]
+                            let low_offset = low_offset_codes
+                                .get(offset_extra & 0x0f)
                                 .expect("counted low-offset Huffman code");
                             bits.write_bits(low_offset.code as u32, low_offset.len);
                         } else if OFFSET_BITS[offset_slot] != 0 {
@@ -2282,7 +2339,9 @@ fn code_block_with_table(
             }
         }
     }
-    let end = main_codes[256].expect("counted end-of-block Huffman code");
+    let end = main_codes
+        .get(256)
+        .expect("counted end-of-block Huffman code");
     bits.write_bits(end.code as u32, end.len);
     // The end-of-block symbol on its own does not end the member: the next bit
     // says whether another table follows. A block in the middle of a member
@@ -2449,12 +2508,14 @@ fn encode_vm_filter_record_inner(
     }
 
     let mut body = BitWriter::default();
-    body.write_encoded_u32(program_selector);
-    body.write_encoded_u32(
+    write_encoded_u32(&mut body, program_selector);
+    write_encoded_u32(
+        &mut body,
         u32::try_from(record.block_start)
             .map_err(|_| Error::InvalidData("RAR 2.9 VM block start overflows"))?,
     );
-    body.write_encoded_u32(
+    write_encoded_u32(
+        &mut body,
         u32::try_from(record.block_size)
             .map_err(|_| Error::InvalidData("RAR 2.9 VM block size overflows"))?,
     );
@@ -2471,12 +2532,13 @@ fn encode_vm_filter_record_inner(
         body.write_bits(mask, 7);
         for index in 0..7 {
             if let Some((_, value)) = record.init_regs.iter().find(|(reg, _)| *reg == index) {
-                body.write_encoded_u32(*value);
+                write_encoded_u32(&mut body, *value);
             }
         }
     }
     if include_code {
-        body.write_encoded_u32(
+        write_encoded_u32(
+            &mut body,
             u32::try_from(record.code.len())
                 .map_err(|_| Error::InvalidData("RAR 2.9 VM code size overflows"))?,
         );
@@ -2485,7 +2547,8 @@ fn encode_vm_filter_record_inner(
         }
     }
     if !record.global_data.is_empty() {
-        body.write_encoded_u32(
+        write_encoded_u32(
+            &mut body,
             u32::try_from(record.global_data.len())
                 .map_err(|_| Error::InvalidData("RAR 2.9 VM global data size overflows"))?,
         );
@@ -2768,7 +2831,11 @@ fn parse_member(
     let start = combined.len() - input.len();
     let reach = options.max_match_distance.min(MAX_HISTORY);
     let long = keys_long(options, input.len() + start.min(reach), false);
-    let mut finder = ChainFinder::for_reach(reach, reach, long);
+    // Links for what is there to insert, never more than the reach: a short
+    // input then never pays for clearing a reach's worth. Neither window wraps
+    // over an input that fits, so the candidates are the same.
+    let window = combined.len().clamp(1, reach.max(1));
+    let mut finder = ChainFinder::for_reach(window, reach, long);
     for history_pos in 0..start {
         finder.insert(&combined, history_pos);
     }
@@ -2825,8 +2892,7 @@ impl<'a> LzParser<'a> {
         let batch_bytes = Self::batch_bytes(block_size);
         // Reach plus a batch, so filling a batch only overwrites links nothing
         // in it can reach, and no more than the data, which then overwrites
-        // none. A batch is megabytes at any thread count: clearing links for
-        // one was most of the time spent on a member of a few kilobytes.
+        // none. A batch is megabytes at any thread count.
         let window = reach.saturating_add(batch_bytes).min(data.len());
         let mut finder = ChainFinder::for_reach(window, reach, long);
         for history_pos in 0..start {
@@ -2920,6 +2986,13 @@ fn parse_ranges(
 /// The shortest-path parse's own workspace is not included; a caller that
 /// asks for it charges [`OPTIMAL_PARSE_WORKSPACE`] per block parsing at once.
 pub(crate) fn member_encode_workspace(len: usize, options: EncodeOptions) -> u64 {
+    let earlier = len as u64;
+    side_encode_workspace(len, options).saturating_add(earlier.saturating_add(earlier / 8))
+}
+
+/// [`member_encode_workspace`] for an encode run beside the one that keeps
+/// the best so far, which holds no earlier encode's bytes.
+pub(crate) fn side_encode_workspace(len: usize, options: EncodeOptions) -> u64 {
     let options = options.constrained();
     let reach = options.max_match_distance.min(MAX_HISTORY);
     // A filtered member's blocks are never longer than a plain one's.
@@ -2945,7 +3018,100 @@ pub(crate) fn member_encode_workspace(len: usize, options: EncodeOptions) -> u64
     finder
         .saturating_add(tokens)
         .saturating_add(len)
-        .saturating_add(packed.saturating_mul(2))
+        .saturating_add(packed)
+}
+
+/// What [`Unpack29Encoder::encode_lz_streamed`] holds beside the chain's
+/// history, for a member longer than one block.
+///
+/// A segment's filters are chosen before its parser is built, and the parser
+/// is dropped before the next segment is read, so a chooser runs beside
+/// [`Self::window`] alone, never beside [`Self::coding`].
+pub(crate) struct StreamedLzWorkspace {
+    /// The most bytes one segment reads, and so hands its filter chooser:
+    /// four reaches, in whole parse batches.
+    pub(crate) segment: usize,
+    /// The window it reads segments into after the reach before them, which
+    /// doubles from one segment to two.
+    pub(crate) window: u64,
+    /// The match finder, and one parse batch's tokens and packed blocks.
+    ///
+    /// The shortest-path parse's own workspace is not included, as for
+    /// [`member_encode_workspace`].
+    pub(crate) coding: u64,
+}
+
+impl StreamedLzWorkspace {
+    pub(crate) fn new(options: EncodeOptions) -> Self {
+        let options = options.constrained();
+        let reach = options.max_match_distance.min(MAX_HISTORY);
+        let block = options
+            .block_size
+            .filter(|&size| size != 0)
+            .unwrap_or(reach)
+            .max(1);
+        let batch = LzParser::batch_bytes(block);
+        let segment = reach.saturating_mul(4).div_ceil(batch).max(1) * batch;
+        let finder = Rar29MatchFinder::bytes_for_reach(reach.saturating_add(batch), reach);
+        let token = std::mem::size_of::<EncodeToken>() as u64;
+        let per_byte = match options.split_blocks {
+            true => 2 * token + 2,
+            false => token + 1,
+        };
+        let batch = batch as u64;
+        let packed = batch.saturating_add(batch / 8);
+        Self {
+            segment,
+            window: segment.saturating_mul(2) as u64,
+            coding: finder
+                .saturating_add(batch.saturating_mul(per_byte))
+                .saturating_add(packed),
+        }
+    }
+}
+
+/// The most a streamed PPMd member holds beside its model and the chain's
+/// history: the window it reads a segment and the look-ahead into after the
+/// reach before them, which doubles from one read to two, and with `escapes`
+/// the escape search over it.
+pub(crate) fn streamed_ppmd_workspace(escapes: Option<usize>) -> u64 {
+    let reach = escapes.map_or(0, |distance| distance.min(MAX_HISTORY));
+    let lookahead = escapes.map_or(0, |_| PPMD_STREAM_LOOKAHEAD);
+    let read = reach
+        .saturating_mul(4)
+        .max(PPMD_STREAM_SEGMENT)
+        .saturating_add(lookahead);
+    let window = read.saturating_mul(2) as u64;
+    let search = escapes.map_or(0, ppmd_search_workspace);
+    window.saturating_add(search)
+}
+
+/// What coding a `len` byte member into a solid chain holds beyond what coding
+/// it on its own does, for an encoder with `options`.
+///
+/// The chain keeps one reach of history between members, which
+/// [`keep_history`] holds to that size. An LZ parse reads that reach and the
+/// member as one run of bytes, so it joins a copy of the two, as
+/// `with_history` and [`InMemory`]'s first segment do. With `searches`, the
+/// member is coded under each filter candidate in turn, and the best so far
+/// keeps its filtered bytes and packed form beside the next candidate's
+/// filtered bytes. A member coded as PPMd only, `lz` false, reads no history.
+pub(crate) fn chain_member_workspace(
+    len: usize,
+    options: EncodeOptions,
+    lz: bool,
+    searches: bool,
+) -> u64 {
+    let reach = options.constrained().max_match_distance as u64;
+    let len = len as u64;
+    let joined = if lz { reach.saturating_add(len) } else { 0 };
+    let candidates = if lz && searches {
+        let packed = len.saturating_add(len / 8);
+        len.saturating_mul(2).saturating_add(packed)
+    } else {
+        0
+    };
+    reach.saturating_add(joined).saturating_add(candidates)
 }
 
 /// One block's tokens, and where in the parsed bytes the block ends.
@@ -3002,11 +3168,8 @@ fn piece_table(
 /// says it pays, and that guess prices a literal at eight bits. Where the
 /// literals cost far less, as in sound or pixels a filter has turned into
 /// small differences, the short matches noise offers cost more than the
-/// literals they replace. On 1 MiB of noisy 8-bit sound through the audio
-/// filter, every level's matches made it larger than its literals alone:
-/// 547,768 bytes at level 1 and 601,969 at level 2, where literals code to
-/// 518,873. The more a level searched, the more of those matches it found,
-/// so level 2 came out larger than level 1.
+/// literals they replace. The more a level searches, the more of those
+/// matches it finds.
 ///
 /// Weighing the two takes a count of the block's bytes, which most parses
 /// take anyway to judge whether they look random, and a count of the
@@ -3077,8 +3240,7 @@ fn parse_block<C: Candidates>(
     // tokens it was cut with may no longer code from. That can cost a piece
     // more than its own parse saved, so the cut parse stays if it was smaller.
     //
-    // One pass a piece. Level 5's three took its time on 4 MiB of a binary
-    // from 1.13 to 1.33 times what it was before cutting, for 0.03-0.06%.
+    // One pass a piece.
     let mut cut_bits = 0usize;
     let mut parsed_bits = 0usize;
     let mut parsed = Vec::with_capacity(pieces.len());
@@ -3112,15 +3274,6 @@ fn parse_block<C: Candidates>(
         true => parsed,
         false => pieces,
     })
-}
-
-/// How many times each byte value occurs in `bytes`.
-fn byte_counts(bytes: &[u8]) -> [usize; 256] {
-    let mut counts = [0usize; 256];
-    for &byte in bytes {
-        counts[usize::from(byte)] += 1;
-    }
-    counts
 }
 
 /// The symbols a block of tokens codes, the end of block and filter records
@@ -3170,9 +3323,11 @@ impl SymbolCounts {
     }
 
     /// A block of bytes as literals alone, from their [`byte_counts`].
-    fn of_literals(bytes: &[usize; 256]) -> Self {
+    fn of_literals(bytes: &[u32; 256]) -> Self {
         let mut frequencies = [0usize; TABLE_COUNT];
-        frequencies[..256].copy_from_slice(bytes);
+        for (frequency, &count) in frequencies.iter_mut().zip(bytes) {
+            *frequency = count as usize;
+        }
         Self {
             frequencies,
             extra_bits: 0,
@@ -3303,7 +3458,11 @@ fn parse_range<C: Candidates>(
                 pending_match = cached_next;
                 continue;
             }
-            let MatchCandidate { length, offset, .. } = candidate;
+            let MatchCandidate {
+                length,
+                distance: offset,
+                ..
+            } = candidate;
             tokens.push(EncodeToken::Match {
                 length: length as u32,
                 offset: offset as u32,
@@ -3368,29 +3527,9 @@ fn lazy_match_decision<C: Candidates>(
     if !options.lazy_matching {
         return (false, None);
     }
-    let lookahead = options.lazy_lookahead.max(1);
-    let mut cached_next = None;
-    for offset in 1..=lookahead {
-        if pos + offset >= end {
-            break;
-        }
-        let next = best_match_before(input, pos + offset, end, pos, finder, options, state, near);
-        if offset == 1 {
-            cached_next = next;
-        }
-        let skipped_literal_score = offset as isize * 8;
-        if next.is_some_and(|next| next.score > current.score + skipped_literal_score) {
-            return (true, cached_next);
-        }
-    }
-    (false, None)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MatchCandidate {
-    length: usize,
-    offset: usize,
-    score: isize,
+    lazy_parse::defer(pos, end, options.lazy_lookahead, current, |at| {
+        best_match_before(input, at, end, pos, finder, options, state, near)
+    })
 }
 
 /// The running price of each token kind, measured off the range coder as the
@@ -3399,8 +3538,7 @@ struct MatchCandidate {
 /// coded through contexts where the escape byte is rare, and the copied bytes
 /// never enter the model. On text the model predicts a repeated span for a
 /// fraction of a bit per byte, so a minimum-length match can cost several
-/// times the literals it replaces. Emitting every legal match is what left
-/// PPMd members 30-45% behind rar 3.00 on log-shaped text.
+/// times the literals it replaces.
 ///
 /// The literal average answers "what does a byte cost as a literal right
 /// now", which is the opportunity cost of a match, so it moves slowly. The
@@ -3483,12 +3621,12 @@ type Declare<'a> = &'a mut dyn FnMut(&mut PpmdEncoder, usize, usize) -> Result<(
 ///
 /// A record is coded behind the escape symbol, as an LZ match is, so it can be
 /// declared anywhere in the stream, and gives its start relative to where it
-/// is declared. Declaring every record before the first byte, as this coder
-/// once did, needs the whole member filtered first, and works only while the
-/// reader can hold every record pending at once: our decoder takes 8192, which
-/// a named filter's 120,000-byte records pass before a member is 1 GB. Declared
-/// as the coder reaches it, each record is applied and dropped long before the
-/// next arrives, and a member read whole codes to the bytes a streamed one does.
+/// is declared. Declaring every record before the first byte needs the whole
+/// member filtered first, and works only while the reader can hold every
+/// record pending at once: our decoder takes 8192, which a named filter's
+/// 120,000-byte records pass before a member is 1 GB. Declared as the coder
+/// reaches it, each record is applied and dropped long before the next
+/// arrives, and a member read whole codes to the bytes a streamed one does.
 struct PpmdFilters {
     /// The filter's records not yet applied, in member order.
     pieces: Option<(crate::FilterKind, FilterPieces)>,
@@ -3876,15 +4014,14 @@ fn search_half(
     });
 }
 
-/// The most an escape search holds: links over the reach and a batch, the heads, and a batch found.
+/// The most an escape search holds: the finder [`PpmdMatchSearch::new`]
+/// builds over the reach and a batch, and a batch found.
 pub(crate) fn ppmd_search_workspace(max_match_distance: usize) -> u64 {
     let batch = PpmdMatchSearch::MAX_BATCH;
-    let links = max_match_distance
-        .min(MAX_HISTORY)
-        .saturating_add(batch)
-        .next_power_of_two();
+    let reach = max_match_distance.min(MAX_HISTORY);
+    let finder = PpmdMatchFinder::bytes_for_reach(reach.saturating_add(batch), reach);
     let found = batch * std::mem::size_of::<Option<(u8, u32)>>();
-    (links as u64 + (1 << 20)) * 4 + found as u64
+    finder.saturating_add(found as u64)
 }
 
 /// The longest escape match at `pos`, nearest first on a tie: up to
@@ -3969,9 +4106,7 @@ struct PpmdWalk {
     pos: usize,
     max_offset: usize,
     max_length: usize,
-    /// The next candidate, or [`match_finder::NO_POSITION`] once the search is over.
-    candidate: usize,
-    checked: usize,
+    chain: match_finder::ChainWalk,
     best: Option<(usize, usize)>,
 }
 
@@ -3988,60 +4123,83 @@ impl PpmdWalk {
         if max_offset < 2 || max_length < MIN_PPMD_MATCH_LENGTH {
             return None;
         }
+        // An escape match is at least two bytes back. Chains step strictly
+        // back, so only the first candidates can be nearer.
+        let mut first = finder.first(input, pos, pos);
+        while first != match_finder::NO_POSITION && pos - first < 2 {
+            first = finder.previous(first);
+        }
         Some(Self {
             pos,
             max_offset,
             max_length,
-            candidate: finder.first(input, pos, pos),
-            checked: 0,
+            chain: match_finder::ChainWalk::new(first, MAX_MATCH_CANDIDATES),
             best: None,
         })
     }
 
-    fn stop(&mut self) -> bool {
-        self.candidate = match_finder::NO_POSITION;
-        false
+    /// Looks at one candidate; false once the search is over.
+    #[inline]
+    fn step(&mut self, input: &[u8], finder: &impl Candidates) -> bool {
+        let mut rule = LongestEscape {
+            input,
+            pos: self.pos,
+            max_length: self.max_length,
+            best: self.best,
+        };
+        let more = self
+            .chain
+            .step(
+                input,
+                self.pos,
+                self.max_length,
+                self.max_offset,
+                |candidate| finder.previous(candidate),
+                &mut rule,
+            )
+            .unwrap_or_else(|never| match never {});
+        self.best = rule.best;
+        more
+    }
+}
+
+/// The escape search's chain rule: the longest match of at least
+/// [`MIN_PPMD_MATCH_LENGTH`], nearest first on a tie.
+struct LongestEscape<'a> {
+    input: &'a [u8],
+    pos: usize,
+    max_length: usize,
+    best: Option<(usize, usize)>,
+}
+
+impl match_finder::ChainRule for LongestEscape<'_> {
+    type Error = std::convert::Infallible;
+
+    /// Only a candidate reaching past the current best, or the minimum, can win.
+    #[inline]
+    fn probe(&mut self, _offset: usize) -> Option<usize> {
+        Some(
+            self.best
+                .map_or(MIN_PPMD_MATCH_LENGTH - 1, |(best_length, _)| best_length),
+        )
     }
 
-    /// Looks at one candidate; false once the search is over.
-    fn step(&mut self, input: &[u8], finder: &impl Candidates) -> bool {
-        let (pos, candidate) = (self.pos, self.candidate);
-        if candidate == match_finder::NO_POSITION {
-            return false;
+    #[inline]
+    fn measure(&self, _candidate: usize, offset: usize) -> usize {
+        match_length(self.input, self.pos, offset, self.max_length)
+    }
+
+    #[inline]
+    fn consider(&mut self, length: usize, offset: usize) -> std::result::Result<bool, Self::Error> {
+        if length >= MIN_PPMD_MATCH_LENGTH
+            && self.best.is_none_or(|(best_length, best_offset)| {
+                length > best_length || (length == best_length && offset < best_offset)
+            })
+        {
+            self.best = Some((length, offset));
+            return Ok(length == self.max_length);
         }
-        // MatchFinder chains contain only previously inserted positions and
-        // each link moves strictly backwards.
-        let offset = pos - candidate;
-        if offset > self.max_offset {
-            return self.stop();
-        }
-        self.candidate = finder.previous(candidate);
-        if offset < 2 {
-            return true;
-        }
-        self.checked += 1;
-        // Only a candidate reaching past the current best (or the minimum) can
-        // win, so probe that one byte before measuring the whole match.
-        let probe = self
-            .best
-            .map_or(MIN_PPMD_MATCH_LENGTH - 1, |(best_length, _)| best_length);
-        if input[candidate + probe] == input[pos + probe] {
-            let length = match_length(input, pos, offset, self.max_length);
-            if length >= MIN_PPMD_MATCH_LENGTH
-                && self.best.is_none_or(|(best_length, best_offset)| {
-                    length > best_length || (length == best_length && offset < best_offset)
-                })
-            {
-                self.best = Some((length, offset));
-                if length == self.max_length {
-                    return self.stop();
-                }
-            }
-        }
-        if self.checked >= MAX_MATCH_CANDIDATES {
-            return self.stop();
-        }
-        true
+        Ok(false)
     }
 }
 
@@ -4062,11 +4220,8 @@ fn best_match(
 ///
 /// Only the lazy parse keeps it. The shortest-path parse finds these matches
 /// its own way, and the levels that ask for it beat a lazy parse without them
-/// by 4% to 7% on binaries, much of which this takes back: on a 4 MiB shared
-/// object, with repeats of two and three bytes as well, the lazy parse at
-/// level 3 comes out 1.45 MB against 1.51 MB, and rar 3.93 `-m3` packs
-/// 1.45 MB. A greedy parse has no second look to undo a short match that costs
-/// it a longer one next, so it goes without.
+/// on binaries; this closes most of the gap. A greedy parse has no second look
+/// to undo a short match that costs it a longer one next, so it goes without.
 ///
 /// The exceptions are parses that walk few candidates (see
 /// [`LONG_KEY_MAX_CANDIDATES`]): a lazy one keeps it at any span, and a greedy
@@ -4074,12 +4229,10 @@ fn best_match(
 /// cannot offer. A greedy one takes nothing shorter from it than its chains
 /// would have.
 ///
-/// Two-byte matches at short offsets were offered too, and dropped. The lazy
-/// parse prices a literal at eight bits, so every one of them looked cheaper
-/// than the two literals it replaced, and random data offers one every few
-/// hundred bytes: a member of noise coded larger than stored. Over the bench
-/// corpus they were worth 0.3% on the unstripped ELF and cost up to 1.3% on
-/// text, and the totals came out within 0.03% of each other.
+/// Two-byte matches at short offsets are not offered. The lazy parse prices a
+/// literal at eight bits, so every one of them looks cheaper than the two
+/// literals it replaces, and random data offers one every few hundred bytes:
+/// a member of noise would code larger than stored.
 struct NearMatches {
     triples: Vec<u32>,
 }
@@ -4114,9 +4267,7 @@ impl NearMatches {
     /// for: more than 7.5.
     ///
     /// Already-compressed data offers a three-byte match now and then and
-    /// nothing longer, so every position looked one up for nothing. On a 32 MiB
-    /// tar of compressed files at level 3 that cost 15% more time for 0.11%,
-    /// where executables gain 2.3% for 6%.
+    /// nothing longer, so looking one up at every position is wasted.
     fn looks_random(entropy: f64) -> bool {
         entropy > SKIP_RANDOM_ABOVE_BITS
     }
@@ -4134,31 +4285,13 @@ impl NearMatches {
 /// Above this much order-0 entropy, in bits a byte, a block looks random
 /// enough for [`EncodeOptions::skip_literal_runs`] to apply.
 ///
-/// The threshold the near matches use. On a 32 MiB tar of already-compressed
-/// files, skipping from 7.8 bits rather than 7.5 kept 0.06% more at level 2
-/// for a fifth more time; waiting longer before skipping was the better knob.
+/// The threshold the near matches use; waiting longer before skipping is the
+/// better knob.
 const SKIP_RANDOM_ABOVE_BITS: f64 = 7.5;
 
 /// The order-0 entropy of `block` in bits a byte, 8 for an empty one.
 pub(crate) fn order0_entropy(block: &[u8]) -> f64 {
     counts_entropy(&byte_counts(block))
-}
-
-/// [`order0_entropy`] of the bytes [`byte_counts`] counted.
-fn counts_entropy(bytes: &[usize; 256]) -> f64 {
-    let len: usize = bytes.iter().sum();
-    if len == 0 {
-        return 8.0;
-    }
-    let len = len as f64;
-    bytes
-        .iter()
-        .filter(|&&count| count != 0)
-        .map(|&count| {
-            let p = count as f64 / len;
-            -p * p.log2()
-        })
-        .sum()
 }
 
 /// The shortest match the four-byte chains offer.
@@ -4193,15 +4326,11 @@ fn best_match_before<C: Candidates>(
         false => options.max_match_candidates,
     };
     let mut best = None;
-    let mut checked = 0usize;
     // A match shorter than four bytes is never taken, so a candidate that
     // differs anywhere in the first four is not measured at all. On data with
     // nothing to find that is nearly every candidate: the old offsets at every
     // position, and the collisions every chain is made of.
     let prefix = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
-    let shares_prefix = |candidate: usize| {
-        u32::from_le_bytes(input[candidate..candidate + 4].try_into().unwrap()) == prefix
-    };
     // A remembered offset codes a repeat as short as two bytes, which a lazy
     // parse keeping near matches takes where it prices in. A greedy one takes
     // near matches only as long as its chains would have offered.
@@ -4220,7 +4349,7 @@ fn best_match_before<C: Candidates>(
         let from = pos - offset;
         let shares = match near {
             Some(_) => input[from..from + 2] == input[pos..pos + 2],
-            None => shares_prefix(from),
+            None => shares_prefix(input, prefix, from),
         };
         if !shares {
             continue;
@@ -4233,32 +4362,27 @@ fn best_match_before<C: Candidates>(
             return Some(best);
         }
     }
-    let mut candidate = match max_length >= finder.key() {
-        true => finder.first(input, pos, limit),
-        false => match_finder::NO_POSITION,
-    };
-    while candidate != match_finder::NO_POSITION {
-        // MatchFinder chains contain only previously inserted positions and
-        // each link moves strictly backwards.
-        let offset = pos - candidate;
-        if offset > max_offset {
-            break;
-        }
-        checked += 1;
-        // A candidate can only improve on the current best when it matches at
-        // least one byte past the best length, so probe that byte first.
-        let best_length = best.map_or(0, |best: MatchCandidate| best.length);
-        if input[candidate + best_length] == input[pos + best_length] && shares_prefix(candidate) {
-            let length = match_length(input, pos, offset, max_length);
-            consider_match_candidate(&mut best, state, length, offset, MIN_CHAIN_MATCH);
-        }
-        if best.is_some_and(|candidate| candidate.length == max_length) {
-            break;
-        }
-        if checked >= walk {
-            break;
-        }
-        candidate = finder.previous(candidate);
+    if max_length >= finder.key() {
+        let mut rule = CodedCost {
+            input,
+            pos,
+            max_length,
+            prefix,
+            state,
+            best,
+        };
+        match_finder::walk_chain(
+            input,
+            pos,
+            finder.first(input, pos, limit),
+            max_length,
+            max_offset,
+            walk,
+            |candidate| finder.previous(candidate),
+            &mut rule,
+        )
+        .unwrap_or_else(|never| match never {});
+        best = rule.best;
     }
     if let Some(near) = near.filter(|_| best.is_none_or(|best| best.length < NEAR_MATCH_LIMIT)) {
         if let Some(from) = near.candidate(input, pos) {
@@ -4273,6 +4397,46 @@ fn best_match_before<C: Candidates>(
         }
     }
     best
+}
+
+fn shares_prefix(input: &[u8], prefix: u32, candidate: usize) -> bool {
+    u32::from_le_bytes(input[candidate..candidate + 4].try_into().unwrap()) == prefix
+}
+
+/// The chain walk of [`best_match_before`]: keeps the candidate scoring best
+/// against its coded cost, starting from the best remembered offset.
+struct CodedCost<'a> {
+    input: &'a [u8],
+    pos: usize,
+    max_length: usize,
+    prefix: u32,
+    state: &'a EncoderMatchState,
+    best: Option<MatchCandidate>,
+}
+
+impl match_finder::ChainRule for CodedCost<'_> {
+    type Error = std::convert::Infallible;
+
+    /// A candidate can only improve on the best when it matches at least one
+    /// byte past the best length.
+    #[inline]
+    fn probe(&mut self, _offset: usize) -> Option<usize> {
+        Some(self.best.map_or(0, |best| best.length))
+    }
+
+    #[inline]
+    fn measure(&self, candidate: usize, offset: usize) -> usize {
+        if !shares_prefix(self.input, self.prefix, candidate) {
+            return 0;
+        }
+        match_length(self.input, self.pos, offset, self.max_length)
+    }
+
+    #[inline]
+    fn consider(&mut self, length: usize, offset: usize) -> std::result::Result<bool, Self::Error> {
+        consider_match_candidate(&mut self.best, self.state, length, offset, MIN_CHAIN_MATCH);
+        Ok(self.best.is_some_and(|best| best.length == self.max_length))
+    }
 }
 
 fn match_length(input: &[u8], pos: usize, offset: usize, max_length: usize) -> usize {
@@ -4292,20 +4456,12 @@ fn consider_match_candidate(
     let Ok(cost) = estimated_match_cost(state, length, offset) else {
         return;
     };
-    let score = (length as isize * 8) - cost as isize;
-    let candidate = MatchCandidate {
+    MatchCandidate {
         length,
-        offset,
-        score,
-    };
-    if best.is_none_or(|best| {
-        candidate.score > best.score
-            || (candidate.score == best.score
-                && (candidate.length > best.length
-                    || (candidate.length == best.length && candidate.offset < best.offset)))
-    }) {
-        *best = Some(candidate);
+        distance: offset,
+        score: (length as isize * 8) - cost as isize,
     }
+    .offer(best);
 }
 
 fn estimated_match_cost(state: &EncoderMatchState, length: usize, offset: usize) -> Result<usize> {
@@ -4336,20 +4492,10 @@ fn length_slot_for_match(length: usize) -> Result<(usize, usize)> {
     if length < 3 {
         return Err(Error::InvalidData("RAR 2.9 match length is too short"));
     }
-    let adjusted = length - 3;
-    for (slot, &base) in LENGTH_BASES.iter().enumerate() {
-        let extra_bits = LENGTH_BITS[slot];
-        let max = base
-            + if extra_bits == 0 {
-                0
-            } else {
-                (1usize << extra_bits) - 1
-            };
-        if adjusted <= max {
-            return Ok((slot, adjusted - base));
-        }
+    if length - 3 > 255 {
+        return Err(Error::InvalidData("RAR 2.9 match length is too long"));
     }
-    Err(Error::InvalidData("RAR 2.9 match length is too long"))
+    Ok(lz_slots::length_slot(length - 3))
 }
 
 fn length_slot_for_repeat_match(length: usize) -> Result<(usize, usize)> {
@@ -4358,111 +4504,40 @@ fn length_slot_for_repeat_match(length: usize) -> Result<(usize, usize)> {
             "RAR 2.9 repeat match length is too short",
         ));
     }
-    let adjusted = length - 2;
-    for (slot, &base) in LENGTH_BASES.iter().enumerate() {
-        let extra_bits = LENGTH_BITS[slot];
-        let max = base
-            + if extra_bits == 0 {
-                0
-            } else {
-                (1usize << extra_bits) - 1
-            };
-        if adjusted <= max {
-            return Ok((slot, adjusted - base));
-        }
+    if length - 2 > 255 {
+        return Err(Error::InvalidData(
+            "RAR 2.9 repeat match length is too long",
+        ));
     }
-    Err(Error::InvalidData(
-        "RAR 2.9 repeat match length is too long",
-    ))
+    Ok(lz_slots::length_slot(length - 2))
 }
 
 fn short_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     let adjusted = offset
         .checked_sub(1)
         .ok_or(Error::InvalidData("RAR 2.9 match offset is zero"))?;
-    for (slot, &base) in SHORT_BASES.iter().enumerate() {
-        if adjusted < base + (1usize << SHORT_BITS[slot]) {
-            return Ok((slot, adjusted - base));
-        }
+    if adjusted > 255 {
+        return Err(Error::InvalidData(
+            "RAR 2.9 two-byte match offset is too large",
+        ));
     }
-    Err(Error::InvalidData(
-        "RAR 2.9 two-byte match offset is too large",
-    ))
+    Ok(lz_slots::short_slot(adjusted))
 }
 
 fn offset_slot_for_match(offset: usize) -> Result<(usize, usize)> {
     if offset == 0 {
         return Err(Error::InvalidData("RAR 2.9 match offset is zero"));
     }
-    // Worked out rather than searched for, since the shortest-path parse asks
-    // for every match it prices. Below 256 KiB two slots share each power of
-    // two, split by the bit below the top one. Past that the slots are 64 KiB
-    // wide up to 1 MiB, then 256 KiB wide.
-    let adjusted = offset - 1;
-    let slot = match adjusted {
-        0..4 => adjusted,
-        4..0x40000 => {
-            let top = adjusted.ilog2() as usize;
-            2 * top + ((adjusted >> (top - 1)) & 1)
-        }
-        0x40000..0x100000 => 32 + (adjusted >> 16),
-        0x100000..0x400000 => 44 + (adjusted >> 18),
-        _ => return Err(Error::InvalidData("RAR 2.9 match offset is too large")),
-    };
-    Ok((slot, adjusted - OFFSET_BASES[slot]))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LevelToken {
-    symbol: usize,
-    extra_bits: u8,
-    extra_value: u8,
-}
-
-impl LevelToken {
-    const fn plain(symbol: usize) -> Self {
-        Self {
-            symbol,
-            extra_bits: 0,
-            extra_value: 0,
-        }
+    if offset > 0x400000 {
+        return Err(Error::InvalidData("RAR 2.9 match offset is too large"));
     }
-
-    const fn repeat_previous_short(count: usize) -> Self {
-        Self {
-            symbol: 16,
-            extra_bits: 3,
-            extra_value: (count - 3) as u8,
-        }
-    }
-
-    const fn repeat_previous_long(count: usize) -> Self {
-        Self {
-            symbol: 17,
-            extra_bits: 7,
-            extra_value: (count - 11) as u8,
-        }
-    }
-
-    const fn zero_run_short(count: usize) -> Self {
-        Self {
-            symbol: 18,
-            extra_bits: 3,
-            extra_value: (count - 3) as u8,
-        }
-    }
-
-    const fn zero_run_long(count: usize) -> Self {
-        Self {
-            symbol: 19,
-            extra_bits: 7,
-            extra_value: (count - 11) as u8,
-        }
-    }
+    Ok(lz_slots::offset_slot(offset - 1))
 }
 
 fn encode_table_level_tokens(lengths: &[u8; TABLE_COUNT]) -> Vec<LevelToken> {
-    encode_level_tokens_against(lengths, &[0; TABLE_COUNT])
+    let mut tokens = Vec::new();
+    level_tokens_against(lengths, None, &mut tokens);
+    tokens
 }
 
 /// Codes one code-length table as level tokens, against the table the reader
@@ -4479,7 +4554,7 @@ fn encode_table_level_tokens(lengths: &[u8; TABLE_COUNT]) -> Vec<LevelToken> {
 /// the lengths themselves either way.
 fn encode_level_tokens_against(lengths: &[u8], base: &[u8]) -> Vec<LevelToken> {
     let mut tokens = Vec::new();
-    level_tokens_against(lengths, base, &mut tokens);
+    level_tokens_against(lengths, Some(base), &mut tokens);
     tokens
 }
 
@@ -4500,7 +4575,7 @@ fn table_level_bit_cost(lengths: &[u8; TABLE_COUNT]) -> usize {
         frequencies: [0; LEVEL_COUNT],
         extra_bits: 0,
     };
-    level_tokens_against(lengths, &[0; TABLE_COUNT], &mut tally);
+    level_tokens_against(lengths, None, &mut tally);
     let lengths = level_code_lengths_for(tally.frequencies);
     tally
         .frequencies
@@ -4509,47 +4584,6 @@ fn table_level_bit_cost(lengths: &[u8; TABLE_COUNT]) -> usize {
         .map(|(&count, length)| count * usize::from(length))
         .sum::<usize>()
         + tally.extra_bits
-}
-
-/// Where level tokens go as they are found.
-trait LevelTokens {
-    fn push(&mut self, token: LevelToken);
-}
-
-impl LevelTokens for Vec<LevelToken> {
-    fn push(&mut self, token: LevelToken) {
-        Vec::push(self, token);
-    }
-}
-
-fn level_tokens_against(lengths: &[u8], base: &[u8], tokens: &mut impl LevelTokens) {
-    let delta = |pos: usize, value: u8| (value.wrapping_sub(base[pos]) & 0x0f) as usize;
-    let mut pos = 0usize;
-    let mut previous = None;
-    while pos < lengths.len() {
-        let value = lengths[pos];
-        let mut run = 1usize;
-        while pos + run < lengths.len() && lengths[pos + run] == value {
-            run += 1;
-        }
-
-        if value == 0 {
-            emit_zero_level_run(tokens, pos, run, &delta);
-            previous = Some(0);
-            pos += run;
-            continue;
-        }
-
-        if previous == Some(value) && run >= 3 {
-            emit_repeat_level_run(tokens, run);
-            pos += run;
-            continue;
-        }
-
-        tokens.push(LevelToken::plain(delta(pos, value)));
-        previous = Some(value);
-        pos += 1;
-    }
 }
 
 /// What the level tokens cost, so two codings of a table can be compared.
@@ -4562,52 +4596,6 @@ fn level_tokens_bit_cost(tokens: &[LevelToken]) -> usize {
         .iter()
         .map(|token| usize::from(lengths[token.symbol]) + usize::from(token.extra_bits))
         .sum()
-}
-
-fn emit_repeat_level_run(tokens: &mut impl LevelTokens, mut run: usize) {
-    while run >= 11 {
-        let mut chunk = run.min(138);
-        if matches!(run - chunk, 1 | 2) {
-            chunk -= 3;
-        }
-        tokens.push(LevelToken::repeat_previous_long(chunk));
-        run -= chunk;
-    }
-    if run >= 3 {
-        tokens.push(LevelToken::repeat_previous_short(run));
-    }
-}
-
-fn emit_zero_level_run(
-    tokens: &mut impl LevelTokens,
-    start: usize,
-    mut run: usize,
-    delta: &dyn Fn(usize, u8) -> usize,
-) {
-    let mut pos = start;
-    while run != 0 {
-        if run >= 11 {
-            let mut chunk = run.min(138);
-            if matches!(run - chunk, 1 | 2) {
-                chunk -= 3;
-            }
-            tokens.push(LevelToken::zero_run_long(chunk));
-            run -= chunk;
-            pos += chunk;
-        } else if run >= 3 {
-            let chunk = run.min(10);
-            tokens.push(LevelToken::zero_run_short(chunk));
-            run -= chunk;
-            pos += chunk;
-        } else {
-            // A run too short for its own symbol is written out position by
-            // position, and each of those is a delta like any other.
-            for pos in pos..pos + run {
-                tokens.push(LevelToken::plain(delta(pos, 0)));
-            }
-            break;
-        }
-    }
 }
 
 /// Codes the level alphabet by how often each symbol is used, not by how many
@@ -4642,111 +4630,26 @@ fn level_code_lengths_for(frequencies: [usize; LEVEL_COUNT]) -> [u8; LEVEL_COUNT
     huffman::lengths_for_frequency_array(&frequencies, 15)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HuffmanCode {
-    code: u16,
-    len: u8,
-}
-
 // Only encoder-generated tables reach this helper; archive tables use Huffman.
-fn canonical_codes(lengths: &[u8]) -> Vec<Option<HuffmanCode>> {
-    debug_assert!(lengths.iter().all(|&len| len <= 15));
-    let mut count = [0u16; 16];
-    for &len in lengths {
-        if len != 0 {
-            count[len as usize] += 1;
-        }
-    }
-    debug_assert!(validate_huffman_counts(&count).is_ok());
-
-    let mut next_code = [0u16; 16];
-    let mut code = 0u16;
-    for len in 1..=15 {
-        code = (code + count[len - 1]) << 1;
-        next_code[len] = code;
-    }
-
-    let mut codes = vec![None; lengths.len()];
-    for (symbol, &len) in lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
-        }
-        let code = next_code[len as usize];
-        next_code[len as usize] += 1;
-        codes[symbol] = Some(HuffmanCode { code, len });
-    }
-    codes
+fn canonical_codes(lengths: &[u8]) -> Result<CodeTable> {
+    CodeTable::from_lengths(lengths, &Allowance::default(), validate_huffman_counts)
 }
 
-/// Bits written most significant first, gathered in a word and moved to the
-/// bytes a word at a time.
-///
-/// Pushing each symbol into the bytes as it came was a quarter of the time
-/// level 1 spent on a binary.
-#[derive(Default)]
-struct BitWriter {
-    bytes: Vec<u8>,
-    /// The bits not yet in `bytes`, in the low `pending` bits.
-    word: u64,
-    pending: u32,
-}
-
-impl BitWriter {
-    fn write_bits(&mut self, value: u32, count: u8) {
-        let count = u32::from(count);
-        debug_assert!(count <= 32);
-        if count == 0 {
-            return;
-        }
-        let value = u64::from(value) & ((1u64 << count) - 1);
-        if self.pending + count > 64 {
-            self.flush_bytes();
-        }
-        self.word = (self.word << count) | value;
-        self.pending += count;
-    }
-
-    /// Moves the whole bytes the word holds into `bytes`.
-    fn flush_bytes(&mut self) {
-        let whole = self.pending / 8;
-        if whole == 0 {
-            return;
-        }
-        let rest = self.pending % 8;
-        let out = (self.word >> rest) << (64 - 8 * whole);
-        self.bytes
-            .extend_from_slice(&out.to_be_bytes()[..whole as usize]);
-        self.word &= (1u64 << rest) - 1;
-        self.pending = rest;
-    }
-
-    fn write_encoded_u32(&mut self, value: u32) {
-        if value < 16 {
-            self.write_bits(0, 2);
-            self.write_bits(value, 4);
-        } else if value < 256 {
-            self.write_bits(1, 2);
-            self.write_bits(value, 8);
-        } else if value <= 0xffff {
-            self.write_bits(2, 2);
-            self.write_bits(value, 16);
-        } else {
-            self.write_bits(3, 2);
-            self.write_bits(value >> 16, 16);
-            self.write_bits(value & 0xffff, 16);
-        }
-    }
-
-    fn write_bit(&mut self, bit: bool) {
-        self.write_bits(u32::from(bit), 1);
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        self.flush_bytes();
-        if self.pending != 0 {
-            self.bytes.push((self.word << (8 - self.pending)) as u8);
-        }
-        self.bytes
+/// RarVM's variable-width number: a two-bit size, then 4, 8, 16 or 32 bits.
+fn write_encoded_u32(bits: &mut BitWriter, value: u32) {
+    if value < 16 {
+        bits.write_bits(0, 2);
+        bits.write_bits(value, 4);
+    } else if value < 256 {
+        bits.write_bits(1, 2);
+        bits.write_bits(value, 8);
+    } else if value <= 0xffff {
+        bits.write_bits(2, 2);
+        bits.write_bits(value, 16);
+    } else {
+        bits.write_bits(3, 2);
+        bits.write_bits(value >> 16, 16);
+        bits.write_bits(value & 0xffff, 16);
     }
 }
 

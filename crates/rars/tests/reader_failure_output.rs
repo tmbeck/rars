@@ -82,7 +82,7 @@ fn integrity_failure_can_leave_the_entire_unverified_member_written() {
             let mut opened = Vec::new();
             let error = archive
                 .extract_to_with_options(
-                    ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+                    ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
                     |meta| {
                         opened.push(meta.name.clone());
                         Ok(Box::new(Capture {
@@ -111,7 +111,7 @@ fn sink_failure_keeps_the_accepted_prefix_and_stops_later_members() {
             let mut opened = Vec::new();
             let error = archive
                 .extract_to_with_options(
-                    ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+                    ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
                     |meta| {
                         opened.push(meta.name.clone());
                         Ok(Box::new(Capture {
@@ -164,6 +164,63 @@ fn default_rar5_limit_streams_unverified_bytes_only_above_16_mib() {
             bytes.borrow().len(),
             if streamed { size } else { 0 },
             "size={size}"
+        );
+    }
+}
+
+struct FailingFlush {
+    flushes: Rc<RefCell<Vec<Vec<u8>>>>,
+    name: Vec<u8>,
+}
+
+impl Write for FailingFlush {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes.borrow_mut().push(self.name.clone());
+        if self.name == b"failing" {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_verified_member_whose_flush_fails_stops_the_solid_chain_in_every_family() {
+    for version in VERSIONS {
+        let mut builder = Builder::new(version).solid(true);
+        for (name, data) in [
+            (b"first".as_slice(), b"earlier output ".repeat(64)),
+            (b"failing", b"failing output ".repeat(64)),
+            (b"later", b"must not be opened".to_vec()),
+        ] {
+            builder.add_bytes(name.to_vec(), data, None, None).unwrap();
+        }
+        let archive = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        let flushes = Rc::new(RefCell::new(Vec::new()));
+        let error = archive
+            .extract_to_with_options(ArchiveReadOptions::new(), |meta| {
+                Ok(Box::new(FailingFlush {
+                    flushes: flushes.clone(),
+                    name: meta.name.clone(),
+                }))
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error.root_cause(), Error::Io(e) if e.kind == io::ErrorKind::PermissionDenied),
+            "{version:?}: {error:?}"
+        );
+        assert_eq!(
+            error.entry_context().unwrap(),
+            (&b"failing"[..], "extracting"),
+            "{version:?}"
+        );
+        assert_eq!(
+            *flushes.borrow(),
+            [b"first".to_vec(), b"failing".to_vec()],
+            "{version:?}"
         );
     }
 }

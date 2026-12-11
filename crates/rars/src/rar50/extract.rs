@@ -1,22 +1,60 @@
 #[path = "scratch.rs"]
 mod scratch;
+#[cfg(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[path = "solid_ahead.rs"]
+mod solid_ahead;
 #[path = "volumes.rs"]
 mod volumes;
+#[cfg(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[path = "write_lane.rs"]
+mod write_lane;
+#[cfg(not(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+)))]
+mod write_lane {
+    use super::Settling;
+    use crate::output_limit::OutputBudget;
+
+    pub(super) fn starts(_: &crate::ArchiveReadOptions<'_>) -> bool {
+        false
+    }
+
+    /// Never started without threads to write on.
+    pub(super) enum Lane {}
+
+    impl Lane {
+        pub(super) fn start(
+            _: Option<&Settling<'_>>,
+            _: crate::ArchiveReadOptions<'_>,
+            _: &OutputBudget,
+        ) -> Option<crate::member_batches::NoLane> {
+            None
+        }
+    }
+}
 use super::{blake2sp, Archive, ExtractedEntryMeta, FileHeader, FileRedirection};
 use crate::codec::rar50::{
     DecodeMode, DecodedChunk, HistoryRetention, ReaderState, StreamDecodeError, FILTER_THREAD_BYTES,
 };
-use crate::codec::workspace::{Allowance, Boxed, Budget, Buffer};
+use crate::codec::workspace::{Allowance, Boxed, Buffer, Spares};
 use crate::crc32::{crc32, Crc32};
 #[cfg(feature = "encryption")]
 use crate::crypto::rar50::Rar50Cipher;
 use crate::crypto::rar50::Rar50Keys;
 use crate::error::{Error, Result};
-use crate::extraction_control::{finish_independent, holds_for_handler};
+use crate::extraction_links::{LinkMode, Links};
 use crate::member_batches::{self, Plan};
 use crate::output_pipeline::{self, PipeError};
-use crate::volume_extract::VolumeFeed;
+use crate::volume_extract::{LazyChain, VolumeFeed};
 use std::io::{Read, Write};
+use write_lane::Lane;
 
 // Members at or below this boundary use the buffered path, while larger members
 // stream once. The streaming decoder applies filters in place and rejects only a
@@ -27,9 +65,25 @@ const BUFFERED_DECODE_LIMIT: u64 = 16 * 1024 * 1024;
 #[cfg(test)]
 const BUFFERED_DECODE_LIMIT: u64 = 1024;
 
+#[cfg(all(
+    test,
+    feature = "write",
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[path = "solid_ahead_tests.rs"]
+mod solid_ahead_tests;
 #[cfg(all(test, feature = "write"))]
 #[path = "streaming_checks_tests.rs"]
 mod streaming_checks_tests;
+#[cfg(all(
+    test,
+    feature = "write",
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+#[path = "write_lane_tests.rs"]
+mod write_lane_tests;
 
 impl FileHeader {
     fn check_output_limit(&self, budget: &crate::output_limit::OutputBudget) -> Result<()> {
@@ -128,33 +182,31 @@ impl FileHeader {
             ))
     }
 
-    fn packed_data_with_allowance<B: Budget>(
+    fn packed_data_with_allowance(
         &self,
         archive: &Archive,
         password: Option<&[u8]>,
         key_cache: &crate::key_cache::KeyCache,
         control: &crate::read_control::ReadControl,
-        allowance: &B,
-    ) -> Result<(Buffer<u8, B>, Option<Rar50Keys>)> {
+        allowance: &Allowance,
+        mut packed: Buffer<u8>,
+    ) -> Result<(Buffer<u8>, Option<Rar50Keys>)> {
         control.check()?;
         let (reader, keys) =
             self.packed_reader_with_allowance(archive, password, key_cache, allowance)?;
         let mut reader = control.reader(reader);
-        let mut packed = Buffer::new(allowance);
+        packed.clear();
         packed.read_to_end(&mut reader)?;
         Ok((packed, keys))
     }
 
-    fn packed_reader_with_allowance<'a, B: Budget>(
+    fn packed_reader_with_allowance<'a>(
         &self,
         archive: &'a Archive,
         password: Option<&[u8]>,
         key_cache: &crate::key_cache::KeyCache,
-        allowance: &B,
-    ) -> Result<(
-        PackedReader<crate::source::RangeReader<'a>, B>,
-        Option<Rar50Keys>,
-    )> {
+        allowance: &Allowance,
+    ) -> Result<(PackedReader<'a>, Option<Rar50Keys>)> {
         let mut range = self.block.data_range.clone();
         if self.encrypted && self.is_cut_short() {
             // Whole cipher blocks only.
@@ -162,7 +214,7 @@ impl FileHeader {
         }
         let reader = archive.range_reader(range)?;
         if !self.encrypted {
-            return Ok((PackedReader::Plain(reader), None));
+            return Ok((PackedReader::Plain(LazyChain::single(reader)), None));
         }
         if !self.packed_size().is_multiple_of(16) {
             return Err(Error::InvalidHeader(
@@ -172,7 +224,7 @@ impl FileHeader {
         let keys = self.encryption_keys_cached(password, key_cache)?;
         let iv = self.encryption_iv()?;
         let reader = Boxed::try_new(
-            || Rar50DecryptingReader::with_keys(reader, keys.key, iv),
+            || Rar50DecryptingReader::with_keys(LazyChain::single(reader), keys.key, iv),
             allowance,
         )?;
         Ok((PackedReader::Encrypted(reader), Some(keys)))
@@ -183,10 +235,7 @@ impl FileHeader {
         &self,
         archive: &'a Archive,
         password: Option<&[u8]>,
-    ) -> Result<(
-        PackedReader<crate::source::RangeReader<'a>>,
-        Option<Rar50Keys>,
-    )> {
+    ) -> Result<(PackedReader<'a>, Option<Rar50Keys>)> {
         self.packed_reader_with_allowance(
             archive,
             password,
@@ -220,11 +269,7 @@ impl FileHeader {
     /// since the whole file is there and the declared size is what is wrong.
     /// Without a checksum to say so (#44), or if it fails, the member is
     /// truncated.
-    fn ended_early_result<B: Budget>(
-        &self,
-        decoder: &ReaderState<B>,
-        verified: Result<()>,
-    ) -> Result<()> {
+    fn ended_early_result(&self, decoder: &ReaderState, verified: Result<()>) -> Result<()> {
         let Some(decoded) = decoder.ended_early() else {
             return verified;
         };
@@ -261,11 +306,7 @@ impl FileHeader {
 
     /// Under salvage, a member whose stream went on past its declared size
     /// delivered only those bytes, whatever its checksum says.
-    fn salvaged_result<B: Budget>(
-        &self,
-        decoder: &ReaderState<B>,
-        result: Result<()>,
-    ) -> Result<()> {
+    fn salvaged_result(&self, decoder: &ReaderState, result: Result<()>) -> Result<()> {
         if decoder.ran_past() {
             return Err(Error::MemberRanPastDeclaredSize {
                 declared: self.unpacked_size,
@@ -455,24 +496,7 @@ impl FileHeader {
         options: crate::ArchiveReadOptions<'_>,
         checksum: CommentChecksum,
     ) -> Result<Vec<u8>> {
-        if let Some(limit) = options.max_reader_workspace_bytes {
-            return self.decoded_comment_with_allowance(
-                archive,
-                options,
-                checksum,
-                &Allowance::limited(limit),
-            );
-        }
-        self.decoded_comment_with_allowance(archive, options, checksum, &Allowance::default())
-    }
-
-    fn decoded_comment_with_allowance<B: Budget>(
-        &self,
-        archive: &Archive,
-        options: crate::ArchiveReadOptions<'_>,
-        checksum: CommentChecksum,
-        allowance: &B,
-    ) -> Result<Vec<u8>> {
+        let allowance = &options.reader_allowance();
         let verify = checksum == CommentChecksum::Verify;
         let mut budget = crate::output_limit::OutputBudget::new(options);
         if budget.is_limited() && self.known_unpacked_size().is_none() {
@@ -546,46 +570,60 @@ impl FileHeader {
         Ok(data)
     }
 
-    fn decoded_data_with_decoder<B: Budget>(
+    fn decoded_data_with_decoder(
         &self,
         archive: &Archive,
-        decoder: &mut ReaderState<B>,
+        decoder: &mut ReaderState,
         password: Option<&[u8]>,
-    ) -> Result<DecodedData<B>> {
+    ) -> Result<DecodedData> {
         self.decoded_data_with_decoder_and_history(
             archive,
             decoder,
             password,
             &archive.key_cache,
             HistoryRetention::Retain,
+            &mut Buffer::new(&decoder.allowance()),
         )
     }
 
-    fn decoded_data_with_decoder_and_history<B: Budget>(
+    fn decoded_data_with_decoder_and_history(
         &self,
         archive: &Archive,
-        decoder: &mut ReaderState<B>,
+        decoder: &mut ReaderState,
         password: Option<&[u8]>,
         key_cache: &crate::key_cache::KeyCache,
         history: HistoryRetention,
-    ) -> Result<DecodedData<B>> {
-        let (packed, keys) = self.packed_data_with_allowance(
-            archive,
-            password,
-            key_cache,
-            &decoder.read_control,
-            &decoder.allowance(),
-        )?;
-        let data = self.decode_packed_owned(&packed, decoder, history)?;
+        packed: &mut Buffer<u8>,
+    ) -> Result<DecodedData> {
+        // A member decoded ahead was read when it was offered.
+        let keys = if decoder.has_claimed() {
+            packed.clear();
+            self.encrypted
+                .then(|| self.encryption_keys_cached(password, key_cache))
+                .transpose()?
+        } else {
+            let into = std::mem::replace(packed, Buffer::new(&decoder.allowance()));
+            let keys;
+            (*packed, keys) = self.packed_data_with_allowance(
+                archive,
+                password,
+                key_cache,
+                &decoder.read_control,
+                &decoder.allowance(),
+                into,
+            )?;
+            keys
+        };
+        let data = self.decode_packed_owned(packed, decoder, history)?;
         Ok(DecodedData { data, keys })
     }
 
-    fn decode_packed_owned<B: Budget>(
+    fn decode_packed_owned(
         &self,
         packed: &[u8],
-        decoder: &mut ReaderState<B>,
+        decoder: &mut ReaderState,
         history: HistoryRetention,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         if self.is_stored() {
             if self.encrypted {
                 let unpacked_size = usize::try_from(self.unpacked_size).map_err(|_| {
@@ -623,7 +661,7 @@ impl FileHeader {
         decoder
             .decode_member_with_dictionary_and_history(
                 packed,
-                info.algorithm_version,
+                info.coding_version(),
                 output_size,
                 dictionary_size,
                 info.solid,
@@ -634,18 +672,18 @@ impl FileHeader {
     }
 
     #[cfg(all(test, feature = "write"))]
-    fn stream_packed_with_decoder<R: Read + Send, B: Budget>(
+    fn stream_packed_with_decoder(
         &self,
-        packed: &mut R,
+        packed: &mut PackedReader<'_>,
         keys: Option<&Rar50Keys>,
-        decoder: &mut ReaderState<B>,
+        decoder: &mut ReaderState,
         buffered_decode_limit: u64,
         scratch_policy: Option<&crate::Rar50Scratch>,
         writer: &mut dyn Write,
     ) -> Result<()> {
         // Split members retain their existing checksum work. Only ordinary
         // members select the optional policy, independently of scratch decoding.
-        self.stream_packed_with_crc_policy::<false, _, _>(
+        self.stream_packed_with_crc_policy::<false>(
             packed,
             keys,
             decoder,
@@ -658,15 +696,11 @@ impl FileHeader {
 
     /// `outer_check` sees every output byte, on the checksum thread when there is one.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn stream_packed_with_crc_policy<
-        const OPTIONAL_CRC: bool,
-        R: Read + Send,
-        B: Budget,
-    >(
+    fn stream_packed_with_crc_policy<const OPTIONAL_CRC: bool>(
         &self,
-        packed: &mut R,
+        packed: &mut PackedReader<'_>,
         keys: Option<&Rar50Keys>,
-        decoder: &mut ReaderState<B>,
+        decoder: &mut ReaderState,
         buffered_decode_limit: u64,
         scratch_policy: Option<&crate::Rar50Scratch>,
         mut outer_check: Option<OuterCheck<'_>>,
@@ -680,7 +714,7 @@ impl FileHeader {
             .then(|| {
                 output_pipeline::admit_with(self.unpacked_size, |bytes| {
                     let mut charge = allowance.charge();
-                    B::resize(&mut charge, bytes.checked_add(FILTER_THREAD_BYTES)?).ok()?;
+                    Allowance::resize(&mut charge, bytes.checked_add(FILTER_THREAD_BYTES)?).ok()?;
                     Some(charge)
                 })
             })
@@ -724,7 +758,7 @@ impl FileHeader {
                 |chunks| {
                     decoder.decode_member_filtering_aside(
                         packed,
-                        info.algorithm_version,
+                        info.coding_version(),
                         output_size,
                         dictionary_size,
                         info.solid,
@@ -767,7 +801,7 @@ impl FileHeader {
         decoder
             .decode_member_from_reader_with_dictionary_to_sink(
                 packed,
-                info.algorithm_version,
+                info.coding_version(),
                 output_size,
                 dictionary_size,
                 info.solid,
@@ -802,13 +836,13 @@ impl FileHeader {
         self.verify_streaming_integrity(crc, hash, keys)
     }
 
-    fn write_stored_with_allowance<B: Budget>(
+    fn write_stored_with_allowance(
         &self,
         archive: &Archive,
         password: Option<&[u8]>,
         key_cache: &crate::key_cache::KeyCache,
         writer: &mut dyn Write,
-        allowance: &B,
+        allowance: &Allowance,
     ) -> Result<()> {
         if !self.encrypted
             && self.known_unpacked_size().is_some()
@@ -826,26 +860,42 @@ impl FileHeader {
         let check_crc = self.needs_crc32();
         let mut hash =
             streaming_hash_verifier(self).map_err(|error| self.entry_error("decoding", error))?;
-        // Past the unpacked size is the cipher block's padding, which may hold
-        // any bytes; only the unpacked bytes are written.
-        let written = crate::stored_copy::copy(
-            &mut reader,
-            self.known_unpacked_size().unwrap_or(u64::MAX),
-            self.encrypted && self.known_unpacked_size().is_some(),
-            &mut |chunk: &[u8]| {
-                if check_crc {
-                    #[cfg(all(test, feature = "write"))]
-                    streaming_checks_tests::record_crc_work(chunk.len(), false);
-                    crc.update(chunk);
-                }
-                if let Some((_, hasher)) = &mut hash {
-                    hasher.update(chunk);
-                }
-            },
-            writer,
-            allowance,
-        )
-        .map_err(|error| match error {
+        let copied = match (&mut reader, &hash) {
+            (PackedReader::Plain(chain), None)
+                if check_crc && self.known_unpacked_size().is_some() =>
+            {
+                #[cfg(all(test, feature = "write"))]
+                streaming_checks_tests::record_crc_work(self.unpacked_size as usize, false);
+                crate::stored_copy::copy_crc32(
+                    chain,
+                    self.unpacked_size,
+                    u64::MAX,
+                    &mut crc,
+                    writer,
+                    allowance,
+                )
+            }
+            // Past the unpacked size is the cipher block's padding, which may hold
+            // any bytes; only the unpacked bytes are written.
+            _ => crate::stored_copy::copy(
+                &mut reader,
+                self.known_unpacked_size().unwrap_or(u64::MAX),
+                self.encrypted && self.known_unpacked_size().is_some(),
+                &mut |chunk: &[u8]| {
+                    if check_crc {
+                        #[cfg(all(test, feature = "write"))]
+                        streaming_checks_tests::record_crc_work(chunk.len(), false);
+                        crc.update(chunk);
+                    }
+                    if let Some((_, hasher)) = &mut hash {
+                        hasher.update(chunk);
+                    }
+                },
+                writer,
+                allowance,
+            ),
+        };
+        let written = copied.map_err(|error| match error {
             crate::stored_copy::CopyError::Read(error) => {
                 self.entry_error("decoding", Error::from(error))
             }
@@ -868,7 +918,7 @@ impl FileHeader {
     fn decode_packed_with_decoder(
         &self,
         packed: &[u8],
-        decoder: &mut ReaderState<Allowance>,
+        decoder: &mut ReaderState,
     ) -> Result<Vec<u8>> {
         self.decode_packed_owned(packed, decoder, HistoryRetention::Retain)
             .map(Buffer::into_vec)
@@ -941,31 +991,28 @@ fn write_repeated_chunk_with_optional_crc(
     Ok(())
 }
 
-/// What extraction does with a redirection entry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Redirections {
-    /// Leaves it out.
-    Skip,
-    /// Reports it to the redirect callback.
-    Emit,
-    /// Leaves it out, but decodes and checks a data area it carries, as
-    /// testing does. Extraction never writes one.
-    Verify,
+/// A redirection with a data area is decoded like a regular member when `links` asks.
+fn redirects(links: LinkMode, file: &FileHeader) -> bool {
+    file.redirection.is_some() && !(links == LinkMode::AsPayload && file.packed_size() > 0)
 }
 
-impl Redirections {
-    pub(crate) fn emit(emit: bool) -> Self {
-        if emit {
-            Self::Emit
-        } else {
-            Self::Skip
+/// Recovers the record behind each link from `files`, as links arrive in archive order.
+fn redirection_records<'f, R>(
+    files: impl Iterator<Item = &'f FileHeader> + 'f,
+    mut redirect: R,
+) -> impl FnMut(&crate::ExtractedEntryMeta, crate::ExtractedLink<'_>) -> Result<()> + 'f
+where
+    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()> + 'f,
+{
+    let mut files = files.filter(|file| file.redirection.is_some() && !file.is_split_before());
+    move |meta, _| {
+        let file = files
+            .find(|file| file.name == meta.name)
+            .ok_or(Error::InvalidArgument("link has no redirection record"))?;
+        match &file.redirection {
+            Some(redirection) => redirect(&file.metadata(), redirection),
+            None => Ok(()),
         }
-    }
-
-    /// Whether `file` is a redirection handled as such, rather than decoded
-    /// like a regular member.
-    fn redirects(self, file: &FileHeader) -> bool {
-        file.redirection.is_some() && !(self == Self::Verify && file.packed_size() > 0)
     }
 }
 
@@ -975,11 +1022,11 @@ impl Archive {
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
         options.check_cancelled()?;
-        self.extract_to_impl(
+        member_batches::Sequential::sequential(
+            self,
             options,
             &mut open,
-            &mut |_, _| Ok(()),
-            Redirections::Skip,
+            Links::Skip,
             None,
             None,
             None,
@@ -987,22 +1034,24 @@ impl Archive {
         .map(|_| ())
     }
 
+    /// A redirection type [`crate::ExtractedLink`] has no form for fails as unsupported.
     pub fn extract_to_with_redirections<F, R>(
         &self,
         options: crate::ArchiveReadOptions<'_>,
         mut open: F,
-        mut redirect: R,
+        redirect: R,
     ) -> Result<()>
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
         R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
     {
         options.check_cancelled()?;
-        self.extract_to_impl(
+        let mut link = redirection_records(self.files(), redirect);
+        member_batches::Sequential::sequential(
+            self,
             options,
             &mut open,
-            &mut redirect,
-            Redirections::Emit,
+            Links::Emit(&mut link),
             None,
             None,
             None,
@@ -1014,8 +1063,8 @@ impl Archive {
         &self,
         options: crate::ArchiveReadOptions<'_>,
         mut open: F,
-        mut redirect: R,
-        on_error: E,
+        redirect: R,
+        mut on_error: E,
     ) -> Result<()>
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
@@ -1023,14 +1072,14 @@ impl Archive {
         E: FnMut(&crate::ArchiveMember, &Error) -> Result<crate::ExtractionErrorAction>,
     {
         options.check_cancelled()?;
-        let mut err_handler = on_error;
-        self.extract_to_impl(
+        let mut link = redirection_records(self.files(), redirect);
+        member_batches::Sequential::sequential(
+            self,
             options,
             &mut open,
-            &mut redirect,
-            Redirections::Emit,
+            Links::Emit(&mut link),
             None,
-            Some(&mut err_handler),
+            Some(&mut on_error),
             None,
         )
         .map(|_| ())
@@ -1040,307 +1089,23 @@ impl Archive {
         &self,
         options: crate::ArchiveReadOptions<'_>,
         mut open: F,
-        on_error: E,
+        mut on_error: E,
     ) -> Result<()>
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
         E: FnMut(&crate::ArchiveMember, &Error) -> Result<crate::ExtractionErrorAction>,
     {
         options.check_cancelled()?;
-        let mut err_handler = on_error;
-        self.extract_to_impl(
+        member_batches::Sequential::sequential(
+            self,
             options,
             &mut open,
-            &mut |_, _| Ok(()),
-            Redirections::Skip,
+            Links::Skip,
             None,
-            Some(&mut err_handler),
+            Some(&mut on_error),
             None,
         )
         .map(|_| ())
-    }
-
-    pub(crate) fn extract_controlled(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        selector: &mut crate::extraction_control::Selector<'_>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-    ) -> Result<crate::ExtractionOutcome> {
-        self.extract_to_impl(
-            options,
-            &mut |_| unreachable!("controlled selection supplies writer"),
-            &mut |_, _| Ok(()),
-            Redirections::Skip,
-            Some(selector),
-            on_error,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn extract_to_impl<F, R>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut F,
-        redirect: &mut R,
-        redirections: Redirections,
-        selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-        settling: Option<&Settling<'_>>,
-    ) -> Result<crate::ExtractionOutcome>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    {
-        if let Some(limit) = options.max_reader_workspace_bytes {
-            return self.extract_with_allowance(
-                options,
-                open,
-                redirect,
-                redirections,
-                selector,
-                on_error,
-                settling,
-                &crate::codec::workspace::Allowance::limited(limit),
-            );
-        }
-        self.extract_with_allowance(
-            options,
-            open,
-            redirect,
-            redirections,
-            selector,
-            on_error,
-            settling,
-            &Allowance::default(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn extract_with_allowance<F, R, B: Budget>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut F,
-        redirect: &mut R,
-        redirections: Redirections,
-        mut selector: Option<&mut crate::extraction_control::Selector<'_>>,
-        mut on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-        settling: Option<&Settling<'_>>,
-        allowance: &B,
-    ) -> Result<crate::ExtractionOutcome>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    {
-        const LAZY_REPAIR_STAGE_LIMIT: u64 = 16 * 1024 * 1024;
-        options.check_cancelled()?;
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        let buffered_decode_limit = rar50_buffered_decode_limit(options);
-        let mut session =
-            DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
-        session.decoder.read_control = budget.control.clone();
-        session.scratch = options.rar50_scratch;
-        let archive_solid =
-            self.main.is_solid() || self.files().any(|file| file.compression_info & 0x40 != 0);
-        let solid = selector.is_some() && archive_solid;
-        let mut repaired_archive: Option<Self> = None;
-        let mut repair_attempted = false;
-        let all_files: Vec<_> = self.files().collect();
-        for (file_index, &file) in all_files.iter().enumerate() {
-            let selected = crate::extraction_control::select(
-                &mut selector,
-                options,
-                &mut budget,
-                || crate::rar50_member(file),
-                solid,
-            )?;
-            let selected_writer = match selected {
-                Some(crate::ExtractionDecision::Skip) => continue,
-                Some(crate::ExtractionDecision::Stop) => {
-                    return Ok(crate::ExtractionOutcome::Stopped);
-                }
-                Some(crate::ExtractionDecision::Extract(writer)) => Some(writer),
-                None => None,
-            };
-            let result = (|| {
-                options.check_cancelled()?;
-                file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-                if let Some(redirection) = file
-                    .redirection
-                    .as_ref()
-                    .filter(|_| redirections.redirects(file))
-                {
-                    if selected_writer.is_some() {
-                        return Err(file.entry_error(
-                            "selecting",
-                            Error::UnsupportedFeature {
-                                version: crate::ArchiveVersion::Rar50,
-                                feature: "extracting redirections through extraction control",
-                            },
-                        ));
-                    }
-                    if redirections == Redirections::Emit {
-                        options.check_cancelled()?;
-                        redirect(&file.metadata(), redirection)?;
-                        options.check_cancelled()?;
-                    }
-                    return Ok(());
-                }
-                let can_stage_for_lazy_repair = !file.is_directory()
-                    && !file.is_split_before()
-                    && !file.is_split_after()
-                    && !repair_attempted
-                    && options.auto_repair
-                    && !options.salvage
-                    && repaired_archive.is_none()
-                    && !self.is_overlaid()
-                    && self.has_recovery_record()
-                    && file
-                        .known_unpacked_size()
-                        .is_some_and(|n| n <= LAZY_REPAIR_STAGE_LIMIT);
-
-                if can_stage_for_lazy_repair {
-                    file.check_output_limit(&budget)?;
-                    let meta = file.metadata();
-                    options.check_cancelled()?;
-                    let mut staged = Vec::with_capacity(file.unpacked_size as usize);
-                    match session.write_file_to(self, file, &mut staged) {
-                        Ok(()) => {
-                            let mut writer = match selected_writer {
-                                Some(writer) => writer,
-                                None => open(&meta)?,
-                            };
-                            options.check_cancelled()?;
-                            return budget.run(&file.name, &mut writer, |writer| {
-                                writer.write_all(&staged)?;
-                                Ok(())
-                            });
-                        }
-                        Err(err)
-                            if !matches!(
-                                err.kind(),
-                                crate::ErrorKind::Cancelled | crate::ErrorKind::ResourceLimit
-                            ) =>
-                        {
-                            repair_attempted = true;
-                            let rep = self.auto_repaired(options)?;
-                            if rep.is_overlaid() {
-                                repaired_archive = Some(rep);
-                                let active = repaired_archive.as_ref().unwrap();
-                                session = DecoderSession::with_allowance(
-                                    options.password,
-                                    buffered_decode_limit,
-                                    allowance,
-                                );
-                                session.decoder.read_control = budget.control.clone();
-                                session.scratch = options.rar50_scratch;
-                                if archive_solid && file_index > 0 {
-                                    for &prev in &all_files[..file_index] {
-                                        if !prev.is_directory()
-                                            && !prev.is_redirection()
-                                            && !prev.is_stored()
-                                        {
-                                            let mut sink = std::io::sink();
-                                            session.write_file_to(active, prev, &mut sink)?;
-                                        }
-                                    }
-                                }
-                            } else {
-                                return Err(err);
-                            }
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-
-                let active = repaired_archive.as_ref().unwrap_or(self);
-                active.stream_member(file, options, &mut budget, &mut session, |meta| {
-                    match selected_writer {
-                        Some(writer) => Ok(writer),
-                        None => open(meta),
-                    }
-                })
-            })();
-            let result = settled(settling, result);
-            match crate::extraction_control::finish_member(
-                &mut on_error,
-                options,
-                || crate::rar50_member(file),
-                archive_solid,
-                result,
-            )? {
-                Some(crate::extraction_control::Resume::Fresh) => {
-                    session = DecoderSession::with_allowance(
-                        options.password,
-                        buffered_decode_limit,
-                        allowance,
-                    );
-                    session.decoder.read_control = budget.control.clone();
-                    session.scratch = options.rar50_scratch;
-                }
-                Some(crate::extraction_control::Resume::Solid) => session.passed_over(),
-                None => {}
-            }
-        }
-        options.check_cancelled()?;
-        Ok(crate::ExtractionOutcome::Complete)
-    }
-
-    /// Decodes one non-redirection member straight to the writer `open` returns.
-    fn stream_member<B: Budget>(
-        &self,
-        file: &FileHeader,
-        options: crate::ArchiveReadOptions<'_>,
-        budget: &mut crate::output_limit::OutputBudget,
-        session: &mut DecoderSession<'_, B>,
-        open: impl FnOnce(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    ) -> Result<()> {
-        if file.is_split_before() || file.is_split_after() {
-            return Err(Error::InvalidHeader(
-                "RAR 5 split entry requires multivolume extraction",
-            ));
-        }
-        file.check_output_limit(budget)?;
-        let meta = file.metadata();
-        options.check_cancelled()?;
-        let mut writer = open(&meta)?;
-        options.check_cancelled()?;
-        if !meta.is_directory {
-            budget.run(&file.name, &mut writer, |writer| {
-                session.write_file_to(self, file, writer)
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Streams one independent member on the calling thread, between batches.
-    #[allow(clippy::too_many_arguments)]
-    fn extract_inline<F, B: Budget>(
-        &self,
-        file: &FileHeader,
-        options: crate::ArchiveReadOptions<'_>,
-        buffered_decode_limit: u64,
-        allowance: &B,
-        open: &mut F,
-        redirect: Option<&mut Redirect<'_>>,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        options.check_cancelled()?;
-        file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-        if let Some(redirection) = &file.redirection {
-            // As sequential extraction does, before any split check.
-            return match redirect {
-                Some(redirect) => publish_redirection(file, redirection, redirect, &options),
-                None => Ok(()),
-            };
-        }
-        let mut budget = crate::output_limit::OutputBudget::new(options);
-        let mut session =
-            DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
-        session.decoder.read_control = budget.control.clone();
-        self.stream_member(file, options, &mut budget, &mut session, |meta| open(meta))
     }
 
     /// Decodes independent members in bounded batches, emitting in archive order.
@@ -1355,463 +1120,347 @@ impl Archive {
     where
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
-        self.parallel_to_impl(options, &mut open, None, false, None)
+        member_batches::parallel(self, options, &mut open, Links::Skip, false, None)
     }
+}
 
-    /// Decodes independent members in bounded batches, emitting regular files and
-    /// redirections in archive order.
-    pub fn extract_to_parallel_buffered_with_redirections<F, R>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut open: F,
-        mut redirect: R,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    {
-        self.parallel_to_impl(options, &mut open, Some(&mut redirect), false, None)
-    }
-
-    /// As [`Self::extract_to_parallel_buffered`], and reports each redirection
-    /// to `redirect` in archive order, as [`Self::extract_to_with_redirections`]
-    /// does.
-    pub(crate) fn extract_parallel_with_redirections<F, R>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut open: F,
-        mut redirect: R,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-        R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-    {
-        self.parallel_to_impl(options, &mut open, Some(&mut redirect), false, None)
-    }
-
-    /// As [`Self::extract_parallel_with_redirections`], and tells `settled`
-    /// about every member `open` was called for, in archive order: `true` once
-    /// its output is written and verified and its writer dropped, `false` when
-    /// the open or the member failed, before the member error handler hears of
-    /// it. Writers can be written and dropped on worker threads, and members
-    /// after one can be opened before it settles, so a member is verified only
-    /// once it has settled. Redirections are reported only once every member
-    /// opened before them has settled. An error from `settled` is the member's
-    /// own. When the call fails, members opened and not settled are unverified.
-    pub(crate) fn extract_settled<F, R, S>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut open: F,
-        mut redirect: R,
-        mut settled: S,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write + Send>>,
-        R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-        S: FnMut(&ExtractedEntryMeta, bool) -> Result<()>,
-    {
-        let settling = Settling {
-            open: std::cell::RefCell::new(&mut open),
-            settled: std::cell::RefCell::new(&mut settled),
-            opened: std::cell::RefCell::new(None),
-        };
-        self.parallel_to_impl(
-            options,
-            &mut |meta| settling.open_tracked(meta),
-            Some(&mut redirect),
-            false,
-            Some(&settling),
-        )
-    }
-
-    pub(crate) fn test_to<F>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        mut tested: F,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<()>,
-    {
-        self.parallel_to_impl(
-            options,
-            &mut |meta| {
-                tested(meta)?;
-                Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-            },
-            None,
-            true,
-            None,
-        )
-    }
-
-    fn parallel_to_impl<F>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut F,
-        mut redirect: Option<&mut Redirect<'_>>,
-        verification: bool,
-        settling: Option<&Settling<'_>>,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        options.check_cancelled()?;
-        // Solid chains, ordered total-output charging and the shared scratch
-        // all need one session in archive order, as does salvage.
-        if options.rar50_scratch.is_some()
-            || options.max_total_output_bytes.is_some()
-            || options.salvage
-            || (options.auto_repair && !self.is_overlaid() && self.has_recovery_record())
+impl member_batches::Family for Archive {
+    type File = FileHeader;
+    type Meta = ExtractedEntryMeta;
+    // Solid chains and the shared scratch need one session in archive order.
+    fn needs_one_session(&self, options: &crate::ArchiveReadOptions<'_>) -> bool {
+        options.rar50_scratch.is_some()
             || self.main.is_solid()
-            || self
-                .files()
-                .any(|file| file.decoded_compression_info().is_ok_and(|info| info.solid))
-        {
-            let redirections = match &redirect {
-                Some(_) => Redirections::Emit,
-                None if verification => Redirections::Verify,
-                None => Redirections::Skip,
-            };
-            return self
-                .extract_to_impl(
-                    options,
-                    open,
-                    &mut |meta, redirection| match redirect.as_deref_mut() {
-                        Some(redirect) => redirect(meta, redirection),
-                        None => Ok(()),
-                    },
-                    redirections,
-                    None,
-                    None,
-                    settling,
-                )
-                .map(|_| ());
-        }
-
-        match options.max_reader_workspace_bytes {
-            Some(limit) => self.parallel_with(
-                options,
-                open,
-                redirect,
-                verification,
-                settling,
-                &Allowance::limited(limit),
-            ),
-            None => self.parallel_with(
-                options,
-                open,
-                redirect,
-                verification,
-                settling,
-                &Allowance::default(),
-            ),
-        }?;
-        options.check_cancelled()
+            || self.files().any(FileHeader::is_solid)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn parallel_with<F, B: member_batches::Workers>(
-        &self,
-        options: crate::ArchiveReadOptions<'_>,
-        open: &mut F,
-        mut redirect: Option<&mut Redirect<'_>>,
-        verification: bool,
-        settling: Option<&Settling<'_>>,
-        allowance: &B,
-    ) -> Result<()>
-    where
-        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    {
-        let buffered_decode_limit = rar50_buffered_decode_limit(options);
-        let publication = crate::read_control::ReadControl::for_options(&options);
-        let redirections = if verification {
-            Redirections::Verify
+    // The write lane hands outputs to other threads even where members open one at a time.
+    fn off_workers(&self, options: &crate::ArchiveReadOptions<'_>) -> member_batches::Settles {
+        if write_lane::starts(options) {
+            member_batches::Settles::Lane
         } else {
-            Redirections::Skip
-        };
-        // Outputs opened as members start and written on the workers. A
-        // limited workspace keeps writing each member as it is published.
-        let on_workers = settling.filter(|_| {
-            !B::LIMITED && crate::parallel::default_window() > 1 && crate::parallel::may_spawn()
-        });
-        let plan = |file: &FileHeader| {
-            if file.is_split_before() || file.is_split_after() {
-                // Fails inline, as sequential extraction does.
-                Plan::Inline
-            } else if file.is_directory()
-                || redirections.redirects(file)
-                || ((verification || on_workers.is_some())
-                    && (file.is_stored() || file.should_stream_decode(buffered_decode_limit)))
-            {
-                // Nothing buffered: verified as it is read or streamed to a sink.
-                Plan::Batch(0)
-            } else if file.should_stream_decode(buffered_decode_limit) {
-                // Its writer has to be open while it streams.
-                Plan::Inline
-            } else {
-                Plan::Batch(file.unpacked_size)
-            }
-        };
-        // What a member holds while it decodes, for workspace admission.
-        let hint = |file: &FileHeader| {
-            if file.is_directory() || redirections.redirects(file) {
+            member_batches::Settles::InOrder
+        }
+    }
+
+    fn capacity(&self, options: &crate::ArchiveReadOptions<'_>) -> u64 {
+        rar50_buffered_decode_limit(*options)
+    }
+
+    fn plan(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> Plan {
+        let buffered_decode_limit = run.capacity;
+        if file.is_split_before() || file.is_split_after() {
+            // Fails inline, as sequential extraction does.
+            Plan::Inline
+        } else if file.is_directory()
+            || redirects(run.links, file)
+            || ((run.verification || run.on_workers)
+                && (file.is_stored() || file.should_stream_decode(buffered_decode_limit)))
+        {
+            // Nothing buffered: verified as it is read or streamed to a sink.
+            Plan::Batch(0)
+        } else if file.should_stream_decode(buffered_decode_limit) {
+            // Its writer has to be open while it streams.
+            Plan::Inline
+        } else {
+            Plan::Batch(file.unpacked_size)
+        }
+    }
+
+    fn hint(&self, file: &FileHeader, run: &member_batches::Run<'_>) -> u64 {
+        if file.is_directory() || redirects(run.links, file) {
+            0
+        } else if file.is_stored() {
+            // Verified as it is read; otherwise buffered whole.
+            if run.verification || run.on_workers {
                 0
-            } else if file.is_stored() {
-                // Verified as it is read; otherwise buffered whole.
-                if verification || on_workers.is_some() {
-                    0
-                } else {
-                    file.unpacked_size
-                }
-            } else if file.should_stream_decode(buffered_decode_limit) {
-                file.streaming_workspace()
             } else {
-                // A buffered decode holds the whole output, even for a sink.
                 file.unpacked_size
-                    .saturating_add(file.packed_size())
-                    .saturating_add(8192)
             }
-        };
-        member_batches::run(
-            self.files(),
-            &mut (open, &mut redirect),
-            plan,
-            |ctx, members| {
-                if let Some(settling) = on_workers {
-                    return self.write_on_workers(
-                        members,
-                        options,
-                        buffered_decode_limit,
-                        allowance,
-                        &hint,
-                        settling,
-                        ctx.1.as_deref_mut(),
-                    );
-                }
-                allowance.batches(
-                    members,
-                    buffered_decode_limit,
-                    !verification,
-                    ctx,
-                    hint,
-                    || options.check_cancelled(),
-                    |file, local| {
-                        let decoded = decode_parallel_entry(
-                            self,
-                            file,
-                            buffered_decode_limit,
-                            options,
-                            verification,
-                            local,
-                        );
-                        match decoded {
-                            Err(error) if !holds_for_handler(&options, &error) => Err(error),
-                            decoded => Ok((file, decoded)),
-                        }
-                    },
-                    |(open, redirect), (file, entry)| {
-                        let published = entry.and_then(|entry| {
-                            let redirection = file
-                                .redirection
-                                .as_ref()
-                                .filter(|_| redirections.redirects(file));
-                            match (redirection, redirect.as_deref_mut()) {
-                                (Some(redirection), Some(redirect)) => {
-                                    publish_redirection(file, redirection, redirect, &options)
-                                }
-                                _ => member_batches::publish(
-                                    entry,
-                                    &mut **open,
-                                    &publication,
-                                    |meta| meta.name.clone(),
-                                    |_, _| Ok(false),
-                                ),
-                            }
-                        });
-                        let published = settled(settling, published);
-                        finish_independent(options, || crate::rar50_member(file), published)
-                    },
-                )
-            },
-            |(open, redirect), file| {
-                let extracted = self.extract_inline(
-                    file,
-                    options,
-                    buffered_decode_limit,
-                    allowance,
-                    *open,
-                    redirect.as_deref_mut(),
-                );
-                let extracted = settled(settling, extracted);
-                finish_independent(options, || crate::rar50_member(file), extracted)
-            },
+        } else if file.should_stream_decode(run.capacity) {
+            file.streaming_workspace()
+        } else {
+            // A buffered decode holds the whole output, even for a sink.
+            file.unpacked_size
+                .saturating_add(file.packed_size())
+                .saturating_add(8192)
+        }
+    }
+
+    fn is_link(&self, file: &FileHeader, _: &member_batches::Run<'_>) -> bool {
+        file.redirection.is_some()
+    }
+
+    fn link(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        _: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        mut links: Links<'_>,
+    ) -> Result<()> {
+        run.options.check_cancelled()?;
+        let budget = crate::output_limit::OutputBudget::new(run.options);
+        self.check(file, &file.metadata(), &budget, run.links, &run.options)?;
+        match &file.redirection {
+            Some(redirection) => links.emit_rar50(file, redirection, &run.options),
+            None => Ok(()),
+        }
+    }
+
+    fn meta(&self, file: &FileHeader) -> ExtractedEntryMeta {
+        file.metadata()
+    }
+
+    fn name(meta: &ExtractedEntryMeta) -> &[u8] {
+        &meta.name
+    }
+
+    fn check(
+        &self,
+        file: &FileHeader,
+        _: &ExtractedEntryMeta,
+        budget: &crate::output_limit::OutputBudget,
+        _: LinkMode,
+        options: &crate::ArchiveReadOptions<'_>,
+    ) -> Result<()> {
+        file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
+        file.check_output_limit(budget)
+    }
+
+    fn write(
+        &self,
+        file: &FileHeader,
+        meta: &ExtractedEntryMeta,
+        writer: Box<dyn Write + Send>,
+        run: &member_batches::Run<'_>,
+    ) -> Result<()> {
+        write_opened_entry(self, file, meta, writer, run)
+    }
+
+    fn decode(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        allowance: &Allowance,
+    ) -> Result<ParallelExtractedEntry> {
+        decode_parallel_entry(
+            self,
+            file,
+            run.capacity,
+            run.options,
+            run.links,
+            run.verification,
+            allowance,
+            &run.spares,
         )
     }
 
-    /// Runs `members` as [`member_batches::Workers::batches`] does for an
-    /// unlimited workspace, except that each member's output is opened on this
-    /// thread as the member is admitted, in archive order, and written and
-    /// closed on its worker; publishing it only settles it. A redirection
-    /// waits until every member before it has settled and is reported as it
-    /// is admitted, so the caller sees each link once the members before it
-    /// are verified and before any member after it is opened, as in
-    /// sequential extraction.
-    #[allow(clippy::too_many_arguments)]
-    fn write_on_workers<B: member_batches::Workers>(
+    fn publish(
         &self,
-        members: &[(&FileHeader, u64)],
-        options: crate::ArchiveReadOptions<'_>,
-        buffered_decode_limit: u64,
-        allowance: &B,
-        hint: &impl Fn(&FileHeader) -> u64,
-        settling: &Settling<'_>,
-        mut redirect: Option<&mut Redirect<'_>>,
-    ) -> Result<usize> {
-        options.check_cancelled()?;
-        let window = crate::parallel::default_window().max(1);
-        let running_limit = member_batches::running_workspace();
-        // The buffered output and the workspace of the members running.
-        // Nothing is held once a member is written.
-        let held = std::cell::Cell::new((0u128, 0u128));
-        let fits = |held: u128, more: u64, limit: u64| {
-            held == 0 || held + u128::from(more) <= u128::from(limit)
-        };
-        // Once a member fails before it is decoded, as when its output cannot
-        // be opened, nothing after it is opened until it has settled.
-        let failed = std::cell::Cell::new(false);
-        crate::parallel::map_ordered_with_tickets(
-            members,
-            window,
-            |(file, cost), idle| {
-                let workspace = hint(file);
-                let (bytes, running) = held.get();
-                let admitted = idle
-                    || (!failed.get()
-                        && file.redirection.is_none()
-                        && fits(bytes, cost, buffered_decode_limit)
-                        && fits(running, workspace, running_limit));
-                if !admitted {
-                    return None;
-                }
-                held.set((bytes + u128::from(cost), running + u128::from(workspace)));
-                let ticket = Ticket::admit(file, options, settling, redirect.as_deref_mut());
-                failed.set(ticket.failed());
-                Some(ticket)
-            },
-            |(file, cost)| {
-                let (bytes, running) = held.get();
-                held.set((bytes - u128::from(cost), running - u128::from(hint(file))));
-            },
-            |_| {},
-            |(file, _), ticket| {
-                let written = match ticket {
-                    Ticket::Refused(error) => Written::Unopened(Err(error)),
-                    Ticket::Linked(result) => Written::Unopened(result),
-                    Ticket::Opened(meta, Ok(writer)) => {
-                        let result = write_opened_entry(
-                            self,
-                            file,
-                            &meta,
-                            writer,
-                            buffered_decode_limit,
-                            options,
-                            allowance,
-                        );
-                        Written::Opened(meta, result)
-                    }
-                    // Raised as the member settles, as when it was published.
-                    Ticket::Opened(meta, Err(error)) => {
-                        return Ok((file, Written::Opened(meta, Err(error))))
-                    }
-                };
-                match written {
-                    Written::Unopened(Err(error)) | Written::Opened(_, Err(error))
-                        if !holds_for_handler(&options, &error) =>
-                    {
-                        Err(error)
-                    }
-                    written => Ok((file, written)),
-                }
-            },
-            |(file, written)| {
-                let result = match written {
-                    Written::Unopened(result) => result,
-                    Written::Opened(meta, result) => settling.settle(&meta, result),
-                };
-                finish_independent(options, || crate::rar50_member(file), result)
-            },
-        )?;
-        Ok(members.len())
+        file: &FileHeader,
+        decoded: ParallelExtractedEntry,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        mut links: Links<'_>,
+    ) -> Result<()> {
+        let redirection = file
+            .redirection
+            .as_ref()
+            .filter(|_| redirects(run.links, file));
+        match (redirection, run.links) {
+            (Some(redirection), LinkMode::Emit) => {
+                links.emit_rar50(file, redirection, &run.options)
+            }
+            _ => member_batches::publish(
+                decoded,
+                open,
+                &run.publication,
+                &run.spares,
+                |meta| &meta.name,
+                |_, _| Ok(false),
+            ),
+        }
+    }
+
+    fn inline(
+        &self,
+        file: &FileHeader,
+        run: &member_batches::Run<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Links<'_>,
+    ) -> Result<()> {
+        member_batches::inline(self, file, run, open, links)
+    }
+
+    fn member(file: &FileHeader) -> crate::ArchiveMember {
+        crate::rar50_member(file)
+    }
+
+    fn common(meta: &ExtractedEntryMeta) -> crate::ExtractedEntryMeta {
+        crate::rar50_meta(meta)
     }
 }
 
-/// What a member admitted by [`Archive::write_on_workers`] takes to its worker.
-#[allow(clippy::large_enum_variant)]
-enum Ticket {
-    /// Failed before its output was opened.
-    Refused(Error),
-    /// A redirection, reported as it was admitted.
-    Linked(Result<()>),
-    /// Its output, or why that could not be opened.
-    Opened(ExtractedEntryMeta, Result<Box<dyn Write + Send>>),
-}
+impl member_batches::Sequential for Archive {
+    type Session<'o> = DecoderSession<'o>;
 
-impl Ticket {
-    /// Checks a member and opens its output, or reports its redirection, with
-    /// the checks sequential extraction makes first.
-    fn admit(
+    fn solid(&self) -> bool {
+        self.main.is_solid() || self.files().any(FileHeader::is_solid)
+    }
+
+    fn files(&self) -> Vec<&FileHeader> {
+        Archive::files(self).collect()
+    }
+
+    fn bound_read_ahead(&self, bound: bool) -> Option<crate::source::FileReadAheadLimit<'_>> {
+        self.source.bound_file_read_ahead(bound)
+    }
+
+    fn session<'o>(
+        &self,
+        options: &crate::ArchiveReadOptions<'o>,
+        allowance: &Allowance,
+        control: &crate::read_control::ReadControl,
+    ) -> DecoderSession<'o> {
+        let mut session = DecoderSession::with_allowance(
+            options.password,
+            rar50_buffered_decode_limit(*options),
+            allowance,
+        );
+        session.decoder.read_control = control.clone();
+        session.scratch = options.rar50_scratch;
+        session
+    }
+
+    fn start_on<'o>(session: &mut DecoderSession<'o>, spares: &'o Spares, file: &FileHeader) {
+        session.start_on(spares, file);
+    }
+
+    fn finish_on(session: DecoderSession<'_>) {
+        session.finish_on();
+    }
+
+    fn passed_over(session: &mut DecoderSession<'_>) {
+        session.passed_over();
+    }
+
+    fn is_split(file: &FileHeader) -> bool {
+        file.is_split_before() || file.is_split_after()
+    }
+
+    fn split_error(&self) -> Error {
+        Error::InvalidHeader("RAR 5 split entry requires multivolume extraction")
+    }
+
+    fn is_directory(meta: &ExtractedEntryMeta) -> bool {
+        meta.is_directory
+    }
+
+    fn decode_into(
+        &self,
+        file: &FileHeader,
+        session: &mut DecoderSession<'_>,
+        writer: &mut dyn Write,
+    ) -> Result<()> {
+        session.write_file_to(self, file, writer)
+    }
+
+    fn link_member(
+        &self,
         file: &FileHeader,
         options: crate::ArchiveReadOptions<'_>,
-        settling: &Settling<'_>,
-        redirect: Option<&mut Redirect<'_>>,
-    ) -> Self {
-        let checked = options.check_cancelled().and_then(|()| {
-            file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
-            file.check_output_limit(&crate::output_limit::OutputBudget::new(options))
-        });
-        if let Err(error) = checked {
-            return Self::Refused(error);
-        }
-        if let Some(redirection) = &file.redirection {
-            return Self::Linked(match redirect {
-                Some(redirect) => publish_redirection(file, redirection, redirect, &options),
-                None => Ok(()),
-            });
-        }
-        let meta = file.metadata();
-        let opened = settling
-            .open(&meta)
-            .and_then(|writer| options.check_cancelled().map(|()| writer));
-        Self::Opened(meta, opened)
+        _: &mut crate::output_limit::OutputBudget,
+        _: &mut DecoderSession<'_>,
+        links: &mut Links<'_>,
+        selected: bool,
+    ) -> Option<Result<()>> {
+        let redirection = file
+            .redirection
+            .as_ref()
+            .filter(|_| redirects(links.mode(), file))?;
+        Some(if selected && links.mode() != LinkMode::Emit {
+            Err(file.entry_error(
+                "selecting",
+                Error::UnsupportedFeature {
+                    version: crate::ArchiveVersion::Rar50,
+                    feature: "extracting redirections through extraction control",
+                },
+            ))
+        } else {
+            links.emit_rar50(file, redirection, &options)
+        })
     }
 
-    fn failed(&self) -> bool {
-        matches!(
+    fn read_ahead(&self, session: &mut DecoderSession<'_>, files: &[&FileHeader], index: usize) {
+        session.read_ahead(self, files, index);
+    }
+
+    fn can_auto_repair(&self) -> bool {
+        !self.is_overlaid() && self.has_recovery_record()
+    }
+
+    fn is_overlaid(&self) -> bool {
+        Archive::is_overlaid(self)
+    }
+
+    fn auto_repaired(&self, options: crate::ArchiveReadOptions<'_>) -> Result<Self> {
+        Archive::auto_repaired(self, options)
+    }
+
+    fn stage_size_for_lazy_repair(&self, file: &FileHeader) -> Option<u64> {
+        if file.is_directory() || file.is_redirection() {
+            None
+        } else {
+            file.known_unpacked_size()
+        }
+    }
+
+    fn replay_for_solid_repair(
+        &self,
+        file: &FileHeader,
+        session: &mut DecoderSession<'_>,
+    ) -> Result<()> {
+        if !file.is_directory() && !file.is_redirection() && !file.is_stored() {
+            let mut sink = std::io::sink();
+            session.write_file_to(self, file, &mut sink)?;
+        }
+        Ok(())
+    }
+
+    // Settled extraction writes buffered solid members on the lane, unless a selector supplies writers.
+    fn sequential(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        open: &mut member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        links: Links<'_>,
+        selector: Option<&mut crate::extraction_control::Selector<'_>>,
+        on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
+        settling: Option<&Settling<'_>>,
+    ) -> Result<crate::ExtractionOutcome> {
+        let selecting = selector.is_some();
+        member_batches::extract_sequential(
             self,
-            Self::Refused(_) | Self::Linked(Err(_)) | Self::Opened(_, Err(_))
+            options,
+            &options.reader_allowance(),
+            open,
+            links,
+            selector,
+            on_error,
+            settling,
+            |budget| Lane::start(settling.filter(|_| !selecting), options, budget),
         )
     }
-}
-
-/// What a worker hands back to [`Archive::write_on_workers`].
-#[allow(clippy::large_enum_variant)]
-enum Written {
-    /// A redirection, or a member that failed before its output was opened.
-    Unopened(Result<()>),
-    /// A member whose output was opened, and whether it was written and verified.
-    Opened(ExtractedEntryMeta, Result<()>),
 }
 
 /// Writes one member to the output opened for it and closes it, on a worker.
-fn write_opened_entry<B: Budget>(
+fn write_opened_entry(
     archive: &Archive,
     file: &FileHeader,
     meta: &ExtractedEntryMeta,
-    mut writer: Box<dyn Write + Send>,
-    buffered_decode_limit: u64,
-    options: crate::ArchiveReadOptions<'_>,
-    allowance: &B,
+    writer: Box<dyn Write + Send>,
+    run: &member_batches::Run<'_>,
 ) -> Result<()> {
+    let (buffered_decode_limit, options, allowance) = (run.capacity, run.options, &run.allowance);
     options.check_cancelled()?;
     if meta.is_directory {
         return Ok(());
@@ -1820,9 +1469,10 @@ fn write_opened_entry<B: Budget>(
     let mut session =
         DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
     session.decoder.read_control = budget.control.clone();
+    session.start_on(&run.spares, file);
     // As for a buffered worker in `decode_parallel_entry`: the output is
     // written from the decoded copy, so the dictionary need not keep it.
-    let history = if !B::LIMITED
+    let history = if !allowance.is_limited()
         && !archive.main.is_solid()
         && !file.is_stored()
         && !file.should_stream_decode(buffered_decode_limit)
@@ -1831,98 +1481,34 @@ fn write_opened_entry<B: Budget>(
     } else {
         HistoryRetention::Retain
     };
-    budget.run(&file.name, &mut writer, |writer| {
+    let written = budget.run_verified(&file.name, writer, |writer| {
         session.write_file_to_with_history(archive, file, writer, history)
-    })?;
-    // An output can be created only once it is used, as one with nothing
-    // written; flushing it makes its failure this member's.
-    writer.flush()?;
-    drop(writer);
+    });
+    session.finish_on();
+    written?;
     options.check_cancelled()
 }
 
-/// The caller's callbacks for [`Archive::extract_settled`].
-pub(crate) struct Settling<'a> {
-    open: std::cell::RefCell<&'a mut OpenSend<'a>>,
-    settled: std::cell::RefCell<&'a mut Settle<'a>>,
-    /// The member a path writing on this thread opened last, until it settles.
-    opened: std::cell::RefCell<Option<ExtractedEntryMeta>>,
-}
+pub(crate) type Settling<'a> = member_batches::Settling<'a, ExtractedEntryMeta>;
 
-type OpenSend<'a> = dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write + Send>> + 'a;
-type Settle<'a> = dyn FnMut(&ExtractedEntryMeta, bool) -> Result<()> + 'a;
+type ParallelExtractedEntry = member_batches::Decoded<ExtractedEntryMeta>;
 
-impl Settling<'_> {
-    fn open(&self, meta: &ExtractedEntryMeta) -> Result<Box<dyn Write + Send>> {
-        (self.open.borrow_mut())(meta)
-    }
-
-    /// Opens a member's output for a path that writes it on this thread, and
-    /// remembers to settle it.
-    fn open_tracked(&self, meta: &ExtractedEntryMeta) -> Result<Box<dyn Write>> {
-        *self.opened.borrow_mut() = Some(meta.clone());
-        self.open(meta).map(|writer| writer as Box<dyn Write>)
-    }
-
-    fn settle(&self, meta: &ExtractedEntryMeta, result: Result<()>) -> Result<()> {
-        let mut settled = self.settled.borrow_mut();
-        match result {
-            Ok(()) => settled(meta, true),
-            Err(error) => {
-                settled(meta, false)?;
-                Err(error)
-            }
-        }
-    }
-}
-
-/// Settles the member a path writing on this thread opened, if it opened one.
-fn settled(settling: Option<&Settling<'_>>, result: Result<()>) -> Result<()> {
-    let Some(settling) = settling else {
-        return result;
-    };
-    let opened = settling.opened.borrow_mut().take();
-    match opened {
-        Some(meta) => settling.settle(&meta, result),
-        None => result,
-    }
-}
-
-type Redirect<'a> = dyn FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()> + 'a;
-
-/// Reports a redirection between the cancellation checks sequential
-/// extraction makes around it.
-fn publish_redirection(
-    file: &FileHeader,
-    redirection: &FileRedirection,
-    redirect: &mut Redirect<'_>,
-    options: &crate::ArchiveReadOptions<'_>,
-) -> Result<()> {
-    options.check_cancelled()?;
-    redirect(&file.metadata(), redirection)?;
-    options.check_cancelled()
-}
-
-type ParallelExtractedEntry<B> = member_batches::Decoded<ExtractedEntryMeta, B>;
-
-fn decode_parallel_entry<B: Budget>(
+#[allow(clippy::too_many_arguments)]
+fn decode_parallel_entry(
     archive: &Archive,
     file: &FileHeader,
     buffered_decode_limit: u64,
     options: crate::ArchiveReadOptions<'_>,
+    links: LinkMode,
     verification: bool,
-    allowance: &B,
-) -> Result<ParallelExtractedEntry<B>> {
+    allowance: &Allowance,
+    spares: &Spares,
+) -> Result<ParallelExtractedEntry> {
     options.check_cancelled()?;
     let mut budget = crate::output_limit::OutputBudget::new(options);
     file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
     file.check_output_limit(&budget)?;
-    let redirections = if verification {
-        Redirections::Verify
-    } else {
-        Redirections::Skip
-    };
-    if redirections.redirects(file) {
+    if redirects(links, file) {
         // Redirections are not extracted here, as in sequential extraction.
         return Ok(ParallelExtractedEntry::Nothing);
     }
@@ -1936,10 +1522,11 @@ fn decode_parallel_entry<B: Budget>(
         DecoderSession::with_allowance(options.password, buffered_decode_limit, allowance);
     session.decoder.read_control = budget.control.clone();
     session.scratch = options.rar50_scratch;
+    session.start_on(spares, file);
     // Only a disposable buffered worker can omit the final dictionary copy.
     // Compression metadata is still validated at its original decode boundary;
     // ReaderState also forces retention for solid and limited decoding.
-    let history = if !B::LIMITED
+    let history = if !allowance.is_limited()
         && !archive.main.is_solid()
         && !file.is_split_before()
         && !file.is_split_after()
@@ -1951,17 +1538,18 @@ fn decode_parallel_entry<B: Budget>(
     } else {
         HistoryRetention::Retain
     };
-    if verification {
-        budget.run(&file.name, std::io::sink(), |writer| {
-            session.write_file_to_with_history(archive, file, writer, history)
-        })?;
-        return Ok(ParallelExtractedEntry::Opened(meta));
-    }
-    let mut data = Buffer::new(allowance);
-    budget.run(&file.name, &mut data, |writer| {
-        session.write_file_to_with_history(archive, file, writer, history)
-    })?;
-    Ok(ParallelExtractedEntry::File { meta, data })
+    let decoded = ParallelExtractedEntry::decode(
+        meta,
+        &file.name,
+        verification,
+        &mut budget,
+        allowance,
+        spares,
+        file.unpacked_size,
+        |writer| session.write_file_to_with_history(archive, file, writer, history),
+    );
+    session.finish_on();
+    decoded
 }
 
 /// Archive comments have never had their checksum checked; member comments always have.
@@ -1971,26 +1559,32 @@ pub(crate) enum CommentChecksum {
     Verify,
 }
 
-struct DecodedData<B: Budget = Allowance> {
-    data: Buffer<u8, B>,
+struct DecodedData {
+    data: Buffer<u8>,
     keys: Option<Rar50Keys>,
 }
 
-struct DecoderSession<'a, B: Budget = Allowance> {
-    decoder: ReaderState<B>,
-    allowance: B,
+pub(crate) struct DecoderSession<'a> {
+    decoder: ReaderState,
+    allowance: Allowance,
     password: Option<&'a [u8]>,
     buffered_decode_limit: u64,
     scratch: Option<&'a crate::Rar50Scratch>,
+    spares: Option<&'a Spares>,
     // Set by a failed compressed member; a solid successor has no history.
     solid_chain_broken: bool,
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    ahead: solid_ahead::SolidAhead,
 }
 
-impl<'a, B: Budget> DecoderSession<'a, B> {
+impl<'a> DecoderSession<'a> {
     fn with_allowance(
         password: Option<&'a [u8]>,
         buffered_decode_limit: u64,
-        allowance: &B,
+        allowance: &Allowance,
     ) -> Self {
         Self {
             decoder: ReaderState::new(allowance),
@@ -1998,7 +1592,39 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
             password,
             buffered_decode_limit,
             scratch: None,
+            spares: None,
             solid_chain_broken: false,
+            #[cfg(all(
+                feature = "parallel",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            ahead: solid_ahead::SolidAhead::Undecided,
+        }
+    }
+
+    /// For an independent member, so a run's allocations outlive its members.
+    fn start_on(&mut self, spares: &'a Spares, file: &FileHeader) {
+        self.spares = Some(spares);
+        let spare = self.take_spare(file.unpacked_size);
+        self.decoder.reuse_allocation(spare);
+    }
+
+    fn finish_on(mut self) {
+        let allocation = self.decoder.take_allocation();
+        self.give_spare(allocation);
+    }
+
+    fn take_spare(&self, wanted: u64) -> Buffer<u8> {
+        let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
+        self.spares.map_or_else(
+            || Buffer::new(&self.allowance),
+            |spares| spares.take(wanted, &self.allowance),
+        )
+    }
+
+    fn give_spare(&self, buffer: Buffer<u8>) {
+        if let Some(spares) = self.spares {
+            spares.give(buffer);
         }
     }
 
@@ -2013,7 +1639,7 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
         file: &FileHeader,
         decode: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if file.compression_info & 0x40 != 0 && self.solid_chain_broken {
+        if file.is_solid() && self.solid_chain_broken {
             return Err(file.entry_error("decoding", Error::BrokenSolidChain));
         }
         let result = decode(self);
@@ -2059,43 +1685,78 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
             );
         }
         self.guard_solid_chain(file, |session| {
-            if file.should_stream_decode(session.buffered_decode_limit) {
-                return session.stream_file_to(archive, file, writer);
-            }
-            let decoded = match session.decoded_file_data(archive, file, history) {
-                Ok(decoded) => decoded,
-                Err(error) => {
-                    // Salvage delivers what decoded before the failure.
-                    if let Some(partial) = session.decoder.take_salvaged() {
-                        writer
-                            .write_all(&partial)
-                            .map_err(Error::from)
-                            .map_err(|error| file.entry_error("writing", error))?;
-                    }
-                    return Err(file.entry_error("decoding", error));
-                }
-            };
-            let verified = file.salvaged_result(
-                &session.decoder,
-                file.ended_early_result(
-                    &session.decoder,
-                    file.verify_integrity_with_keys(&decoded.data, decoded.keys.as_ref()),
-                ),
-            );
-            // A whole member that strict sizes fail is still written, and
-            // salvage writes every member.
-            if verified.as_ref().is_err_and(|error| {
-                !matches!(error, Error::MemberEndedEarly { .. })
-                    && !session.decoder.read_control.salvage()
-            }) {
-                return verified.map_err(|error| file.entry_error("verifying", error));
-            }
-            writer
-                .write_all(&decoded.data)
-                .map_err(Error::from)
-                .map_err(|error| file.entry_error("writing", error))?;
-            verified.map_err(|error| file.entry_error("verifying", error))
+            session.claim_ahead(file);
+            let result = session.write_compressed_to(archive, file, writer, history);
+            session.settle_ahead(file, result.is_ok());
+            result
         })
+    }
+
+    fn write_compressed_to(
+        &mut self,
+        archive: &Archive,
+        file: &FileHeader,
+        writer: &mut dyn Write,
+        history: HistoryRetention,
+    ) -> Result<()> {
+        if file.should_stream_decode(self.buffered_decode_limit) {
+            return self.stream_file_to(archive, file, writer);
+        }
+        let (data, verified) = self.decode_checked(archive, file, history, writer)?;
+        writer
+            .write_all(&data)
+            .map_err(Error::from)
+            .map_err(|error| file.entry_error("writing", error))?;
+        // A decoder that kept no history lent it its allocation, so `data` can go back.
+        if self.decoder.holds_no_allocation() {
+            self.give_spare(data);
+        }
+        verified
+    }
+
+    /// A buffered member's output, when it is to be written, and the result
+    /// to report once it has been.
+    fn decode_checked(
+        &mut self,
+        archive: &Archive,
+        file: &FileHeader,
+        history: HistoryRetention,
+        salvaged: &mut dyn Write,
+    ) -> Result<(Buffer<u8>, Result<()>)> {
+        let decoded = match self.decoded_file_data(archive, file, history) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                // Salvage delivers what decoded before the failure.
+                if let Some(partial) = self.decoder.take_salvaged() {
+                    salvaged
+                        .write_all(&partial)
+                        .map_err(Error::from)
+                        .map_err(|error| file.entry_error("writing", error))?;
+                }
+                return Err(file.entry_error("decoding", error));
+            }
+        };
+        let verified = file.salvaged_result(
+            &self.decoder,
+            file.ended_early_result(
+                &self.decoder,
+                file.verify_integrity_with_keys(&decoded.data, decoded.keys.as_ref()),
+            ),
+        );
+        // A whole member that strict sizes fail is still written, and
+        // salvage writes every member.
+        match verified {
+            Err(error)
+                if !matches!(error, Error::MemberEndedEarly { .. })
+                    && !self.decoder.read_control.salvage() =>
+            {
+                Err(file.entry_error("verifying", error))
+            }
+            verified => Ok((
+                decoded.data,
+                verified.map_err(|error| file.entry_error("verifying", error)),
+            )),
+        }
     }
 
     fn stream_file_to(
@@ -2105,9 +1766,7 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
         writer: &mut dyn Write,
     ) -> Result<()> {
         // Read just the solid flag here; full header validation stays in decode.
-        let mut streaming_decoder = self
-            .decoder
-            .take_for_stream(file.compression_info & 0x40 != 0);
+        let mut streaming_decoder = self.decoder.take_for_stream(file.is_solid());
         let (mut packed, keys) = file
             .packed_reader_with_allowance(
                 archive,
@@ -2116,7 +1775,7 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
                 &self.allowance,
             )
             .map_err(|error| file.entry_error("reading", error))?;
-        let result = file.stream_packed_with_crc_policy::<true, _, _>(
+        let result = file.stream_packed_with_crc_policy::<true>(
             &mut packed,
             keys.as_ref(),
             &mut streaming_decoder,
@@ -2139,18 +1798,33 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
         archive: &Archive,
         file: &FileHeader,
         history: HistoryRetention,
-    ) -> Result<DecodedData<B>> {
-        file.decoded_data_with_decoder_and_history(
+    ) -> Result<DecodedData> {
+        let mut packed = self.take_spare(file.packed_size());
+        let decoded = file.decoded_data_with_decoder_and_history(
             archive,
             &mut self.decoder,
             self.password,
             &archive.key_cache,
             history,
-        )
+            &mut packed,
+        );
+        self.give_spare(packed);
+        decoded
     }
 }
 
-impl<'a> DecoderSession<'a, Allowance> {
+#[cfg(not(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+)))]
+impl DecoderSession<'_> {
+    fn read_ahead(&mut self, _archive: &Archive, _files: &[&FileHeader], _index: usize) {}
+    fn claim_ahead(&mut self, _file: &FileHeader) {}
+    fn settle_ahead(&mut self, _file: &FileHeader, _decoded: bool) {}
+    fn end_volume(&mut self) {}
+}
+
+impl<'a> DecoderSession<'a> {
     fn new_with_password(password: Option<&'a [u8]>, buffered_decode_limit: u64) -> Self {
         Self::with_allowance(password, buffered_decode_limit, &Allowance::default())
     }
@@ -2195,65 +1869,31 @@ where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
     options.check_cancelled()?;
-    extract_volumes_to_impl(
-        volumes,
-        options,
-        &mut open,
-        &mut |_, _| Ok(()),
-        Redirections::Skip,
-        None,
-    )
+    extract_volumes(volumes, options, &mut open, Links::Skip, None)
 }
 
-pub(crate) fn test_volumes_to<F>(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    mut tested: F,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<()>,
-{
-    options.check_cancelled()?;
-    extract_volumes_to_impl(
-        volumes,
-        options,
-        &mut |meta| {
-            tested(meta)?;
-            Ok(Box::new(std::io::sink()) as Box<dyn Write>)
-        },
-        &mut |_, _| Ok(()),
-        Redirections::Verify,
-        None,
-    )
-}
-
+/// Reports each redirection as [`Archive::extract_to_with_redirections`] does.
 pub fn extract_volumes_to_with_redirections<F, R>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     mut open: F,
-    mut redirect: R,
+    redirect: R,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
 {
     options.check_cancelled()?;
-    extract_volumes_to_impl(
-        volumes,
-        options,
-        &mut open,
-        &mut redirect,
-        Redirections::Emit,
-        None,
-    )
+    let mut link = redirection_records(volumes.iter().flat_map(Archive::files), redirect);
+    extract_volumes(volumes, options, &mut open, Links::Emit(&mut link), None)
 }
 
 pub fn extract_volumes_to_with_redirections_and_errors<F, R, E>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     mut open: F,
-    mut redirect: R,
-    on_error: E,
+    redirect: R,
+    mut on_error: E,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
@@ -2261,14 +1901,13 @@ where
     E: FnMut(&crate::ArchiveMember, &Error) -> Result<crate::ExtractionErrorAction>,
 {
     options.check_cancelled()?;
-    let mut err_handler = on_error;
-    extract_volumes_to_impl(
+    let mut link = redirection_records(volumes.iter().flat_map(Archive::files), redirect);
+    extract_volumes(
         volumes,
         options,
         &mut open,
-        &mut redirect,
-        Redirections::Emit,
-        Some(&mut err_handler),
+        Links::Emit(&mut link),
+        Some(&mut on_error),
     )
 }
 
@@ -2276,36 +1915,29 @@ pub fn extract_volumes_to_with_errors<F, E>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     mut open: F,
-    on_error: E,
+    mut on_error: E,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     E: FnMut(&crate::ArchiveMember, &Error) -> Result<crate::ExtractionErrorAction>,
 {
     options.check_cancelled()?;
-    let mut err_handler = on_error;
-    extract_volumes_to_impl(
+    extract_volumes(
         volumes,
         options,
         &mut open,
-        &mut |_, _| Ok(()),
-        Redirections::Skip,
-        Some(&mut err_handler),
+        Links::Skip,
+        Some(&mut on_error),
     )
 }
 
-fn extract_volumes_to_impl<F, R>(
+fn extract_volumes(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
-    open: &mut F,
-    redirect: &mut R,
-    redirections: Redirections,
+    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    links: Links<'_>,
     on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-{
+) -> Result<()> {
     let mut volumes = volumes.iter().map(|v| {
         if options.auto_repair && !v.is_overlaid() && v.has_recovery_record() {
             v.auto_repaired(options)
@@ -2314,55 +1946,7 @@ where
         }
     });
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    extract_from_feed_with_errors(&mut feed, options, open, redirect, redirections, on_error)
-}
-
-pub(crate) fn extract_from_feed<F, R>(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut F,
-    redirect: &mut R,
-    redirections: Redirections,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-{
-    extract_from_feed_with_errors(feed, options, open, redirect, redirections, None)
-}
-
-fn extract_from_feed_with_errors<F, R>(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: &mut F,
-    redirect: &mut R,
-    redirections: Redirections,
-    on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-    R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
-{
-    if let Some(limit) = options.max_reader_workspace_bytes {
-        return volumes::extract(
-            feed,
-            options,
-            open,
-            redirect,
-            redirections,
-            on_error,
-            &Allowance::limited(limit),
-        );
-    }
-    volumes::extract(
-        feed,
-        options,
-        open,
-        redirect,
-        redirections,
-        on_error,
-        &Allowance::default(),
-    )
+    crate::volume_extract::extract(&mut feed, options, open, links, None, on_error)
 }
 
 fn validate_split_fragment(file: &FileHeader, password: Option<&[u8]>) -> Result<()> {
@@ -2432,11 +2016,15 @@ impl<F: FnMut(&[u8])> Write for UpdateSink<F> {
     }
 }
 
-enum PackedReader<R, B: Budget = Allowance> {
-    Plain(R),
-    Encrypted(Boxed<Rar50DecryptingReader<R>, B>),
+pub(crate) fn packed_bytes(bytes: &[u8]) -> impl Read + '_ {
+    PackedReader::Plain(LazyChain::bytes(bytes))
 }
-impl<R: Read, B: Budget> Read for PackedReader<R, B> {
+
+enum PackedReader<'a> {
+    Plain(LazyChain<'a>),
+    Encrypted(Boxed<Rar50DecryptingReader<LazyChain<'a>>>),
+}
+impl Read for PackedReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(reader) => reader.read(out),
@@ -2449,26 +2037,24 @@ impl<R: Read, B: Budget> Read for PackedReader<R, B> {
 type Rar50DecryptingReader<R> = crate::crypto::unavailable::Reader<R>;
 
 #[cfg(feature = "encryption")]
-const DECRYPT_WINDOW: usize = 64 * 1024;
+type Rar50DecryptingReader<R> = crate::crypto::reader::DecryptingReader<R, Rar50Cipher>;
 
-/// Decrypts a RAR 5 AES-256-CBC payload as it is read.
-///
-/// The source is usually an unbuffered `File::take`, so every `read` here is a
-/// syscall, and this reads a window rather than one 16-byte AES block at a time.
-///
-/// `window[pos..plain_end]` is decrypted and not yet handed out, and
-/// `window[plain_end..filled]` is ciphertext short of a whole block.
 #[cfg(feature = "encryption")]
-struct Rar50DecryptingReader<R> {
-    inner: R,
-    cipher: Rar50Cipher,
-    window: [u8; DECRYPT_WINDOW],
-    pos: usize,
-    plain_end: usize,
-    filled: usize,
-    /// Salvaging a member whose volumes gave out: the cipher block cut at
-    /// the gap ends the stream rather than failing the read.
-    drop_cut_block: bool,
+impl crate::crypto::reader::PayloadCipher for Rar50Cipher {
+    fn block_len(&self) -> usize {
+        16
+    }
+
+    fn decrypt(&mut self, data: &mut [u8]) {
+        self.decrypt_in_place(data).expect("data is whole blocks");
+    }
+
+    fn cut_block(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "truncated RAR 5 encrypted stream",
+        )
+    }
 }
 
 #[cfg(feature = "encryption")]
@@ -2478,73 +2064,7 @@ impl<R: Read> Rar50DecryptingReader<R> {
     }
 
     fn new(inner: R, key: [u8; 32], iv: [u8; 16]) -> Self {
-        Self {
-            inner,
-            cipher: Rar50Cipher::new(key, iv),
-            window: [0; DECRYPT_WINDOW],
-            pos: 0,
-            plain_end: 0,
-            filled: 0,
-            drop_cut_block: false,
-        }
-    }
-
-    /// Ends the stream at a final partial cipher block instead of failing.
-    /// Only for salvage, where the walk stops a member's data at a missing
-    /// volume, wherever in a block that falls. The whole blocks before it
-    /// still decrypt, and the member's own failure is still reported.
-    pub(super) fn dropping_cut_block(mut self, drop: bool) -> Self {
-        self.drop_cut_block = drop;
-        self
-    }
-
-    /// Refills the window once everything decrypted has been handed out.
-    /// Returns false at a clean end of stream.
-    fn fill_window(&mut self) -> std::io::Result<bool> {
-        self.window.copy_within(self.plain_end..self.filled, 0);
-        self.filled -= self.plain_end;
-        self.pos = 0;
-        self.plain_end = 0;
-        // Stops at one whole block, not a full window, so a source that
-        // returns short reads is never waited on for more than is needed.
-        // Bytes already read stay in the window if the source errors, so a
-        // retry (read_to_end retries Interrupted) loses nothing.
-        while self.filled < 16 {
-            let count = self.inner.read(&mut self.window[self.filled..])?;
-            if count == 0 {
-                if self.filled == 0 || self.drop_cut_block {
-                    self.filled = 0;
-                    return Ok(false);
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "truncated RAR 5 encrypted stream",
-                ));
-            }
-            self.filled += count;
-        }
-        let whole = self.filled / 16 * 16;
-        self.cipher
-            .decrypt_in_place(&mut self.window[..whole])
-            .expect("window is decrypted in whole blocks");
-        self.plain_end = whole;
-        Ok(true)
-    }
-}
-
-#[cfg(feature = "encryption")]
-impl<R: Read> Read for Rar50DecryptingReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        if self.pos == self.plain_end && !self.fill_window()? {
-            return Ok(0);
-        }
-        let count = out.len().min(self.plain_end - self.pos);
-        out[..count].copy_from_slice(&self.window[self.pos..self.pos + count]);
-        self.pos += count;
-        Ok(count)
+        Self::with_cipher(inner, Rar50Cipher::new(key, iv))
     }
 }
 
@@ -2619,7 +2139,7 @@ mod tests {
                         .source
                         .owned_range_reader(first.block.data_range.clone())?;
                     let _reader = volumes::packed_reader(
-                        crate::volume_extract::LazyChain::new(walk, reader),
+                        LazyChain::new(&mut *walk, reader),
                         Some(&decryptor),
                         budget,
                         false,
@@ -2671,15 +2191,15 @@ mod tests {
     }
 
     fn refuse_each_reader_session_allocation(
-        mut run: impl FnMut(&crate::codec::workspace::RefusingBudget) -> Result<()>,
+        mut run: impl FnMut(&crate::codec::workspace::Allowance) -> Result<()>,
     ) {
-        use crate::codec::workspace::RefusingBudget;
-        let baseline = RefusingBudget::new(usize::MAX);
+        use crate::codec::workspace::Allowance;
+        let baseline = Allowance::refusing(usize::MAX);
         run(&baseline).unwrap();
         assert_eq!(baseline.used(), 0);
         assert!(baseline.attempts() > 0);
         for index in 0..baseline.attempts() {
-            let budget = RefusingBudget::new(index);
+            let budget = Allowance::refusing(index);
             let error = run(&budget).unwrap_err();
             assert_eq!(
                 error.kind(),
@@ -2759,7 +2279,7 @@ mod tests {
 
     #[test]
     fn independent_streaming_allocations_do_not_depend_on_previous_history() {
-        use crate::codec::workspace::RefusingBudget;
+        use crate::codec::workspace::Allowance;
 
         let data = b"independent streaming member".repeat(100);
         let mut builder = crate::Builder::new(ArchiveVersion::Rar50)
@@ -2786,7 +2306,7 @@ mod tests {
         for split in [false, true] {
             let mut counts = Vec::new();
             for seeded in [false, true] {
-                let budget = RefusingBudget::new(usize::MAX);
+                let budget = Allowance::refusing(usize::MAX);
                 let mut session = DecoderSession::with_allowance(None, 0, &budget);
                 if seeded {
                     session
@@ -2975,7 +2495,7 @@ mod tests {
         let mut opened = Vec::new();
         let error = archive
             .extract_to_parallel_buffered(
-                crate::ArchiveReadOptions::default().with_rar50_buffered_decode_limit(64),
+                crate::ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(64),
                 |meta| {
                     opened.push(meta.name.clone());
                     Ok(Box::new(std::io::sink()))
@@ -3001,7 +2521,8 @@ mod tests {
             let mut opened = Vec::new();
             archive
                 .extract_to_parallel_buffered(
-                    crate::ArchiveReadOptions::default().with_rar50_buffered_decode_limit(limit),
+                    crate::ArchiveReadOptions::default()
+                        .with_max_rar50_buffered_member_bytes(limit),
                     |meta| {
                         opened.push(meta.name.clone());
                         Ok(Box::new(std::io::sink()))
@@ -3111,7 +2632,7 @@ mod tests {
         let output = Rc::new(RefCell::new(Vec::new()));
         archive
             .extract_to(
-                crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(0),
+                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(0),
                 |_| Ok(Box::new(Capture(output.clone()))),
             )
             .unwrap();
@@ -3189,9 +2710,9 @@ mod tests {
         assert!(out == plain, "decrypted output differs");
         // 1 MiB through a 64 KiB window: 16 fills plus the EOF probe.
         assert!(
-            reader.inner.calls <= 17,
+            reader.inner().calls <= 17,
             "{} source reads for 1 MiB",
-            reader.inner.calls
+            reader.inner().calls
         );
     }
 
@@ -3256,7 +2777,7 @@ mod tests {
             );
             // An empty destination must neither consume nor validate input.
             assert_eq!(reader.read(&mut []).unwrap(), 0);
-            assert_eq!(reader.inner.0.position(), 0);
+            assert_eq!(reader.inner().0.position(), 0);
             let mut out = Vec::new();
             let result = reader.read_to_end(&mut out);
             let complete_length = length / 16 * 16;
@@ -3402,7 +2923,7 @@ mod tests {
         let raw = ReaderState::new(&Allowance::default())
             .decode_member_with_dictionary(
                 &file.packed_data(&archive).unwrap(),
-                info.algorithm_version,
+                info.coding_version(),
                 data.len(),
                 info.dictionary_size as usize,
                 false,
@@ -3542,7 +3063,7 @@ mod tests {
             archive
                 .extract_to(
                     crate::ArchiveReadOptions::new()
-                        .with_rar50_buffered_decode_limit(data.len() as u64),
+                        .with_max_rar50_buffered_member_bytes(data.len() as u64),
                     |_| Ok(Box::new(Capture(captured.clone()))),
                 )
                 .unwrap();
@@ -3608,8 +3129,8 @@ mod tests {
     #[test]
     fn unrepresentable_dictionary_is_refused_by_buffered_streaming_and_split_decoders() {
         struct NeverRead;
-        impl Read for NeverRead {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        impl crate::volume_extract::FragmentWalk for NeverRead {
+            fn next_fragment(&mut self) -> Result<Option<crate::source::RangeReader<'static>>> {
                 panic!("an unrepresentable dictionary must be rejected before reading")
             }
         }
@@ -3628,7 +3149,10 @@ mod tests {
         );
         assert_eq!(
             file.stream_packed_with_decoder(
-                &mut NeverRead,
+                &mut PackedReader::Plain(LazyChain::new(
+                    &mut NeverRead,
+                    crate::source::RangeReader::Memory(std::io::Cursor::new(&[]))
+                )),
                 None,
                 &mut decoder,
                 u64::MAX,
@@ -4230,7 +3754,10 @@ mod tests {
         let check = |continuation: &FileHeader, password: Option<&[u8]>| {
             let options = crate::ArchiveReadOptions::with_optional_password(password);
             volumes::with_walk(&volumes, options, &Allowance::default(), |_, _, walk| {
-                walk.validate_continuation(continuation)
+                <volumes::Rar50 as crate::volume_extract::SplitFormat>::validate_continuation(
+                    walk,
+                    continuation,
+                )
             })
         };
 
@@ -4285,7 +3812,7 @@ mod tests {
         for parallel in [false, true] {
             let mut opened = vec![];
             let options = crate::ArchiveReadOptions::new()
-                .with_rar50_dictionary_size_limit(0)
+                .with_max_rar50_dictionary_bytes(0)
                 .with_max_member_output_bytes(0);
             let mut open = |meta: &ExtractedEntryMeta| {
                 opened.push(meta.name.clone());
@@ -4305,8 +3832,8 @@ mod tests {
                 Box::new(std::io::sink()),
             ))
         };
-        let error = archive
-            .extract_controlled(crate::ArchiveReadOptions::new(), &mut select, None)
+        let error = crate::Archive::Rar50Plus(archive.clone())
+            .extract_with_control(crate::ArchiveReadOptions::new(), &mut select)
             .unwrap_err();
         assert_eq!(error.kind(), crate::ErrorKind::UnsupportedFeature);
         assert_eq!(error.entry_context().unwrap().0, b"link");
@@ -4405,7 +3932,7 @@ mod tests {
             for limit in [0, 1024] {
                 let error = extract_volumes_to(
                     &volumes,
-                    crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(limit),
+                    crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(limit),
                     |_| Ok(Box::new(std::io::sink())),
                 )
                 .unwrap_err();
@@ -4477,44 +4004,52 @@ mod tests {
     }
 
     #[test]
-    fn archive_extract_to_skips_redirection_entries_without_opening_writer() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
-            redirection_type: 1,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        });
-        let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
-        archive
-            .extract_to(
-                crate::ArchiveReadOptions::default().with_rar50_dictionary_size_limit(0),
-                never_open,
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn archive_extract_to_with_redirections_reports_redirection_entries() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
-            redirection_type: 1,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        });
-        let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
-        let mut seen = Vec::new();
-        archive
-            .extract_to_with_redirections(
-                crate::ArchiveReadOptions::default(),
-                never_open,
-                |meta, redirection| {
-                    seen.push((meta.name.clone(), redirection.target_name.clone()));
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(seen, vec![(b"link".to_vec(), b"target".to_vec())]);
+    fn redirection_entries_are_skipped_or_reported_without_opening_a_writer() {
+        // (through volumes, reported, redirection type)
+        for (volumes, reported, redirection_type) in [
+            (false, false, 1),
+            (false, true, 1),
+            (true, false, 1),
+            (true, true, 5),
+        ] {
+            let mut redirect = plain_file(b"link", b"", None);
+            redirect.redirection = Some(super::super::FileRedirection {
+                redirection_type,
+                flags: 0,
+                target_name: b"target".to_vec(),
+            });
+            let archive = archive_with_blocks(vec![Block::File(redirect)], Vec::new());
+            let archives = std::slice::from_ref(&archive);
+            if !reported {
+                let options =
+                    crate::ArchiveReadOptions::default().with_max_rar50_dictionary_bytes(0);
+                if volumes {
+                    extract_volumes_to(archives, options, never_open).unwrap();
+                } else {
+                    archive.extract_to(options, never_open).unwrap();
+                }
+                continue;
+            }
+            let mut seen = Vec::new();
+            let report = |meta: &ExtractedEntryMeta, redirection: &FileRedirection| {
+                seen.push((meta.name.clone(), redirection.target_name.clone()));
+                Ok(())
+            };
+            let options = crate::ArchiveReadOptions::default();
+            if volumes {
+                extract_volumes_to_with_redirections(archives, options, never_open, report)
+                    .unwrap();
+            } else {
+                archive
+                    .extract_to_with_redirections(options, never_open, report)
+                    .unwrap();
+            }
+            assert_eq!(
+                seen,
+                vec![(b"link".to_vec(), b"target".to_vec())],
+                "volumes {volumes}"
+            );
+        }
     }
 
     #[test]
@@ -4555,44 +4090,28 @@ mod tests {
     }
 
     #[test]
-    fn extract_volumes_to_skips_redirection_entries_without_opening_writer() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
+    fn reading_volume_members_counts_a_redirection_that_carries_data() {
+        let stored = |name: &[u8], data: &[u8], at: usize| {
+            let mut file = plain_file(name, data, None);
+            file.block.data_range = at..at + data.len();
+            file.block.data_size = Some(data.len() as u64);
+            file.data_crc32 = Some(crc32(data));
+            file
+        };
+        let mut link = stored(b"link", b"x", 0);
+        link.redirection = Some(super::super::FileRedirection {
             redirection_type: 1,
             flags: 0,
             target_name: b"target".to_vec(),
         });
-        let volumes = vec![archive_with_blocks(vec![Block::File(redirect)], Vec::new())];
-        extract_volumes_to(
-            &volumes,
-            crate::ArchiveReadOptions::default().with_rar50_dictionary_size_limit(0),
-            never_open,
-        )
-        .unwrap();
-    }
+        let volumes = vec![crate::Archive::Rar50Plus(archive_with_blocks(
+            vec![Block::File(link), Block::File(stored(b"b.txt", b"bee", 1))],
+            b"xbee".to_vec(),
+        ))];
 
-    #[test]
-    fn extract_volumes_to_with_redirections_reports_redirection_entries() {
-        let mut redirect = plain_file(b"link", b"", None);
-        redirect.redirection = Some(super::super::FileRedirection {
-            redirection_type: 5,
-            flags: 0,
-            target_name: b"target".to_vec(),
-        });
-        let volumes = vec![archive_with_blocks(vec![Block::File(redirect)], Vec::new())];
-        let mut seen = Vec::new();
-        extract_volumes_to_with_redirections(
-            &volumes,
-            crate::ArchiveReadOptions::default(),
-            never_open,
-            |meta, redirection| {
-                seen.push((meta.name.clone(), redirection.target_name.clone()));
-                Ok(())
-            },
-        )
-        .unwrap();
+        let read = crate::read_volume_members_at(&volumes, &[1], None).unwrap();
 
-        assert_eq!(seen, vec![(b"link".to_vec(), b"target".to_vec())]);
+        assert_eq!(read, vec![Some(b"bee".to_vec())]);
     }
 
     fn stored_split_result(payload: &[u8], last: impl FnOnce(&mut FileHeader)) -> Result<()> {
@@ -4721,6 +4240,26 @@ mod tests {
     }
 
     #[test]
+    fn a_solid_bit_makes_a_member_solid_even_when_its_compression_info_is_invalid() {
+        use crate::member_batches::{Family, Sequential};
+        let first = plain_file(b"first", b"", None);
+        let mut second = plain_file(b"second", b"", None);
+        // Algorithm version 2 does not exist, so the info does not decode.
+        second.compression_info = 0x40 | 2;
+        assert!(second.decoded_compression_info().is_err());
+        assert!(second.is_solid());
+        let archive =
+            archive_with_blocks(vec![Block::File(first), Block::File(second)], Vec::new());
+        let options = crate::ArchiveReadOptions::default();
+        assert!(Family::needs_one_session(&archive, &options));
+        assert!(Sequential::solid(&archive));
+        assert!(crate::Archive::Rar50Plus(archive)
+            .members()
+            .nth(1)
+            .is_some_and(|member| member.is_solid()));
+    }
+
+    #[test]
     fn dictionary_limit_checks_declared_sizes_before_opening_output() {
         for info in [5 << 7, (5 << 7) | 1 | (3 << 15), (5 << 7) | (15 << 10)] {
             let mut file = plain_file(b"limited", b"", None);
@@ -4778,7 +4317,7 @@ mod tests {
         let archive = archive_with_blocks(vec![Block::File(file)], Vec::new());
         for limit in [0, 1024] {
             let options =
-                crate::ArchiveReadOptions::default().with_rar50_buffered_decode_limit(limit);
+                crate::ArchiveReadOptions::default().with_max_rar50_buffered_member_bytes(limit);
             for parallel in [false, true] {
                 let open = |_: &ExtractedEntryMeta| Ok(Box::new(std::io::sink()) as Box<dyn Write>);
                 let result = if parallel {
@@ -4873,8 +4412,10 @@ mod key_cache_tests {
                             file,
                             BUFFERED_DECODE_LIMIT,
                             crate::ArchiveReadOptions::with_password(b"password"),
+                            LinkMode::Skip,
                             false,
                             &Allowance::default(),
+                            &Spares::default(),
                         )
                         .unwrap();
                         match entry {

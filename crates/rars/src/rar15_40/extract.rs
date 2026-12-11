@@ -4,19 +4,21 @@ mod volumes;
 use crate::codec::rar13::Reader15State;
 use crate::codec::rar20::Reader20State;
 use crate::codec::rar29::Reader29State;
-use crate::codec::workspace::{Allowance, Boxed, Budget, Buffer};
-use crate::extraction_links::{check_legacy_size, legacy_output, LegacyLink};
-use crate::volume_extract::VolumeFeed;
+#[cfg(any(all(test, feature = "write"), feature = "recovery"))]
+use crate::codec::workspace::Buffer;
+use crate::codec::workspace::{Allowance, Boxed};
+use crate::extraction_links::{check_legacy_size, Links};
+use crate::volume_extract::{LazyChain, VolumeFeed};
 use std::io::{Read, Write};
 
-enum CodecState<B: Budget = Allowance> {
-    Unpack15(Boxed<Reader15State<B>, B>),
-    Unpack20(Boxed<Reader20State<B>, B>),
-    Unpack29(Boxed<Reader29State<B>, B>),
+enum CodecState {
+    Unpack15(Boxed<Reader15State>),
+    Unpack20(Boxed<Reader20State>),
+    Unpack29(Boxed<Reader29State>),
 }
 
-impl<B: Budget> CodecState<B> {
-    fn with_allowance(file: &FileHeader, allowance: &B) -> Result<Self> {
+impl CodecState {
+    fn with_allowance(file: &FileHeader, allowance: &Allowance) -> Result<Self> {
         if file.unp_ver >= 29 {
             return Ok(Self::Unpack29(Boxed::try_new(
                 || Ok::<_, crate::codec::Error>(Reader29State::with_allowance(allowance)),
@@ -56,7 +58,7 @@ impl<B: Budget> CodecState<B> {
         file: &FileHeader,
         solid: bool,
         password: Option<&[u8]>,
-        allowance: &B,
+        allowance: &Allowance,
         out: &mut impl Write,
     ) -> Result<()> {
         let mut packed = file
@@ -97,7 +99,7 @@ impl<B: Budget> CodecState<B> {
     /// only, keeping it if it ends cleanly, and returns whether it did and
     /// went past the declared size. RAR 2.9 does this itself, up to its
     /// end-of-file marker.
-    fn run_on(&mut self, input: &mut impl Read) -> bool {
+    fn run_on(&mut self, input: &mut PackedReader<'_>) -> bool {
         match self {
             Self::Unpack15(decoder) => decoder.run_on(input),
             Self::Unpack20(decoder) => decoder.run_on(input),
@@ -109,7 +111,7 @@ impl<B: Budget> CodecState<B> {
     /// the error that says so, for the caller to weigh against the CRC.
     fn decode_to(
         &mut self,
-        input: &mut impl Read,
+        input: &mut PackedReader<'_>,
         file: &FileHeader,
         solid: bool,
         password: Option<&[u8]>,
@@ -152,7 +154,7 @@ impl<B: Budget> CodecState<B> {
     /// Returns the output's CRC; a split member's last header holds the one to check it against.
     fn decode_split_to(
         &mut self,
-        input: &mut impl Read,
+        input: &mut PackedReader<'_>,
         file: &FileHeader,
         solid: bool,
         password: Option<&[u8]>,
@@ -236,23 +238,27 @@ impl FileHeader {
 }
 
 #[cfg(all(test, feature = "write"))]
-impl CodecState<Allowance> {
+impl CodecState {
     fn new_for(file: &FileHeader) -> Result<Self> {
         Self::with_allowance(file, &Allowance::default())
     }
 }
 
-pub(super) struct DecoderSession<'a, B: Budget = Allowance> {
+pub(crate) struct DecoderSession<'a> {
     pub(super) read_control: crate::read_control::ReadControl,
-    codec: Option<CodecState<B>>,
+    codec: Option<CodecState>,
     solid: bool,
     decoded_files: usize,
     password: Option<&'a [u8]>,
-    allowance: B,
+    allowance: Allowance,
 }
 
-impl<'a, B: Budget> DecoderSession<'a, B> {
-    pub(super) fn with_allowance(solid: bool, password: Option<&'a [u8]>, allowance: &B) -> Self {
+impl<'a> DecoderSession<'a> {
+    pub(super) fn with_allowance(
+        solid: bool,
+        password: Option<&'a [u8]>,
+        allowance: &Allowance,
+    ) -> Self {
         Self {
             read_control: crate::read_control::ReadControl::default(),
             codec: None,
@@ -286,6 +292,14 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
         Ok(())
     }
 
+    pub(super) fn password(&self) -> Option<&'a [u8]> {
+        self.password
+    }
+
+    pub(super) fn allowance(&self) -> &Allowance {
+        &self.allowance
+    }
+
     /// Carries on past a failed member: a solid successor continues from the
     /// state it left.
     pub(super) fn passed_over(&mut self) {
@@ -296,7 +310,7 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
 
     fn decode_split_to(
         &mut self,
-        input: &mut impl Read,
+        input: &mut PackedReader<'_>,
         first: &FileHeader,
         out: &mut impl Write,
     ) -> Result<Decoded> {
@@ -315,7 +329,7 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
         &mut self,
         archive: &Archive,
         file: &FileHeader,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         debug_assert!(!file.is_stored());
         let mut out = Buffer::new(&self.allowance);
         if file.is_empty_compressed_payload() || file.is_empty_without_key(self.password) {
@@ -343,7 +357,7 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
         file.unp_ver < 20 || file.is_solid()
     }
 
-    fn codec_for(&mut self, file: &FileHeader) -> Result<&mut CodecState<B>> {
+    fn codec_for(&mut self, file: &FileHeader) -> Result<&mut CodecState> {
         self.read_control.check()?;
         let reset = !self.file_is_solid(file)
             || self
@@ -365,7 +379,7 @@ impl<'a, B: Budget> DecoderSession<'a, B> {
     }
 }
 
-impl<'a> DecoderSession<'a, Allowance> {
+impl<'a> DecoderSession<'a> {
     #[cfg(any(all(test, feature = "write"), feature = "recovery"))]
     pub(super) fn new(solid: bool) -> Self {
         Self::new_with_password(solid, None)
@@ -389,85 +403,38 @@ impl FileHeader {
     }
 }
 
-/// Streams a multivolume archive set to caller-provided writers.
+/// Streams a multivolume archive set to caller-provided writers. Unix
+/// symbolic links are left out, as with [`Archive::extract_to`].
 pub fn extract_volumes_to<F>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
-    open: F,
+    mut open: F,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    extract_volumes_with_links(volumes, options, open, None)
+    extract_volumes_with_errors_impl(volumes, options, &mut open, None)
 }
 
 pub fn extract_volumes_to_with_errors<F, E>(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
-    open: F,
-    on_error: E,
+    mut open: F,
+    mut on_error: E,
 ) -> Result<()>
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     E: FnMut(&crate::ArchiveMember, &Error) -> Result<crate::ExtractionErrorAction>,
 {
-    let mut err_handler = on_error;
-    extract_volumes_with_links_and_errors(volumes, options, open, None, Some(&mut err_handler))
+    extract_volumes_with_errors_impl(volumes, options, &mut open, Some(&mut on_error))
 }
 
-pub(crate) fn extract_volumes_with_links<F>(
+fn extract_volumes_with_errors_impl(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
-    open: F,
-    links: Option<&mut LegacyLink<'_>>,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    extract_volumes_with_links_and_errors(volumes, options, open, links, None)
-}
-
-pub(crate) fn extract_volumes_with_links_and_errors<F>(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    open: F,
-    links: Option<&mut LegacyLink<'_>>,
+    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    if let Some(limit) = options.max_reader_workspace_bytes {
-        return extract_volumes_with_allowance(
-            volumes,
-            options,
-            open,
-            links,
-            on_error,
-            &Allowance::limited(limit),
-        );
-    }
-    extract_volumes_with_allowance(
-        volumes,
-        options,
-        open,
-        links,
-        on_error,
-        &Allowance::default(),
-    )
-}
-
-fn extract_volumes_with_allowance<F, B: Budget>(
-    volumes: &[Archive],
-    options: crate::ArchiveReadOptions<'_>,
-    open: F,
-    links: Option<&mut LegacyLink<'_>>,
-    on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
-    allowance: &B,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
+) -> Result<()> {
     let mut volumes = volumes.iter().map(|v| {
         if options.auto_repair && !v.is_overlaid() && v.has_recovery_record() {
             v.auto_repaired(options)
@@ -476,39 +443,24 @@ where
         }
     });
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    volumes::extract(&mut feed, options, open, links, on_error, allowance)
-}
-
-pub(crate) fn extract_from_feed<F>(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    open: F,
-    links: Option<&mut LegacyLink<'_>>,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    if let Some(limit) = options.max_reader_workspace_bytes {
-        return volumes::extract(feed, options, open, links, None, &Allowance::limited(limit));
-    }
-    volumes::extract(feed, options, open, links, None, &Allowance::default())
+    crate::volume_extract::extract(&mut feed, options, open, Links::Skip, None, on_error)
 }
 
 #[cfg(feature = "encryption")]
-enum SplitCipher<B: Budget = Allowance> {
+pub(super) enum SplitCipher {
     Rar15(Rar15Cipher),
-    Rar20(Boxed<Rar20Cipher, B>),
-    Rar30(Boxed<Rar30Cipher, B>),
+    Rar20(Boxed<Rar20Cipher>),
+    Rar30(Boxed<Rar30Cipher>),
 }
 
 #[cfg(feature = "encryption")]
-impl<B: Budget> SplitCipher<B> {
+impl SplitCipher {
     fn with_allowance(
         unp_ver: u8,
         password: &[u8],
         salt: Option<[u8; 8]>,
         key_cache: &KeyCache,
-        allowance: &B,
+        allowance: &Allowance,
     ) -> Result<Self> {
         if unp_ver == 15 {
             return Ok(Self::Rar15(Rar15Cipher::new(password)));
@@ -532,11 +484,11 @@ impl<B: Budget> SplitCipher<B> {
     }
 }
 
-pub(super) enum PackedReader<R, B: Budget = Allowance> {
-    Plain(R),
-    Encrypted(Boxed<DecryptingReader<R, B>, B>),
+pub(super) enum PackedReader<'a> {
+    Plain(LazyChain<'a>),
+    Encrypted(Boxed<DecryptingReader<LazyChain<'a>>>),
 }
-impl<R: Read, B: Budget> Read for PackedReader<R, B> {
+impl Read for PackedReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(reader) => reader.read(out),
@@ -545,171 +497,54 @@ impl<R: Read, B: Budget> Read for PackedReader<R, B> {
     }
 }
 #[cfg(not(feature = "encryption"))]
-pub(super) type DecryptingReader<R, B = Allowance> = crate::crypto::unavailable::Reader<R, B>;
+pub(super) type DecryptingReader<R> = crate::crypto::unavailable::Reader<R>;
 
 #[cfg(feature = "encryption")]
-pub(super) struct DecryptingReader<R, B: Budget = Allowance> {
-    inner: R,
-    cipher: SplitCipher<B>,
-    encrypted_block: Buffer<u8, B>,
-    decrypted: Buffer<u8, B>,
-    read_buffer: Option<Buffer<u8, B>>,
-    decrypted_pos: usize,
-    eof: bool,
-    /// Salvaging a member whose volumes gave out: the cipher block cut at
-    /// the gap ends the stream rather than failing the read.
-    drop_cut_block: bool,
+pub(super) type DecryptingReader<R> = crate::crypto::reader::DecryptingReader<R, SplitCipher>;
+
+#[cfg(feature = "encryption")]
+impl crate::crypto::reader::PayloadCipher for SplitCipher {
+    fn block_len(&self) -> usize {
+        match self {
+            Self::Rar15(_) => 1,
+            Self::Rar20(_) | Self::Rar30(_) => 16,
+        }
+    }
+
+    fn decrypt(&mut self, data: &mut [u8]) {
+        match self {
+            Self::Rar15(cipher) => cipher.crypt_in_place(data),
+            Self::Rar20(cipher) => cipher.decrypt_in_place(data).expect("data is whole blocks"),
+            Self::Rar30(cipher) => cipher.decrypt_in_place(data).expect("data is whole blocks"),
+        }
+    }
+
+    fn cut_block(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RAR encrypted payload is not block aligned",
+        )
+    }
 }
 
 #[cfg(feature = "encryption")]
-impl<R: Read, B: Budget> DecryptingReader<R, B> {
+impl<R: Read> DecryptingReader<R> {
     pub(super) fn with_allowance(
         inner: R,
         unp_ver: u8,
         password: &[u8],
         salt: Option<[u8; 8]>,
         key_cache: &KeyCache,
-        allowance: &B,
+        allowance: &Allowance,
     ) -> Result<Self> {
         let cipher = SplitCipher::with_allowance(unp_ver, password, salt, key_cache, allowance)?;
-        let read_buffer = matches!(cipher, SplitCipher::Rar15(_))
-            .then(|| Buffer::filled(64 * 1024, 0, allowance))
-            .transpose()?;
-        Ok(Self {
-            inner,
-            cipher,
-            encrypted_block: Buffer::new(allowance),
-            decrypted: Buffer::new(allowance),
-            read_buffer,
-            decrypted_pos: 0,
-            eof: false,
-            drop_cut_block: false,
-        })
-    }
-
-    /// Ends the stream at a final partial cipher block instead of failing.
-    /// Only for salvage, where the walk stops a member's data at a missing
-    /// volume, wherever in a block that falls. The whole blocks before it
-    /// still decrypt, and the member's own failure is still reported.
-    pub(super) fn dropping_cut_block(mut self, drop: bool) -> Self {
-        self.drop_cut_block = drop;
-        self
-    }
-
-    fn fill_decrypted(&mut self) -> std::io::Result<()> {
-        if self.decrypted_pos < self.decrypted.len() || self.eof {
-            return Ok(());
-        }
-        self.decrypted.clear();
-        self.decrypted_pos = 0;
-
-        match &mut self.cipher {
-            SplitCipher::Rar15(cipher) => {
-                let read_buffer = self
-                    .read_buffer
-                    .as_mut()
-                    .expect("RAR 1.5 decrypting reader has a reusable buffer");
-                let count = self.inner.read(read_buffer)?;
-                if count == 0 {
-                    self.eof = true;
-                    return Ok(());
-                }
-                self.decrypted
-                    .extend_from_slice(&read_buffer[..count])
-                    .map_err(Into::<crate::codec::Error>::into)
-                    .map_err(Error::from)
-                    .map_err(std::io::Error::other)?;
-                cipher.crypt_in_place(&mut self.decrypted);
-            }
-            SplitCipher::Rar20(cipher) => Self::fill_block_decrypted(
-                &mut self.inner,
-                &mut self.encrypted_block,
-                &mut self.decrypted,
-                &mut self.eof,
-                self.drop_cut_block,
-                |data| cipher.decrypt_in_place(data),
-            )?,
-            SplitCipher::Rar30(cipher) => Self::fill_block_decrypted(
-                &mut self.inner,
-                &mut self.encrypted_block,
-                &mut self.decrypted,
-                &mut self.eof,
-                self.drop_cut_block,
-                |data| cipher.decrypt_in_place(data),
-            )?,
-        }
-        Ok(())
-    }
-
-    fn fill_block_decrypted<E: std::fmt::Debug>(
-        inner: &mut R,
-        encrypted_block: &mut Buffer<u8, B>,
-        decrypted: &mut Buffer<u8, B>,
-        eof: &mut bool,
-        drop_cut_block: bool,
-        mut decrypt: impl FnMut(&mut [u8]) -> std::result::Result<(), E>,
-    ) -> std::io::Result<()> {
-        // fill_decrypted returns before calling us once EOF is known. The only
-        // EOF transition below breaks the loop immediately.
-        while encrypted_block.len() < 16 {
-            let mut buf = [0u8; 64 * 1024];
-            let count = inner.read(&mut buf)?;
-            if count == 0 {
-                *eof = true;
-                break;
-            }
-            encrypted_block
-                .extend_from_slice(&buf[..count])
-                .map_err(Into::<crate::codec::Error>::into)
-                .map_err(Error::from)
-                .map_err(std::io::Error::other)?;
-        }
-
-        let full_len = (encrypted_block.len() / 16) * 16;
-        if full_len != 0 {
-            let tail = Buffer::copied(&encrypted_block[full_len..], &encrypted_block.allowance())
-                .map_err(Error::from)
-                .map_err(std::io::Error::other)?;
-            let mut data = std::mem::replace(encrypted_block, tail);
-            data.truncate(full_len);
-            decrypt(&mut data).expect("data is truncated to whole blocks");
-            *decrypted = data;
-        } else if drop_cut_block {
-            // With no full block, the loop ended at EOF: the rest of this
-            // block was in the volume that is missing.
-            encrypted_block.clear();
-        } else if !encrypted_block.is_empty() {
-            // With no full block, the loop could only have ended at EOF.
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "RAR encrypted payload is not block aligned",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(feature = "encryption")]
-impl<R: Read, B: Budget> Read for DecryptingReader<R, B> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        self.fill_decrypted()?;
-        if self.decrypted_pos == self.decrypted.len() {
-            return Ok(0);
-        }
-        let count = out.len().min(self.decrypted.len() - self.decrypted_pos);
-        out[..count]
-            .copy_from_slice(&self.decrypted[self.decrypted_pos..self.decrypted_pos + count]);
-        self.decrypted_pos += count;
-        Ok(count)
+        Ok(Self::with_cipher(inner, cipher))
     }
 }
 
 #[cfg(all(test, feature = "write"))]
 #[cfg(feature = "encryption")]
-impl SplitCipher<Allowance> {
+impl SplitCipher {
     fn new(unp_ver: u8, password: &[u8], salt: Option<[u8; 8]>) -> Result<Self> {
         Self::with_allowance(
             unp_ver,
@@ -722,7 +557,7 @@ impl SplitCipher<Allowance> {
 }
 #[cfg(all(test, feature = "write"))]
 #[cfg(feature = "encryption")]
-impl<R: Read> DecryptingReader<R, Allowance> {
+impl<R: Read> DecryptingReader<R> {
     pub(super) fn new(
         inner: R,
         unp_ver: u8,
@@ -744,7 +579,7 @@ mod tests {
 
     #[test]
     fn reader_session_workspace_refusals_charge_every_legacy_decoder_and_encrypted_payload() {
-        use crate::codec::workspace::RefusingBudget;
+        use crate::codec::workspace::Allowance;
         let plain = b"abcabcabc";
         for version in [15, 20, 29] {
             let packed = match version {
@@ -785,7 +620,7 @@ mod tests {
                 entry.packed_range = 0..payload.len();
                 entry.file_crc = crate::crc32::crc32(plain);
                 let archive = archive_with_source(vec![Block::File(entry.clone())], payload);
-                let run = |budget: &RefusingBudget| -> Result<()> {
+                let run = |budget: &Allowance| -> Result<()> {
                     let mut session = DecoderSession::with_allowance(false, Some(b"pw"), budget);
                     let mut out = Buffer::new(budget);
                     session.write_file_to(&archive, &entry, &mut out)?;
@@ -794,11 +629,11 @@ mod tests {
                     assert_eq!(&decoded[..], plain);
                     Ok(())
                 };
-                let baseline = RefusingBudget::new(usize::MAX);
+                let baseline = Allowance::refusing(usize::MAX);
                 run(&baseline).unwrap();
                 assert_eq!(baseline.used(), 0);
                 for index in 0..baseline.attempts() {
-                    let budget = RefusingBudget::new(index);
+                    let budget = Allowance::refusing(index);
                     let error = run(&budget).unwrap_err();
                     assert_eq!(
                         error.kind(),
@@ -842,7 +677,7 @@ mod tests {
     #[test]
     #[cfg(feature = "encryption")]
     fn reader_workspace_refusals_release_legacy_cipher_and_decryption_buffers() {
-        use crate::codec::workspace::RefusingBudget;
+        use crate::codec::workspace::Allowance;
         for version in [15, 20, 29] {
             let plain = *b"0123456789abcdefRAR AES CBC data";
             let mut encrypted = plain;
@@ -856,7 +691,7 @@ mod tests {
                     .encrypt_in_place(&mut encrypted)
                     .unwrap(),
             }
-            let run = |budget: &RefusingBudget| -> Result<()> {
+            let run = |budget: &Allowance| -> Result<()> {
                 let input = ChunkedReader::new(Cursor::new(&encrypted), 7);
                 let mut reader = DecryptingReader::with_allowance(
                     input,
@@ -871,11 +706,11 @@ mod tests {
                 assert_eq!(&out[..], &plain);
                 Ok(())
             };
-            let baseline = RefusingBudget::new(usize::MAX);
+            let baseline = Allowance::refusing(usize::MAX);
             run(&baseline).unwrap();
             assert_eq!(baseline.used(), 0);
             for index in 0..baseline.attempts() {
-                let budget = RefusingBudget::new(index);
+                let budget = Allowance::refusing(index);
                 let error = run(&budget).unwrap_err();
                 assert_eq!(
                     error.kind(),
@@ -1114,7 +949,7 @@ mod tests {
                     };
                     let mut reader = DecryptingReader::new(inner, version, b"pw", salt).unwrap();
                     assert_eq!(reader.read(&mut []).unwrap(), 0);
-                    assert_eq!(reader.inner.reads, 0);
+                    assert_eq!(reader.inner().reads, 0);
                     let mut out = Vec::new();
                     let result = loop {
                         let mut buf = [0; 3];
@@ -1138,10 +973,14 @@ mod tests {
                         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
                     } else {
                         result.unwrap();
-                        let reads = reader.inner.reads;
+                        let reads = reader.inner().reads;
                         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
                         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
-                        assert_eq!(reader.inner.reads, reads, "EOF must not reread the source");
+                        assert_eq!(
+                            reader.inner().reads,
+                            reads,
+                            "EOF must not reread the source"
+                        );
                     }
                 }
             }
@@ -1186,7 +1025,10 @@ mod tests {
     ) -> Result<()> {
         let volumes = [archive_with(vec![Block::File(first)])];
         volumes::with_walk(&volumes, password, |_, _, walk| {
-            walk.validate_continuation(continuation)
+            <volumes::Rar15To40 as crate::volume_extract::SplitFormat>::validate_continuation(
+                walk,
+                continuation,
+            )
         })
     }
 
@@ -1653,7 +1495,7 @@ mod tests {
             let reader = volume
                 .source
                 .owned_range_reader(first.packed_range.clone())?;
-            let chain = crate::volume_extract::LazyChain::new(walk, reader);
+            let chain = LazyChain::new(&mut *walk, reader);
             let reader = volumes::packed_reader(
                 chain,
                 first,

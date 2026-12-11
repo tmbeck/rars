@@ -1,4 +1,4 @@
-use crate::filename::{native_str, relative_path};
+use crate::filename::native_str;
 use crate::output_staging::{create_symlink, OverwritePolicy, RenameCounters};
 use crate::{ArchiveFamily, Error, ExtractedLink, Result};
 use std::borrow::Cow;
@@ -7,27 +7,93 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// A RAR5 name as native bytes: `/` is its only separator, so other hosts' backslashes become `_`.
+/// A RAR5 name as native bytes: `/` is its only separator, so a backslash
+/// from a host that isn't `unix_host` becomes `_`.
 pub fn rar50_native_name(name: &[u8], unix_host: bool) -> Vec<u8> {
-    if cfg!(unix) && unix_host {
-        return crate::filename::decode_rar50(name).into_owned();
-    }
-    name.iter()
-        .map(|&byte| if byte == b'\\' { b'_' } else { byte })
-        .collect()
+    rar50_name_bytes(name, !unix_host, cfg!(unix)).into_owned()
 }
 
-fn native_target(target: &[u8], family: ArchiveFamily, unix_host: bool) -> Cow<'_, [u8]> {
+/// A RAR5 name for a filesystem whose names are bytes when `byte_names`, or
+/// Unicode otherwise. On the first, a name marked with U+FFFE goes back to its
+/// bytes whatever its host, as RAR 7.12 and unrar 7.20 do, though only a Unix
+/// host writes the mark, and a backslash stays unless the host is Windows.
+/// Windows names can't hold a backslash, so there it is always `_`.
+pub(crate) fn rar50_name_bytes(name: &[u8], windows_host: bool, byte_names: bool) -> Cow<'_, [u8]> {
+    let name = if byte_names {
+        crate::filename::decode_rar50(name)
+    } else {
+        Cow::Borrowed(name)
+    };
+    if (!windows_host && byte_names) || !name.contains(&b'\\') {
+        return name;
+    }
+    Cow::Owned(
+        name.iter()
+            .map(|&byte| if byte == b'\\' { b'_' } else { byte })
+            .collect(),
+    )
+}
+
+/// A symlink or junction's target as stored, for a link made wherever it
+/// leads; `None` for any other link.
+pub fn stored_symlink_target(link: ExtractedLink<'_>, family: ArchiveFamily) -> Option<PathBuf> {
+    let (target, windows) = symlink_parts(link)?;
+    let target = symlink_target(target, family, windows);
+    if target.is_empty() || target.contains(&0) {
+        return None;
+    }
+    native_str(&target).ok().map(PathBuf::from)
+}
+
+/// A symlink or junction's target, and whether it is a Windows path.
+fn symlink_parts(link: ExtractedLink<'_>) -> Option<(&[u8], bool)> {
+    match link {
+        ExtractedLink::Symlink { target, .. } => Some((target, false)),
+        ExtractedLink::WindowsSymlink { target, .. } | ExtractedLink::Junction { target } => {
+            Some((target, true))
+        }
+        ExtractedLink::HardLink { .. } | ExtractedLink::FileCopy { .. } => None,
+    }
+}
+
+fn native_target(target: &[u8], family: ArchiveFamily, windows_host: bool) -> Cow<'_, [u8]> {
     // Legacy targets are native Unix bytes, not member names.
     if family == ArchiveFamily::Rar50Plus {
-        Cow::Owned(rar50_native_name(target, unix_host))
+        Cow::Owned(rar50_name_bytes(target, windows_host, cfg!(unix)).into_owned())
     } else {
         Cow::Borrowed(target)
     }
 }
 
-pub fn rar50_link(redirection: &crate::rar50::FileRedirection) -> Result<ExtractedLink<'_>> {
-    ExtractedLink::rar50(redirection)
+/// A symlink or junction target as native bytes. Unlike a member name, its
+/// rule follows the link's kind, not the host. A Windows path's `\` separates,
+/// and the NT `\??\` prefix it may carry becomes the Win32 `\\?\` on Windows
+/// and is dropped elsewhere, so `\??\C:\x` reads `C:/x`. A Unix target's `\` is
+/// part of a name except on Windows, which writes every target with `\`.
+fn symlink_target(target: &[u8], family: ArchiveFamily, windows: bool) -> Cow<'_, [u8]> {
+    // Legacy targets are native Unix bytes.
+    if family != ArchiveFamily::Rar50Plus {
+        return Cow::Borrowed(target);
+    }
+    let mut native = match target.strip_prefix(br"\??\") {
+        Some(path) if windows && cfg!(windows) => [br"\\?\".as_slice(), path].concat(),
+        Some(path) if windows => path.to_vec(),
+        _ if windows || cfg!(windows) => target.to_vec(),
+        _ => rar50_native_name(target, true),
+    };
+    let (from, to) = if cfg!(windows) {
+        (b'/', b'\\')
+    } else if windows {
+        (b'\\', b'/')
+    } else {
+        return Cow::Owned(native);
+    };
+    for byte in &mut native {
+        if *byte == from {
+            *byte = to;
+        }
+    }
+    Cow::Owned(native)
 }
 
 pub fn is_legacy_symlink_member(meta: &crate::ArchiveMemberMeta) -> bool {
@@ -50,7 +116,12 @@ where
     F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>>,
     L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
 {
-    first.extract_arriving(volumes, options, &mut open, Some(&mut link))
+    first.extract_arriving(
+        volumes,
+        options,
+        &mut open,
+        crate::extraction_links::Links::Emit(&mut link),
+    )
 }
 
 /// Extracts a RAR 5 archive as [`crate::Archive::extract_with_links`] does,
@@ -79,25 +150,302 @@ where
 {
     let _cap = crate::parallel::ThreadCap::set(options.threads);
     options.check_cancelled()?;
-    archive.extract_settled(
+    crate::member_batches::ReadFamily::settled(archive, options, &mut open, &mut link, &mut settled)
+}
+
+/// How a member [`extract_settled`] opened ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Written, verified, and its writer dropped.
+    Verified,
+    /// Its open or the member failed; what it delivered isn't its own.
+    Failed,
+    /// Failed under [`crate::ArchiveReadOptions::salvage`], and the member
+    /// error handler carried on past it: keep what it delivered.
+    KeptBroken,
+}
+
+/// Chooses members by index in archive order.
+pub type Select<'a> = dyn Fn(usize, &crate::ArchiveMember) -> bool + 'a;
+
+/// [`extract_rar50_settled_with_links`] for every family, so outputs need only the settle protocol; under salvage a member settles once the handler has answered.
+pub fn extract_settled<F, L, S>(
+    archive: &crate::Archive,
+    options: crate::ArchiveReadOptions<'_>,
+    select: Option<&Select<'_>>,
+    open: F,
+    mut link: L,
+    settled: S,
+) -> Result<()>
+where
+    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
+    L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
+    S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
+{
+    if select.is_none()
+        && !options.salvage
+        && archive.settles(&options) != crate::member_batches::Settles::InOrder
+    {
+        return settling_all(open, settled, |open, settled| {
+            archive.extract_settled(options, open, &mut link, settled)
+        });
+    }
+    settle_walk(
         options,
-        |meta| open(&crate::rar50_meta(meta)),
-        |meta, redirection| crate::extraction_links::emit_rar50_link(meta, redirection, &mut link),
-        |meta, verified| settled(&crate::rar50_meta(meta), verified),
+        open,
+        link,
+        settled,
+        |read, state, open, link| match select {
+            Some(select) => extract_selected(archive, read, select, state, open, link),
+            None => archive.extract_with_links(read, open, link),
+        },
     )
 }
 
-pub fn check_legacy_symlink_target(name: &[u8], size: u64, target: Option<&[u8]>) -> Result<()> {
-    if size > crate::extraction_links::LEGACY_TARGET_LIMIT {
-        return Err(
-            Error::InvalidHeader("legacy symbolic link target exceeds 64 KiB")
-                .at_entry(name.to_vec(), "reading link target"),
-        );
+pub type OpenOutput<'a> =
+    dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>> + 'a;
+pub type MakeLink<'a> = dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()> + 'a;
+
+/// [`extract_settled`]'s settling for a walk it doesn't drive, such as a volume set; members open one at a time, as writing in place needs.
+pub fn settle_in_order<F, L, S, R>(
+    options: crate::ArchiveReadOptions<'_>,
+    open: F,
+    link: L,
+    settled: S,
+    run: R,
+) -> Result<()>
+where
+    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
+    L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
+    S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
+    R: for<'r> FnOnce(
+        crate::ArchiveReadOptions<'r>,
+        &mut OpenOutput<'_>,
+        &mut MakeLink<'_>,
+    ) -> Result<()>,
+{
+    settle_walk(options, open, link, settled, |read, _, open, link| {
+        run(read, open, link)
+    })
+}
+
+fn settle_walk<F, L, S, R>(
+    options: crate::ArchiveReadOptions<'_>,
+    mut open: F,
+    mut link: L,
+    settled: S,
+    run: R,
+) -> Result<()>
+where
+    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
+    L: FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
+    S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()> + Send,
+    R: for<'r> FnOnce(
+        crate::ArchiveReadOptions<'r>,
+        &std::sync::Mutex<Settling<S>>,
+        &mut OpenOutput<'_>,
+        &mut MakeLink<'_>,
+    ) -> Result<()>,
+{
+    let state = std::sync::Mutex::new(Settling {
+        settled,
+        opened: None,
+    });
+    let caller = options.member_errors;
+    let salvage = options.salvage;
+    let handler = |member: &crate::ArchiveMember, error: &Error| {
+        let caller = caller.expect("installed only over the caller's handler");
+        let opened = lock(&state).opened_failed(&member.meta.name)?;
+        if opened && !salvage {
+            lock(&state).settle(Settled::Failed)?;
+        }
+        let action = (caller.0)(member, error)?;
+        if opened && salvage {
+            let kept = action == crate::ExtractionErrorAction::Continue
+                && !matches!(
+                    error.kind(),
+                    crate::ErrorKind::PasswordRequired | crate::ErrorKind::BadPassword
+                );
+            lock(&state).settle(if kept {
+                Settled::KeptBroken
+            } else {
+                Settled::Failed
+            })?;
+        }
+        Ok(action)
+    };
+    let read = match caller {
+        Some(_) => options.with_member_error_handler(&handler),
+        None => options,
+    };
+    let mut open = |meta: &crate::ExtractedEntryMeta| {
+        let mut state = lock(&state);
+        state.settle(Settled::Verified)?;
+        state.opened = Some(meta.clone());
+        drop(state);
+        open(meta).map(|writer| writer as Box<dyn std::io::Write>)
+    };
+    let mut link = |meta: &crate::ExtractedEntryMeta, made: ExtractedLink<'_>| {
+        lock(&state).settle(Settled::Verified)?;
+        link(meta, made)
+    };
+    let result = run(read, &state, &mut open, &mut link);
+    let mut state = state.into_inner().expect("settling lock poisoned");
+    match &result {
+        Ok(()) => state.settle(Settled::Verified)?,
+        Err(error) => {
+            // A later member's error means the one still open verified.
+            let outcome = match (
+                crate::output_staging::failed_entry_name(error),
+                &state.opened,
+            ) {
+                (Some(failed), Some(opened)) if failed != opened.name.as_slice() => {
+                    Settled::Verified
+                }
+                _ => Settled::Failed,
+            };
+            // The extraction's own error wins.
+            let _ = state.settle(outcome);
+        }
     }
-    match target {
-        Some(target) => crate::extraction_links::validate_legacy_target(target, name),
-        None => Ok(()),
+    result
+}
+
+/// Settles what a run left open when it fails, so every member opened settles.
+fn settling_all<F, S>(
+    mut open: F,
+    settled: S,
+    run: impl FnOnce(
+        &mut dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
+        &mut dyn FnMut(&crate::ExtractedEntryMeta, bool) -> Result<()>,
+    ) -> Result<()>,
+) -> Result<()>
+where
+    F: FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write + Send>>,
+    S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>,
+{
+    let opened = std::cell::RefCell::new(std::collections::VecDeque::new());
+    let settled = std::cell::RefCell::new(settled);
+    let result = run(
+        &mut |meta| {
+            opened.borrow_mut().push_back(meta.clone());
+            open(meta)
+        },
+        &mut |meta, verified| {
+            opened.borrow_mut().pop_front();
+            let outcome = if verified {
+                Settled::Verified
+            } else {
+                Settled::Failed
+            };
+            (settled.borrow_mut())(meta, outcome)
+        },
+    );
+    if result.is_err() {
+        for meta in opened.take() {
+            // The extraction's own error wins.
+            let _ = (settled.borrow_mut())(&meta, Settled::Failed);
+        }
     }
+    result
+}
+
+struct Settling<S> {
+    settled: S,
+    /// The member opened last, until it settles.
+    opened: Option<crate::ExtractedEntryMeta>,
+}
+
+impl<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>> Settling<S> {
+    fn settle(&mut self, outcome: Settled) -> Result<()> {
+        match self.opened.take() {
+            Some(meta) => (self.settled)(&meta, outcome),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the member named failed after opening; a different one still open has verified.
+    fn opened_failed(&mut self, name: &[u8]) -> Result<bool> {
+        match &self.opened {
+            Some(opened) if opened.name == name => Ok(true),
+            Some(_) => self.settle(Settled::Verified).map(|()| false),
+            None => Ok(false),
+        }
+    }
+}
+
+/// Extracts what `select` chooses, skipping the rest; a member settles once the next is asked about.
+fn extract_selected<S: FnMut(&crate::ExtractedEntryMeta, Settled) -> Result<()>>(
+    archive: &crate::Archive,
+    read: crate::ArchiveReadOptions<'_>,
+    select: &Select<'_>,
+    state: &std::sync::Mutex<Settling<S>>,
+    open: &mut dyn FnMut(&crate::ExtractedEntryMeta) -> Result<Box<dyn std::io::Write>>,
+    link: &mut dyn FnMut(&crate::ExtractedEntryMeta, ExtractedLink<'_>) -> Result<()>,
+) -> Result<()> {
+    let chosen: Vec<bool> = archive
+        .members()
+        .enumerate()
+        .map(|(index, member)| select(index, &member))
+        .collect();
+    let Some(last) = chosen.iter().rposition(|&chosen| chosen) else {
+        return Ok(());
+    };
+    let _cap = crate::parallel::ThreadCap::set(read.threads);
+    let solid = archive.is_solid();
+    let emitting = std::cell::Cell::new(false);
+    let mut index = 0;
+    let mut selector = |member: &crate::ArchiveMember| {
+        lock(state).settle(Settled::Verified)?;
+        let current = index;
+        index += 1;
+        if current > last {
+            return Ok(crate::ExtractionDecision::Stop);
+        }
+        let meta = &member.meta;
+        emitting.set(chosen[current]);
+        if !chosen[current] {
+            return Ok(if solid && !meta.is_directory && !meta.is_redirection {
+                crate::ExtractionDecision::Extract(Box::new(std::io::sink()))
+            } else {
+                crate::ExtractionDecision::Skip
+            });
+        }
+        if meta.is_redirection || is_legacy_symlink_member(meta) {
+            // The family makes it through `link` and never writes here.
+            return Ok(crate::ExtractionDecision::Extract(
+                Box::new(std::io::sink()),
+            ));
+        }
+        open(&member_meta(member)).map(crate::ExtractionDecision::Extract)
+    };
+    archive
+        .drivers()
+        .sequential(
+            read,
+            &mut |_| unreachable!("the selector supplies every writer"),
+            crate::extraction_links::Links::EmitChosen(link, &emitting),
+            Some(&mut selector),
+            None,
+        )
+        .map(|_| ())
+}
+
+pub(crate) fn member_meta(member: &crate::ArchiveMember) -> crate::ExtractedEntryMeta {
+    let meta = &member.meta;
+    let mut extracted = crate::ExtractedEntryMeta::new(
+        meta.name.clone(),
+        meta.modification_time(),
+        meta.file_attr,
+        meta.is_directory,
+    )
+    .with_attr_source(meta.attr_source());
+    extracted.name_is_unicode = member.name_is_unicode();
+    extracted
+}
+
+fn lock<T>(state: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    state.lock().expect("settling lock poisoned")
 }
 
 /// What the containment check needs to know about the output directory: which
@@ -153,21 +501,25 @@ pub fn link_target_in(
     family: ArchiveFamily,
     flat: bool,
 ) -> Result<Option<PathBuf>> {
-    let unix_host = meta.attr_source == crate::AttrSource::Unix;
-    match link {
+    let Some((target, windows)) = symlink_parts(link) else {
         // Hard links and copies name an earlier member, so they follow member-name rules.
-        ExtractedLink::HardLink { target } | ExtractedLink::FileCopy { target } => {
-            relative_path(&native_target(target, family, unix_host), false)
-                .map(Some)
-                .map_err(|_| Error::InvalidHeader("unsafe archive redirection target"))
-        }
-        ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target } if flat => {
-            Ok(flat_symlink_target(tree, root, target, family, unix_host)?)
-        }
-        ExtractedLink::Symlink { target, .. } | ExtractedLink::Junction { target } => Ok(
-            safe_symlink_target(tree, root, relative, target, family, unix_host)?,
-        ),
-    }
+        let windows_host = meta.attr_source == crate::AttrSource::Dos;
+        let target = native_target(link.target(), family, windows_host);
+        return match crate::filename::output_relative_path(
+            &target,
+            false,
+            false,
+            crate::filename::NameRules::host(),
+        ) {
+            Ok(Some(path)) => Ok(Some(path)),
+            _ => Err(Error::InvalidHeader("unsafe archive redirection target")),
+        };
+    };
+    Ok(if flat {
+        flat_symlink_target(tree, root, target, family, windows)?
+    } else {
+        safe_symlink_target(tree, root, relative, target, family, windows)?
+    })
 }
 
 /// A bare name can still lead out through a link already in `root`, as in nested output.
@@ -176,9 +528,9 @@ fn flat_symlink_target(
     root: &Path,
     target: &[u8],
     family: ArchiveFamily,
-    unix_host: bool,
+    windows: bool,
 ) -> std::io::Result<Option<PathBuf>> {
-    let Some(name) = flat_target(target, family, unix_host) else {
+    let Some(name) = flat_target(target, family, windows) else {
         return Ok(None);
     };
     let step = Step::Down(name.clone().into_os_string());
@@ -186,12 +538,8 @@ fn flat_symlink_target(
 }
 
 /// Flat output has no directories, so only a symlink to a bare name still means what it did.
-fn flat_target(target: &[u8], family: ArchiveFamily, unix_host: bool) -> Option<PathBuf> {
-    // Other hosts' RAR5 backslashes were separators, though the native name turns them into `_`.
-    if family == ArchiveFamily::Rar50Plus && !unix_host && target.contains(&b'\\') {
-        return None;
-    }
-    let target = native_target(target, family, unix_host);
+fn flat_target(target: &[u8], family: ArchiveFamily, windows: bool) -> Option<PathBuf> {
+    let target = symlink_target(target, family, windows);
     if target.contains(&0)
         || target
             .iter()
@@ -214,9 +562,9 @@ fn safe_symlink_target(
     relative: &Path,
     target: &[u8],
     family: ArchiveFamily,
-    unix_host: bool,
+    windows: bool,
 ) -> std::io::Result<Option<PathBuf>> {
-    let target = native_target(target, family, unix_host);
+    let target = symlink_target(target, family, windows);
     if target.contains(&0)
         || (target.len() >= 2 && target[0].is_ascii_alphabetic() && target[1] == b':')
     {
@@ -319,7 +667,27 @@ fn stays_inside(
     Ok(true)
 }
 
-/// Returns the created path, and whether it is a file whose metadata should be restored.
+/// What a link member made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MadeLink {
+    /// Keeps its own metadata: setting it would follow the link.
+    Symlink,
+    /// Shares its source's mode.
+    HardLink,
+    /// Whether the mode it was asked for went on through its own handle.
+    Copy { mode_set: bool },
+}
+
+impl MadeLink {
+    /// Whether it is a file whose metadata should be restored.
+    pub fn is_file(self) -> bool {
+        self != Self::Symlink
+    }
+}
+
+/// Returns the created path and what it is. A file copy is given
+/// `copy_mode` through its own handle.
+#[allow(clippy::too_many_arguments)]
 pub fn create_link_output(
     out_dir: &Path,
     relative: &Path,
@@ -328,20 +696,18 @@ pub fn create_link_output(
     overwrite: OverwritePolicy,
     created_paths: &HashMap<PathBuf, PathBuf>,
     renames: &mut RenameCounters,
-) -> Result<(PathBuf, bool)> {
+    copy_mode: Option<u32>,
+) -> Result<(PathBuf, MadeLink)> {
     // Resolve hard-link/copy sources before touching an existing destination.
     let source = match link {
         ExtractedLink::HardLink { .. } | ExtractedLink::FileCopy { .. } => {
             Some(link_source_path(target, created_paths)?)
         }
-        ExtractedLink::Symlink { .. } | ExtractedLink::Junction { .. } => None,
+        ExtractedLink::Symlink { .. }
+        | ExtractedLink::WindowsSymlink { .. }
+        | ExtractedLink::Junction { .. } => None,
     };
-    let checked = |root: &Path| {
-        crate::filename::checked_output_path(root, relative).map_err(|error| match error {
-            Error::UnsafePath(message) => Error::InvalidHeader(message),
-            other => other,
-        })
-    };
+    let checked = |root: &Path| crate::filename::checked_output_path(root, relative);
     let mut out_path = checked(out_dir)?;
     fs::create_dir_all(
         out_path
@@ -352,12 +718,16 @@ pub fn create_link_output(
     prepare_link_destination(&out_path, overwrite)?;
     // Each refuses an existing destination, so `Rename` can claim a free name.
     let create = |out_path: &Path| match link {
-        ExtractedLink::Symlink { directory, .. } => {
-            create_symlink(target, out_path, directory).map(|()| false)
+        ExtractedLink::Symlink { directory, .. }
+        | ExtractedLink::WindowsSymlink { directory, .. } => {
+            create_symlink(target, out_path, directory).map(|()| MadeLink::Symlink)
         }
-        ExtractedLink::Junction { .. } => create_symlink(target, out_path, true).map(|()| false),
+        ExtractedLink::Junction { .. } => {
+            create_symlink(target, out_path, true).map(|()| MadeLink::Symlink)
+        }
         ExtractedLink::HardLink { .. } => {
-            fs::hard_link(source.expect("source checked above"), out_path).map(|()| true)
+            fs::hard_link(source.expect("source checked above"), out_path)
+                .map(|()| MadeLink::HardLink)
         }
         ExtractedLink::FileCopy { .. } => {
             // Open the source first, so a vanished one leaves no empty destination.
@@ -367,14 +737,16 @@ pub fn create_link_output(
                 .create_new(true)
                 .open(out_path)?;
             std::io::copy(&mut input, &mut output)?;
-            Ok(true)
+            let mode_set = copy_mode
+                .is_some_and(|mode| crate::output_modes::set_file_mode(&output, mode).is_ok());
+            Ok(MadeLink::Copy { mode_set })
         }
     };
     if overwrite == OverwritePolicy::Rename {
         return renames.claim(&out_path, create);
     }
-    let file = create(&out_path)?;
-    Ok((out_path, file))
+    let made = create(&out_path)?;
+    Ok((out_path, made))
 }
 
 pub fn link_source_path<'a>(
@@ -467,18 +839,99 @@ mod tests {
             Path::new(link),
             target,
             ArchiveFamily::Rar50Plus,
-            true,
+            false,
         )
         .unwrap()
     }
 
+    fn redirection(link: ExtractedLink<'_>) -> Result<Option<PathBuf>> {
+        let meta = crate::ExtractedEntryMeta::new(b"a/copy".to_vec(), None, 0o100644, false)
+            .with_attr_source(crate::AttrSource::Unix);
+        link_target_in(
+            &Described(HashMap::new()),
+            Path::new(""),
+            Path::new("a/copy"),
+            &meta,
+            link,
+            ArchiveFamily::Rar50Plus,
+            false,
+        )
+    }
+
+    #[test]
+    fn hard_links_and_copies_name_members_and_refuse_anything_else() {
+        // They point at an earlier member, so they take member-name rules, not
+        // a symbolic link's: the target is a path from the root, rewritten as
+        // that member's name was.
+        for link in [
+            |target| ExtractedLink::HardLink { target },
+            |target| ExtractedLink::FileCopy { target },
+        ] as [fn(&[u8]) -> ExtractedLink<'_>; 2]
+        {
+            assert_eq!(
+                redirection(link(b"b/original")).unwrap(),
+                Some(PathBuf::from("b/original"))
+            );
+            assert_eq!(
+                redirection(link(b"./b/original")).unwrap(),
+                Some(PathBuf::from("b/original"))
+            );
+            for (target, rewritten) in [
+                (b"../outside".as_slice(), "outside"),
+                (b"b/../../outside", "outside"),
+                (b"/etc/passwd", "etc/passwd"),
+                (b"b\0x", "b"),
+            ] {
+                assert_eq!(
+                    redirection(link(target)).unwrap(),
+                    Some(PathBuf::from(rewritten))
+                );
+            }
+            for target in [b"".as_slice(), b"..", b"x/.."] {
+                assert!(
+                    matches!(
+                        redirection(link(target)),
+                        Err(Error::InvalidHeader("unsafe archive redirection target"))
+                    ),
+                    "{target:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn current_directory_steps_are_dropped_before_the_containment_check() {
+        let root = crate::scratch::case("links-current-directory");
+        fs::create_dir(root.join("a")).unwrap();
+        assert_eq!(
+            check(&root, "a/sym", b"./local.txt"),
+            Some(PathBuf::from("local.txt"))
+        );
+        assert_eq!(
+            check(&root, "a/sym", b"./.././c/./target.txt"),
+            Some(PathBuf::from("../c/target.txt"))
+        );
+        // Dropping `.` must not hide a climb out of the root.
+        assert_eq!(check(&root, "a/sym", b"./../.././outside"), None);
+        // Nothing left to point at.
+        assert_eq!(check(&root, "a/sym", b"./."), None);
+    }
+
+    #[test]
+    fn a_link_whose_own_path_is_not_a_plain_member_path_is_refused() {
+        // Member names are made safe before this, so these cannot come from an
+        // archive; the check still refuses to measure from such a place.
+        let root = crate::scratch::case("links-own-path");
+        assert_eq!(check(&root, "../sym", b"x"), None);
+        assert_eq!(check(&root, "a/../sym", b"x"), None);
+        assert_eq!(check(&root, "/abs/sym", b"x"), None);
+    }
+
     #[test]
     fn flat_extraction_keeps_only_bare_targets() {
-        let flat = |target: &[u8], unix_host: bool| {
-            flat_target(target, ArchiveFamily::Rar50Plus, unix_host)
-        };
+        let flat = |target: &[u8], unix: bool| flat_target(target, ArchiveFamily::Rar50Plus, !unix);
         assert_eq!(flat(b"local.txt", true), Some(PathBuf::from("local.txt")));
-        // A Unix host's backslash is a literal character.
+        // A Unix symlink's backslash is a literal character.
         assert_eq!(flat(br"odd\name", true), Some(PathBuf::from(r"odd\name")));
         for target in [
             b"../c/target.txt".as_slice(),
@@ -499,6 +952,60 @@ mod tests {
         ] {
             assert_eq!(flat(target, false), None, "{target:?}");
         }
+    }
+
+    #[test]
+    fn windows_symlink_targets_are_windows_paths() {
+        let root = crate::scratch::case("links-windows-kinds");
+        let inside = |target: &[u8], windows: bool| {
+            safe_symlink_target(
+                &Filesystem,
+                &root,
+                Path::new("sym"),
+                target,
+                ArchiveFamily::Rar50Plus,
+                windows,
+            )
+            .unwrap()
+            .map(PathBuf::into_os_string)
+        };
+        assert_eq!(inside(br"sub\x", true), Some("sub/x".into()));
+        for target in [
+            br"..\x".as_slice(),
+            br"\x",
+            br"\\srv\sh\x",
+            br"C:\x",
+            br"\??\C:\x",
+        ] {
+            assert_eq!(inside(target, true), None, "{target:?}");
+        }
+        // A Unix symlink's backslash is part of a name, whatever the host.
+        assert_eq!(inside(br"..\x", false), Some(r"..\x".into()));
+
+        let stored = |link: ExtractedLink<'_>| {
+            stored_symlink_target(link, ArchiveFamily::Rar50Plus).map(PathBuf::into_os_string)
+        };
+        let windows = |target| ExtractedLink::WindowsSymlink {
+            target,
+            directory: false,
+        };
+        assert_eq!(stored(windows(br"..\x")), Some("../x".into()));
+        assert_eq!(stored(windows(br"\\srv\sh\x")), Some("//srv/sh/x".into()));
+        assert_eq!(stored(windows(br"\??\C:\x")), Some("C:/x".into()));
+        assert_eq!(
+            stored(ExtractedLink::Junction {
+                target: br"\??\C:\x"
+            }),
+            Some("C:/x".into())
+        );
+        assert_eq!(
+            stored(ExtractedLink::Symlink {
+                target: br"odd\name",
+                directory: false
+            }),
+            Some(r"odd\name".into())
+        );
+        assert_eq!(stored(ExtractedLink::HardLink { target: b"x" }), None);
     }
 
     #[test]
@@ -535,7 +1042,7 @@ mod tests {
             Path::new("sym"),
             br"C:\Windows",
             ArchiveFamily::Rar50Plus,
-            false,
+            true,
         )
         .unwrap();
         assert_eq!(windows, None);
@@ -545,7 +1052,7 @@ mod tests {
             Path::new("a/sym"),
             b"../../outside",
             ArchiveFamily::Rar15To40,
-            true,
+            false,
         )
         .unwrap();
         assert_eq!(legacy, None);
@@ -583,7 +1090,8 @@ mod tests {
         symlink("/", root.join("escape")).unwrap();
         symlink("local", root.join("inside")).unwrap();
         let flat = |target: &[u8]| {
-            flat_symlink_target(&Filesystem, &root, target, ArchiveFamily::Rar50Plus, true).unwrap()
+            flat_symlink_target(&Filesystem, &root, target, ArchiveFamily::Rar50Plus, false)
+                .unwrap()
         };
         assert_eq!(flat(b"escape"), None);
         assert_eq!(flat(b"inside"), Some(PathBuf::from("inside")));

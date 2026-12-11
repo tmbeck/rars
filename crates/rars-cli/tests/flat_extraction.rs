@@ -1,3 +1,6 @@
+// Tests still build archives with the deprecated per-family writers and parsers.
+#![allow(deprecated)]
+
 #[path = "support/scratch.rs"]
 mod scratch;
 use rars::{ArchiveVersion, Builder};
@@ -183,6 +186,7 @@ fn rename_without_flatten_renames_only_against_files_on_disk() {
     }
 }
 
+#[cfg(unix)]
 fn fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../rars/tests/fixtures/rar50")
@@ -308,12 +312,17 @@ fn flat_legacy_symlinks_keep_only_bare_targets() {
 #[test]
 fn flatten_cannot_escape_the_output_directory() {
     use rars::rar13::{write_stored_archive, StoredEntry, WriterOptions};
-    for name in [
-        &b"../evil.txt"[..],
-        b"a/../../evil.txt",
-        b"/abs/evil.txt",
-        b"C:evil.txt",
-        b"..",
+    let drive = Some(if cfg!(windows) {
+        "C_evil.txt"
+    } else {
+        "C:evil.txt"
+    });
+    for (name, landed) in [
+        (&b"../evil.txt"[..], Some("evil.txt")),
+        (b"a/../../evil.txt", Some("evil.txt")),
+        (b"/abs/evil.txt", Some("evil.txt")),
+        (b"C:evil.txt", drive),
+        (b"..", None),
     ] {
         for overwrite in ["never", "always", "rename"] {
             let root = scratch::case("flat-hostile");
@@ -334,8 +343,16 @@ fn flatten_cannot_escape_the_output_directory() {
             let out = root.join("deep/out");
             let overwrite = format!("--overwrite={overwrite}");
             let result = extract(&archive, &out, &["--flatten", &overwrite]);
-            assert!(!result.status.success(), "{name:?} {overwrite}");
-            for escaped in ["deep/evil.txt", "evil.txt", "deep/out/evil.txt"] {
+            // Rewritten inside as RAR does, or refused when nothing can be made of it.
+            assert_eq!(
+                result.status.success(),
+                landed.is_some(),
+                "{name:?} {overwrite}"
+            );
+            if let Some(landed) = landed {
+                assert_eq!(fs::read(out.join(landed)).unwrap(), b"evil");
+            }
+            for escaped in ["deep/evil.txt", "evil.txt"] {
                 assert!(
                     !root.join(escaped).exists(),
                     "{name:?} {overwrite} {escaped}"

@@ -196,7 +196,7 @@ fn modern_comments_apply_dictionary_and_buffering_policy() {
             let defaults = ArchiveReadOptions::with_optional_password(password);
             assert_eq!(
                 stored
-                    .comment_with_options(defaults.with_rar50_dictionary_size_limit(0))
+                    .comment_with_options(defaults.with_max_rar50_dictionary_bytes(0))
                     .unwrap(),
                 Some(comment.clone())
             );
@@ -218,19 +218,19 @@ fn modern_comments_apply_dictionary_and_buffering_policy() {
             assert_limits(&archive, &comment, password);
             assert_eq!(
                 archive
-                    .comment_with_options(defaults.with_rar50_dictionary_size_limit(0))
+                    .comment_with_options(defaults.with_max_rar50_dictionary_bytes(0))
                     .unwrap_err()
                     .kind(),
                 ErrorKind::ResourceLimit
             );
             assert_eq!(
                 archive
-                    .comment_with_options(defaults.with_rar50_dictionary_size_limit(u64::MAX))
+                    .comment_with_options(defaults.with_max_rar50_dictionary_bytes(u64::MAX))
                     .unwrap(),
                 Some(comment.clone())
             );
             let options = defaults
-                .with_rar50_buffered_decode_limit(0)
+                .with_max_rar50_buffered_member_bytes(0)
                 .with_max_member_output_bytes(comment.len() as u64);
             assert_eq!(
                 archive.comment_with_options(options).unwrap(),
@@ -352,8 +352,7 @@ fn unpacked_rar13_comment_uses_the_same_output_policy() {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 #[test]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -381,7 +380,7 @@ fn filtered_comment_uses_bounded_scratch_and_cleans_up() {
         }
     }
     let options = ArchiveReadOptions::new()
-        .with_rar50_buffered_decode_limit(0)
+        .with_max_rar50_buffered_member_bytes(0)
         .with_max_total_output_bytes(comment.len() as u64);
     assert_eq!(
         archive.comment_with_options(options).unwrap(),

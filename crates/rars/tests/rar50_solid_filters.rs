@@ -3,8 +3,7 @@
 //! A solid archive chooses filters too: for each run of each member, with x86
 //! addresses converted from the member's own offset and not the stream's.
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 use rars::rar50::{self, ArchiveEntry, ArchiveExtras, FilterPolicy, WriterOptions};
 use rars::{ArchiveReader, ArchiveVersion, EntrySource, FeatureSet, WriterResources};
@@ -69,14 +68,14 @@ fn write(policy: FilterPolicy, resources: &WriterResources) -> Vec<u8> {
     let mut features = FeatureSet::store_only();
     features.solid = true;
     let mut bytes = Vec::new();
-    // Runs follow the dictionary, not the level, and level 1 still searches
+    // Runs follow the dictionary, not the level, and level 2 still searches
     // filters for each run. Its lazy parse still packs the filtered archive
     // to under half the plain one, at a fraction of level 3's cost, and the
     // filtered archive is written twice: once per thread count.
     rar50::write_streaming_archive_with_progress(
         &entries,
         WriterOptions::new(ArchiveVersion::Rar50, features)
-            .with_compression_level(1)
+            .with_compression_level(2)
             .with_dictionary_size(128 * 1024),
         ArchiveExtras::default().with_filter_policy(policy),
         resources,

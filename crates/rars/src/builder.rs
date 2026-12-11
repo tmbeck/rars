@@ -97,6 +97,31 @@ struct BuilderEntry {
     redirection: Option<rar50::FileRedirection>,
     redirection_size: Option<u64>,
     attributes: EntryAttributes,
+    /// The host a RAR 1.5-4.x member had in the archive being rewritten,
+    /// written again while `attributes` are still of that host's kind.
+    legacy_host_os: Option<u8>,
+    /// Packed data carried over from the archive being rewritten, which the
+    /// writer copies instead of reading `source`.
+    copied: Option<CopiedData>,
+}
+
+/// A member's packed data in the archive being rewritten, in the form its
+/// family's writer copies.
+#[derive(Debug, Clone)]
+pub(crate) enum CopiedData {
+    Rar50(crate::rar50::write::CopiedPayload),
+    Rar15To40(rar15_40::CopiedMember),
+    Rar13(rar13::CopiedMember),
+}
+
+impl CopiedData {
+    fn family(&self) -> ArchiveFamily {
+        match self {
+            Self::Rar50(_) => ArchiveFamily::Rar50Plus,
+            Self::Rar15To40(_) => ArchiveFamily::Rar15To40,
+            Self::Rar13(_) => ArchiveFamily::Rar13,
+        }
+    }
 }
 
 /// A member's times in the forms the writers take, encoded once when they're
@@ -202,9 +227,20 @@ impl BuilderEntry {
     }
 
     fn rar15_host_os(&self) -> u8 {
+        let unix = matches!(self.attributes, EntryAttributes::Unix(_));
+        if let Some(host) = self.legacy_host_os {
+            let kept = match crate::AttrSource::rar15_40(host) {
+                crate::AttrSource::Dos => !unix,
+                crate::AttrSource::Unix => unix,
+                _ => false,
+            };
+            if kept {
+                return host;
+            }
+        }
         // The RAR 1.5 writer still downgrades Unix metadata to DOS for old
         // extractor compatibility; RAR 2.x-4.x retain the Unix host and mode.
-        if matches!(self.attributes, EntryAttributes::Unix(_)) {
+        if unix {
             RAR15_HOST_UNIX
         } else {
             0 // MS-DOS host, DOS attributes.
@@ -260,9 +296,18 @@ pub struct Builder {
     archive_metadata: Option<rar50::ArchiveMetadataRecord>,
     legacy_archive_comment_metadata: Option<(u32, u8)>,
     legacy_unpack_version: Option<u8>,
-    rar50_dictionary_size: Option<u64>,
+    dictionary_size: Option<u64>,
+    filter_policy: Option<crate::FilterPolicy>,
+    compression_method: Option<rar15_40::Rar29Method>,
+    archive_name: Option<Vec<u8>>,
     volume_size: Option<usize>,
-    entries: Vec<BuilderEntry>,
+    // Boxed: moving or removing a member shifts the ones after it, and the
+    // entries are large.
+    #[allow(clippy::vec_box)]
+    entries: Vec<Box<BuilderEntry>>,
+    /// Each entry's ID and its place in the queue, sorted by ID, so finding
+    /// one reads this rather than every entry.
+    positions: Vec<(usize, usize)>,
     next_entry_id: usize,
     allow_duplicate_names: bool,
 }
@@ -286,9 +331,13 @@ impl Builder {
             archive_metadata: None,
             legacy_archive_comment_metadata: None,
             legacy_unpack_version: None,
-            rar50_dictionary_size: None,
+            dictionary_size: None,
+            filter_policy: None,
+            compression_method: None,
+            archive_name: None,
             volume_size: None,
             entries: Vec::new(),
+            positions: Vec::new(),
             next_entry_id: 0,
             allow_duplicate_names: false,
         }
@@ -354,8 +403,58 @@ impl Builder {
         self
     }
 
-    pub(crate) fn rar50_dictionary_size(mut self, size: Option<u64>) -> Self {
-        self.rar50_dictionary_size = size;
+    /// Dictionary size in bytes, for the formats that let a writer choose
+    /// one: RAR 1.5 to 4.x and RAR 5 and later. `None` leaves the writer's
+    /// default, which follows the compression level. RAR 1.3 has a fixed
+    /// window, so writing it with a size set is refused, and so is a size the
+    /// format cannot encode.
+    pub fn dictionary_size(mut self, size: Option<u64>) -> Self {
+        self.dictionary_size = size;
+        self
+    }
+
+    /// How members are filtered before they are compressed. `None` leaves
+    /// the choice to the writer: RAR 5 and later look for a filter, and the
+    /// RAR 2.9 family decides member by member.
+    ///
+    /// [`FilterPolicy::None`](crate::FilterPolicy::None) turns the search
+    /// off, and on a format with no filters asks for what happens anyway.
+    /// [`Auto`](crate::FilterPolicy::Auto) or an explicit filter on a format
+    /// or volume set that cannot carry one is refused when writing. Stored
+    /// members are never filtered. In the RAR 2.9 family an explicit filter
+    /// codes with LZ unless [`compression_method`](Self::compression_method)
+    /// says otherwise, since PPMd cannot carry a filter.
+    pub fn filter_policy(mut self, policy: Option<crate::FilterPolicy>) -> Self {
+        self.filter_policy = policy;
+        self
+    }
+
+    /// The compression engine for RAR 2.9 to 4.x members: LZ, PPMd, or
+    /// [`Auto`](rar15_40::Rar29Method::Auto) to try PPMd on text. `None` is
+    /// `Auto`, or LZ under an explicit [`filter_policy`](Self::filter_policy).
+    /// Asking for LZ or PPMd from any other format, or across a volume set,
+    /// is refused when writing.
+    pub fn compression_method(mut self, method: Option<rar15_40::Rar29Method>) -> Self {
+        self.compression_method = method;
+        self
+    }
+
+    /// Write a quick-open record, a copy of the headers at the end of the
+    /// archive that lets a reader list it without walking every member, as
+    /// rar's `-qo` does. RAR 5 and later, single archives only. With header
+    /// encryption its data is encrypted under the header key, as RAR 7 does.
+    pub fn quick_open(mut self, quick_open: bool) -> Self {
+        self.quick_open = quick_open;
+        self
+    }
+
+    /// Record `name` as the archive's original name, with the time it is
+    /// written as its creation time, as rar's `-ams` does. RAR 5 and later,
+    /// single archives only. It replaces nothing set by
+    /// [`archive_metadata`](Self::archive_metadata); asking for both is
+    /// refused when writing.
+    pub fn archive_name(mut self, name: Option<Vec<u8>>) -> Self {
+        self.archive_name = name;
         self
     }
 
@@ -364,7 +463,9 @@ impl Builder {
         self
     }
 
-    /// Add a recovery record covering this percentage of the archive.
+    /// Add a recovery record covering this percentage of the archive, from 1
+    /// to 100. RAR 2.0 to 4.x write the record RAR 2.90 and 3.x do, sized as
+    /// they size it, on a single archive only; RAR 1.3 to 1.5 have none.
     pub fn recovery_percent(mut self, percent: Option<u64>) -> Self {
         self.recovery_percent = percent;
         self
@@ -435,6 +536,8 @@ impl Builder {
                 EntryAttributes::Dos(u64::from(DOS_ARCHIVE_ATTR)),
                 EntryAttributes::Unix,
             ),
+            legacy_host_os: None,
+            copied: None,
         })
     }
 
@@ -465,6 +568,8 @@ impl Builder {
                 EntryAttributes::Dos(u64::from(DOS_ARCHIVE_ATTR)),
                 EntryAttributes::Unix,
             ),
+            legacy_host_os: None,
+            copied: None,
         })
     }
 
@@ -490,6 +595,7 @@ impl Builder {
         }
         entry.data = Arc::default();
         entry.source = Some(source);
+        entry.copied = None;
         Ok(())
     }
 
@@ -512,9 +618,9 @@ impl Builder {
                 "RAR1.x directory output requires DOS attributes",
             ));
         }
-        if self.format.family() != ArchiveFamily::Rar50Plus && self.volume_size.is_some() {
+        if self.format.family() == ArchiveFamily::Rar13 && self.volume_size.is_some() {
             return Err(Error::InvalidArgument(
-                "explicit directories require RAR5/7 or single-archive RAR1.3–4.x output",
+                "explicit directories require RAR 1.5 or later, or single-archive RAR 1.3 output",
             ));
         }
         let times = self.stored_mtime(mtime)?;
@@ -533,6 +639,8 @@ impl Builder {
             attributes: mode.map_or(EntryAttributes::Dos(0x10), |mode| {
                 EntryAttributes::Unix((mode & 0o7777) | 0o040000)
             }),
+            legacy_host_os: None,
+            copied: None,
         })
     }
 
@@ -594,6 +702,8 @@ impl Builder {
             redirection: Some(link),
             redirection_size: None,
             attributes: EntryAttributes::Unix(0o120000 | (mode.unwrap_or(0o777) & 0o7777)),
+            legacy_host_os: None,
+            copied: None,
         })
     }
 
@@ -630,6 +740,8 @@ impl Builder {
             } else {
                 EntryAttributes::Dos(meta.file_attr)
             },
+            legacy_host_os: None,
+            copied: None,
         })
     }
 
@@ -698,10 +810,36 @@ impl Builder {
             ));
         }
         let entry = &mut self.entries[index];
+        // Copied packed data stays encrypted as it was, so a member that is
+        // to be encrypted otherwise needs a source to code again.
+        if entry
+            .encryption
+            .as_ref()
+            .is_none_or(|encryption| encryption.data_password != data_password)
+        {
+            entry.copied = None;
+        }
         entry.encryption = Some(EntryEncryption {
             data_password,
             comment_password,
         });
+        Ok(())
+    }
+
+    /// Marks a queued file to carry its packed data over from the archive
+    /// being rewritten instead of reading its source.
+    pub(crate) fn set_copied_by_id(&mut self, id: usize, copied: CopiedData) -> Result<()> {
+        let index = self.index_by_id(id)?;
+        let entry = &mut self.entries[index];
+        if self.format.family() != copied.family()
+            || entry.is_directory
+            || entry.redirection.is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "only files of the builder's own family can carry copied packed data",
+            ));
+        }
+        entry.copied = Some(copied);
         Ok(())
     }
 
@@ -773,6 +911,14 @@ impl Builder {
     ) -> Result<()> {
         let id = self.entry_id(name)?;
         self.set_legacy_extended_times_by_id(id, raw)
+    }
+
+    /// Keep a RAR 1.5-4.x member's host for RAR 1.5-4.x output, for as long
+    /// as its attributes are of that host's kind. Other output ignores it.
+    pub(crate) fn set_legacy_host_os_by_id(&mut self, id: usize, host: u8) -> Result<()> {
+        let index = self.index_by_id(id)?;
+        self.entries[index].legacy_host_os = Some(host);
+        Ok(())
     }
 
     /// Retain a native RAR2.9–4.x extended-time record, including archival time.
@@ -987,9 +1133,10 @@ impl Builder {
         Ok(())
     }
 
-    /// Queue a file, or every file under a directory, named `archive_name` in
-    /// the archive. Children are added in sorted order so the same tree gives
-    /// the same archive twice.
+    /// Queue a file, or a directory and everything under it, named
+    /// `archive_name` in the archive. A directory is queued ahead of its
+    /// children, empty or not, and the children follow in sorted order so the
+    /// same tree gives the same archive twice.
     /// `archive_name` and child names use native filename bytes on Unix and
     /// UTF-8 elsewhere. Legacy output preserves these bytes; RAR5/7 applies
     /// the reversible Unix byte mapping. Member lookup uses the encoded name.
@@ -998,51 +1145,57 @@ impl Builder {
     /// level below it: a link is a name for someone else's file, and copying
     /// what it points at is not what the caller asked for.
     /// Other special files are refused instead of being silently omitted.
-    /// Each file keeps its modification time where the format can hold it.
+    /// Each entry keeps its modification time, in whole seconds, where the
+    /// format can hold it, and its Unix mode where the format keeps one.
+    /// A failure names the entry it happened at; entries queued before it
+    /// stay queued.
     pub fn add_path(&mut self, path: &Path, archive_name: &[u8]) -> Result<()> {
-        let link_meta = fs::symlink_metadata(path)?;
-        if link_meta.file_type().is_symlink() {
-            return Err(Error::AtEntry {
-                name: archive_name.to_vec(),
-                operation: "adding",
-                source: Box::new(Error::InputSymlink),
-            });
+        let at_entry = |error: Error| error.at_entry(archive_name.to_vec(), "adding");
+        let meta = fs::symlink_metadata(path).map_err(|error| at_entry(error.into()))?;
+        if meta.file_type().is_symlink() {
+            return Err(at_entry(Error::InputSymlink));
         }
-        let meta = fs::metadata(path)?;
-        if meta.is_dir() {
-            let mut children = fs::read_dir(path)?.collect::<std::result::Result<Vec<_>, _>>()?;
-            children.sort_by_key(|entry| entry.file_name());
-            for child in children {
-                let file_name = child.file_name();
-                let file_name = crate::filename::native_bytes(&file_name)?;
-                let mut child_name = archive_name.to_vec();
-                child_name.push(b'/');
-                child_name.extend_from_slice(file_name);
-                self.add_path(&child.path(), &child_name)?;
-            }
-        } else if meta.is_file() {
-            // Validate native path syntax before a RAR5 mapping marker can
-            // precede the first component of the encoded archive name.
-            crate::filename::validate_relative(archive_name)?;
-            let name = if cfg!(unix) && self.format.family() == ArchiveFamily::Rar50Plus {
-                crate::filename::encode_rar50(archive_name).into_owned()
-            } else {
-                archive_name.to_vec()
-            };
-            // As the CLI does: whole seconds, and no time where the format
-            // can't store the file's.
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|time| crate::Timestamp::try_from(time).ok())
-                .map(|time| crate::Timestamp::from_unix_seconds(time.unix_seconds()))
-                .filter(|&time| self.stored_mtime(Some(time)).is_ok());
-            self.add_source(name, EntrySource::from_path(path), mtime, unix_mode(&meta))?;
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(at_entry(Error::InvalidArgument(
+                "input path is not a regular file or directory",
+            )));
+        }
+        // Validate native path syntax before a RAR5 mapping marker can
+        // precede the first component of the encoded archive name.
+        crate::filename::validate_relative(archive_name)?;
+        let name = if cfg!(unix) && self.format.family() == ArchiveFamily::Rar50Plus {
+            crate::filename::encode_rar50(archive_name).into_owned()
         } else {
-            return Err(
-                Error::InvalidArgument("input path is not a regular file or directory")
-                    .at_entry(archive_name.to_vec(), "adding"),
-            );
+            archive_name.to_vec()
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|time| crate::Timestamp::try_from(time).ok())
+            .map(|time| crate::Timestamp::from_unix_seconds(time.unix_seconds()))
+            .filter(|&time| self.stored_mtime(Some(time)).is_ok());
+        if meta.is_file() {
+            return self.add_source(name, EntrySource::from_path(path), mtime, unix_mode(&meta));
+        }
+        // RAR 1.3 to 1.5 keep DOS attributes for a directory.
+        let mode = unix_mode(&meta).filter(|_| {
+            !matches!(
+                self.format,
+                ArchiveVersion::Rar13 | ArchiveVersion::Rar14 | ArchiveVersion::Rar15
+            )
+        });
+        self.add_directory(name, mtime, mode)?;
+        let mut children = fs::read_dir(path)
+            .and_then(|children| children.collect::<std::io::Result<Vec<_>>>())
+            .map_err(|error| at_entry(error.into()))?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            let file_name = child.file_name();
+            let file_name = crate::filename::native_bytes(&file_name)?;
+            let mut child_name = archive_name.to_vec();
+            child_name.push(b'/');
+            child_name.extend_from_slice(file_name);
+            self.add_path(&child.path(), &child_name)?;
         }
         Ok(())
     }
@@ -1076,10 +1229,20 @@ impl Builder {
     }
 
     fn index_by_id(&self, id: usize) -> Result<usize> {
-        self.entries
-            .iter()
-            .position(|entry| entry.id == id)
-            .ok_or(Error::EntryNotFound)
+        self.positions
+            .binary_search_by_key(&id, |&(id, _)| id)
+            .map(|at| self.positions[at].1)
+            .map_err(|_| Error::EntryNotFound)
+    }
+
+    /// Records where the entries in `span` now are.
+    fn reposition(&mut self, span: std::ops::Range<usize>) {
+        for index in span {
+            let id = self.entries[index].id;
+            if let Ok(at) = self.positions.binary_search_by_key(&id, |&(id, _)| id) {
+                self.positions[at].1 = index;
+            }
+        }
     }
 
     /// Drop the uniquely named member. Ambiguous names are rejected.
@@ -1112,7 +1275,204 @@ impl Builder {
             }
         }
         self.entries.remove(index);
+        self.positions.retain_mut(|(each, at)| {
+            if *at > index {
+                *at -= 1;
+            }
+            *each != id
+        });
         Ok(())
+    }
+
+    /// Move exactly one member so it comes just before the member `before`,
+    /// both identified by their stable IDs; the others keep their order.
+    /// Hard links and file copies find their target by name among the members
+    /// before them, so a move that would change the member one of them
+    /// resolves to is rejected and leaves the order as it was.
+    pub fn move_before_by_id(&mut self, id: usize, before: usize) -> Result<()> {
+        let from = self.index_by_id(id)?;
+        let to = self.index_by_id(before)?;
+        if from == to {
+            return Ok(());
+        }
+        let targets = self.redirection_targets();
+        // The member is at one end of the span and goes to the other end.
+        let (span, forward) = if from < to {
+            (from..to, true)
+        } else {
+            (to..from + 1, false)
+        };
+        fn rotate<T>(items: &mut [T], forward: bool) {
+            if forward {
+                items.rotate_left(1);
+            } else {
+                items.rotate_right(1);
+            }
+        }
+        rotate(&mut self.entries[span.clone()], forward);
+        if !targets.is_empty() && self.redirection_targets() != targets {
+            rotate(&mut self.entries[span], !forward);
+            return Err(Error::InvalidArgument(
+                "moving this member would retarget a hard link or file copy",
+            ));
+        }
+        self.reposition(span);
+        Ok(())
+    }
+
+    /// Put each replacement where the first, in queue order, of the members
+    /// it replaces is, and drop the members it replaces; the other members
+    /// keep their order. `replacements` pairs a replacement's ID with the IDs
+    /// of the members it replaces, and a replacement that replaces nothing
+    /// stays where it is. This is what
+    /// [`move_before_by_id`](Self::move_before_by_id) and
+    /// [`remove_by_id`](Self::remove_by_id) do one member at a time, in one
+    /// pass over the queue rather than one per member.
+    ///
+    /// Each ID may appear only once. Every hard link and file copy left must
+    /// resolve to the member it resolved to before, so dropping or moving
+    /// past the member one resolves to is rejected. Any error leaves the
+    /// builder as it was.
+    pub fn replace_by_ids(&mut self, replacements: &[(usize, Vec<usize>)]) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Keep,
+            Drop,
+            Place(usize),
+        }
+        let find = |id: usize| self.index_by_id(id);
+        let mut named = std::collections::HashSet::new();
+        let mut slots = vec![Slot::Keep; self.entries.len()];
+        for (replacement, replaced) in replacements {
+            for &id in std::iter::once(replacement).chain(replaced) {
+                if !named.insert(id) {
+                    return Err(Error::InvalidArgument(
+                        "a member appears more than once among the replacements",
+                    ));
+                }
+            }
+            let from = find(*replacement)?;
+            let mut first = None;
+            for &id in replaced {
+                let at = find(id)?;
+                slots[at] = Slot::Drop;
+                first = Some(first.map_or(at, |first: usize| first.min(at)));
+            }
+            if let Some(first) = first {
+                slots[from] = Slot::Drop;
+                slots[first] = Slot::Place(from);
+            }
+        }
+        let order: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(at, slot)| match *slot {
+                Slot::Keep => Some(at),
+                Slot::Drop => None,
+                Slot::Place(from) => Some(from),
+            })
+            .collect();
+        self.place(
+            &order,
+            "these replacements would retarget a hard link or file copy",
+        )
+    }
+
+    /// Drop every member in `ids`, identified by their stable IDs, in one
+    /// pass over the queue; the others keep their order. Each ID may appear
+    /// only once. Every hard link and file copy left must resolve to the
+    /// member it resolved to before, so dropping the member one resolves to
+    /// is rejected. Any error leaves the builder as it was.
+    pub fn remove_by_ids(&mut self, ids: &[usize]) -> Result<()> {
+        let mut kept = vec![true; self.entries.len()];
+        for &id in ids {
+            let at = self.index_by_id(id)?;
+            if !std::mem::replace(&mut kept[at], false) {
+                return Err(Error::InvalidArgument(
+                    "a member appears more than once among the removals",
+                ));
+            }
+        }
+        let order: Vec<usize> = (0..kept.len()).filter(|&at| kept[at]).collect();
+        self.place(
+            &order,
+            "these removals would retarget a hard link or file copy",
+        )
+    }
+
+    /// Makes the queue the members at `order`, each named once, unless that
+    /// would change the member a hard link or file copy left resolves to.
+    fn place(&mut self, order: &[usize], retargets: &'static str) -> Result<()> {
+        if self.has_redirection_targets() {
+            let mut placed = vec![false; self.entries.len()];
+            for &at in order {
+                placed[at] = true;
+            }
+            let before: Vec<_> = Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
+                .into_iter()
+                .filter(|&(link, _)| self.index_by_id(link).is_ok_and(|at| placed[at]))
+                .collect();
+            let after =
+                Self::redirection_targets_of(order.iter().map(|&at| self.entries[at].as_ref()));
+            if before != after {
+                return Err(Error::InvalidArgument(retargets));
+            }
+        }
+        let mut entries: Vec<_> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.entries = order
+            .iter()
+            .map(|&at| entries[at].take().expect("each member is placed once"))
+            .collect();
+        self.positions = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(at, entry)| (entry.id, at))
+            .collect();
+        self.positions.sort_unstable();
+        Ok(())
+    }
+
+    fn has_redirection_targets(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry
+                .redirection
+                .as_ref()
+                .is_some_and(|link| link.redirection_type >= 4)
+        })
+    }
+
+    /// Each hard link or file copy's ID with the ID of the nearest member
+    /// before it that has its target's name, ordered by link ID.
+    fn redirection_targets(&self) -> Vec<(usize, Option<usize>)> {
+        if !self.has_redirection_targets() {
+            return Vec::new();
+        }
+        Self::redirection_targets_of(self.entries.iter().map(Box::as_ref))
+    }
+
+    fn redirection_targets_of<'a>(
+        entries: impl Iterator<Item = &'a BuilderEntry>,
+    ) -> Vec<(usize, Option<usize>)> {
+        let mut targets = Vec::new();
+        let mut preceding = std::collections::HashMap::new();
+        for entry in entries {
+            let link = entry
+                .redirection
+                .as_ref()
+                .filter(|link| link.redirection_type >= 4);
+            if let Some(link) = link {
+                targets.push((entry.id, preceding.get(&link.target_name).copied()));
+            }
+            if !entry.is_directory && (entry.redirection.is_none() || link.is_some()) {
+                preceding.insert(&entry.name, entry.id);
+            }
+        }
+        targets.sort_unstable();
+        targets
     }
 
     /// Rename the uniquely named member. Ambiguous names are rejected.
@@ -1177,7 +1537,8 @@ impl Builder {
             .ok_or(Error::InvalidArgument("member ID overflow"))?;
         entry.id = self.next_entry_id;
         self.next_entry_id = next;
-        self.entries.push(entry);
+        self.positions.push((entry.id, self.entries.len()));
+        self.entries.push(Box::new(entry));
         Ok(())
     }
 
@@ -1272,19 +1633,10 @@ impl Builder {
         let reporting = Some(ProgressReporter(&progress));
         check_cancelled(reporting)?;
         match output {
-            SingleOutput::File(output) if self.format.family() == ArchiveFamily::Rar15To40 => {
+            SingleOutput::File(output) => {
                 let mut output = EmissionWriter::new(output, reporting);
-                self.write_rar15_single(
-                    rar15_40::seekable_output(&mut output),
-                    resources,
-                    Some(&progress),
-                )?;
-                output.finish()
-            }
-            SingleOutput::File(output) if self.format.family() == ArchiveFamily::Rar13 => {
-                let mut output = EmissionWriter::new(output, reporting);
-                self.write_rar13_single(
-                    rar13::seekable_output(&mut output),
+                self.write_legacy_single(
+                    crate::write_stream::readable_output(&mut output),
                     resources,
                     Some(&progress),
                 )?;
@@ -1305,7 +1657,7 @@ impl Builder {
     /// Large compressed RAR 1.3 to 4.x members are coded straight
     /// into the file, and RAR 1.3 to 4.x, RAR 5
     /// and RAR 7 stored members are read once, as a file can seek back to fill
-    /// in their headers. A RAR 5 or RAR 7 recovery record reads the file back.
+    /// in their headers. A recovery record reads the file back.
     ///
     /// Any spooling the writer needs goes beside the output rather than in the
     /// system temporary directory, which is often a memory-backed filesystem
@@ -1396,6 +1748,8 @@ impl Builder {
     /// the input nor the set is held. A RAR 5/7 set runs under the resource
     /// policy; a legacy one refuses the managed-memory quotas. RAR 1.5-4.x
     /// sets hold any number of members, a RAR 1.3 set one.
+    // The RAR 5 writers are deprecated as public API only.
+    #[allow(deprecated)]
     pub fn write_volumes_to(
         &self,
         sink: &mut dyn rar50::VolumeSink,
@@ -1425,9 +1779,46 @@ impl Builder {
         )
     }
 
+    /// Write the volume set to disk, the parts named from `first` as
+    /// [`VolumeNaming::of`](crate::volume_name::VolumeNaming::of) names them
+    /// for this format: `name.part1.rar`, `name.part2.rar`, ... for RAR 5 and
+    /// later, `name.rar`, `name.r00`, ... before that. Returns the parts'
+    /// paths in order.
+    ///
+    /// Each volume is written to a temporary file beside `first`, and the set
+    /// is renamed into place only once every volume is written. A set of
+    /// files cannot be published atomically: when a rename fails part way,
+    /// the parts already published are removed and the files moved aside are
+    /// put back, and when that fails too, the error says where they were
+    /// kept. Writing goes as [`write_volumes_to`](Self::write_volumes_to).
+    ///
+    /// With `replace_existing`, a part replaces an existing file, which is
+    /// synced first. Without it, an existing part refuses the set before any
+    /// is moved, with an [`AlreadyExists`](std::io::ErrorKind::AlreadyExists)
+    /// I/O error naming it, and each part is published without replacing a
+    /// file that appears meanwhile. Either way a directory in a part's place
+    /// refuses the set ([`IsADirectory`](std::io::ErrorKind::IsADirectory)
+    /// when replacing), and so does a set larger than its naming scheme can
+    /// number ([`Error::InvalidArgument`], before that volume is written).
+    pub fn write_volumes_to_path(
+        &self,
+        first: &Path,
+        replace_existing: bool,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<Vec<std::path::PathBuf>> {
+        let mut sink = crate::volume_files::VolumeFiles::new(
+            first,
+            crate::volume_name::VolumeNaming::of(self.format),
+        );
+        let result = self.write_volumes_to(&mut sink, resources, progress);
+        sink.finish(result, replace_existing)
+    }
+
     fn volume_payload_size(&self) -> Result<usize> {
         self.check_encryption_option()?;
         self.check_recovery_option()?;
+        self.check_coding_options()?;
         if self.legacy_unpack_version.is_some() {
             return Err(Error::InvalidArgument(
                 "retained legacy unpacker version requires single-archive output",
@@ -1448,8 +1839,21 @@ impl Builder {
                 "legacy per-entry encryption is unsupported in volume output",
             ));
         }
-        if self.format.family() != ArchiveFamily::Rar50Plus && self.entries.iter().any(|entry| entry.is_directory || matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000)) {
-            return Err(Error::InvalidArgument("legacy directories and symbolic links are unsupported in volume output"));
+        if self.format.family() != ArchiveFamily::Rar50Plus
+            && self.entries.iter().any(|entry| {
+                matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000)
+            })
+        {
+            return Err(Error::InvalidArgument(
+                "legacy symbolic links are unsupported in volume output",
+            ));
+        }
+        if self.format.family() == ArchiveFamily::Rar13
+            && self.entries.iter().any(|entry| entry.is_directory)
+        {
+            return Err(Error::InvalidArgument(
+                "RAR 1.3 volume sets hold one regular file",
+            ));
         }
         let volume_size = self
             .volume_size
@@ -1468,7 +1872,11 @@ impl Builder {
         if self.entries.is_empty() {
             return Err(Error::InvalidArgument("archive builder has no entries"));
         }
-        if self.archive_metadata.is_some() || self.locked || self.quick_open {
+        if self.archive_metadata.is_some()
+            || self.archive_name.is_some()
+            || self.locked
+            || self.quick_open
+        {
             return Err(Error::InvalidArgument(
                 "archive metadata settings are not supported in volume output",
             ));
@@ -1500,6 +1908,39 @@ impl Builder {
         Ok(())
     }
 
+    /// The coding options a format may not have, checked against the shape
+    /// of what is being written.
+    fn check_coding_options(&self) -> Result<()> {
+        use crate::write_plan::WriterOption;
+        let shape = self.plan_shape();
+        let asked = [
+            (WriterOption::DictionarySize, self.dictionary_size.is_some()),
+            (
+                WriterOption::Filter,
+                self.filter_policy
+                    .as_ref()
+                    .is_some_and(|policy| *policy != crate::FilterPolicy::None),
+            ),
+            (
+                WriterOption::CompressionMethod,
+                self.compression_method
+                    .is_some_and(|method| method != rar15_40::Rar29Method::Auto),
+            ),
+        ];
+        for (option, wanted) in asked {
+            if wanted {
+                crate::write_plan::validate_option(self.format, option, shape)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_shape(&self) -> crate::write_plan::PlanShape {
+        crate::write_plan::PlanShape::new()
+            .compressed(!self.store)
+            .volumes(self.volume_size.is_some())
+    }
+
     fn check_encryption_option(&self) -> Result<()> {
         if cfg!(feature = "encryption") {
             return Ok(());
@@ -1528,9 +1969,13 @@ impl Builder {
     fn check_single(&self) -> Result<()> {
         self.check_encryption_option()?;
         self.check_recovery_option()?;
+        self.check_coding_options()?;
         self.check_redirection_targets()?;
         if !self.streams_rar50()
-            && (self.archive_metadata.is_some() || self.locked || self.quick_open)
+            && (self.archive_metadata.is_some()
+                || self.archive_name.is_some()
+                || self.locked
+                || self.quick_open)
         {
             return Err(Error::InvalidArgument(
                 "archive metadata settings require the RAR5/7 streaming writer",
@@ -1562,6 +2007,11 @@ impl Builder {
             });
         }
         let volume_size = self.volume_payload_size()?;
+        if self.entries.iter().any(|entry| entry.copied.is_some()) {
+            return Err(Error::InvalidArgument(
+                "copied members are not supported in volume output",
+            ));
+        }
         let coding = self.coding();
         match self.format.family() {
             ArchiveFamily::Rar15To40 => {
@@ -1610,14 +2060,23 @@ impl Builder {
         resources: &WriterResources,
         progress: Option<&dyn WriteProgress>,
     ) -> Result<()> {
+        self.write_legacy_single(
+            crate::write_stream::stream_output(output),
+            resources,
+            progress,
+        )
+    }
+
+    fn write_legacy_single(
+        &self,
+        output: CallerOutput<'_>,
+        resources: &WriterResources,
+        progress: Option<&dyn WriteProgress>,
+    ) -> Result<()> {
         match self.format.family() {
             ArchiveFamily::Rar50Plus => unreachable!("RAR 5/7 use the streaming writer"),
-            ArchiveFamily::Rar15To40 => {
-                self.write_rar15_single(rar15_40::stream_output(output), resources, progress)
-            }
-            ArchiveFamily::Rar13 => {
-                self.write_rar13_single(rar13::stream_output(output), resources, progress)
-            }
+            ArchiveFamily::Rar15To40 => self.write_rar15_single(output, resources, progress),
+            ArchiveFamily::Rar13 => self.write_rar13_single(output, resources, progress),
         }
     }
 
@@ -1634,7 +2093,7 @@ impl Builder {
     /// over any level the caller asked for.
     fn rar50_options(&self) -> rar50::WriterOptions {
         let mut options = rar50::WriterOptions::new(self.format, self.features());
-        if let Some(size) = self.rar50_dictionary_size {
+        if let Some(size) = self.dictionary_size {
             options = options.with_dictionary_size(size);
         }
         if let Some(level) = self.compression {
@@ -1654,7 +2113,9 @@ impl Builder {
         if self.store {
             rar50::FilterPolicy::None
         } else {
-            rar50::FilterPolicy::Auto
+            self.filter_policy
+                .clone()
+                .unwrap_or(rar50::FilterPolicy::Auto)
         }
     }
 
@@ -1707,9 +2168,18 @@ impl Builder {
         }
         let mut entries = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
-            let source = match &entry.source {
-                Some(source) => source.clone(),
-                None => EntrySource::share_with_writer(&entry.data, resources)?,
+            let copied = match &entry.copied {
+                Some(CopiedData::Rar50(copied)) => Some(copied),
+                _ => None,
+            };
+            let source = match (copied, &entry.source) {
+                (Some(copied), _) => EntrySource::from_opener(copied.len(), || {
+                    Err(Error::InvalidArgument(
+                        "a copied member's packed data is not read as a source",
+                    ))
+                }),
+                (None, Some(source)) => source.clone(),
+                (None, None) => EntrySource::share_with_writer(&entry.data, resources)?,
             };
             let built = rar50::ArchiveEntry::new(entry.name.clone(), source)
                 .with_directory(entry.is_directory)
@@ -1745,10 +2215,12 @@ impl Builder {
                 }
                 None => built,
             };
-            entries.push(match data_password {
+            let mut built = match data_password {
                 Some(password) => built.with_password(password.to_vec()),
                 None => built,
-            });
+            };
+            built.copied = copied.cloned();
+            entries.push(built);
         }
         Ok(ConvertedEntries {
             entries,
@@ -1756,6 +2228,8 @@ impl Builder {
         })
     }
 
+    // The RAR 5 writers are deprecated as public API only.
+    #[allow(deprecated)]
     fn write_rar50(
         &self,
         output: SingleOutput<'_>,
@@ -1766,6 +2240,12 @@ impl Builder {
             .with_recovery_percent(self.recovery_percent)
             .with_filter_policy(self.rar50_filter_policy());
         extras.metadata_record = self.archive_metadata.as_ref();
+        if let Some(name) = self.archive_name.as_deref() {
+            extras = extras.with_metadata(rar50::ArchiveMetadataEntry {
+                name: Some(name),
+                creation_time: Some(crate::timestamp::current_filetime()),
+            });
+        }
         extras.locked = self.locked;
         if self.encrypt_headers {
             extras.header_password = self.password.as_deref();
@@ -1800,17 +2280,46 @@ impl Builder {
     fn rar15_options(&self) -> rar15_40::WriterOptions {
         let mut options = rar15_40::WriterOptions::new(self.format, self.features());
         options.archive_comment_metadata = self.legacy_archive_comment_metadata;
+        options.recovery_percent = self.recovery_percent;
         if let Some(level) = self.compression {
             options = options.with_compression_level(level);
         }
-        options
+        if let Some(size) = self.dictionary_size {
+            // Past usize the writer refuses it as it would any size it can't encode.
+            options = options.with_dictionary_size(usize::try_from(size).unwrap_or(usize::MAX));
+        }
+        let named_filter = matches!(
+            self.coding(),
+            crate::write_plan::MemberCoding::Filtered(crate::FilterPolicy::Explicit(_))
+        );
+        options.with_method(self.compression_method.unwrap_or(if named_filter {
+            // A named filter is a request for that filter, not an invitation
+            // to weigh it against an engine that cannot carry it.
+            rar15_40::Rar29Method::Lz
+        } else {
+            rar15_40::Rar29Method::Auto
+        }))
     }
 
+    /// A filter policy becomes one only where there is a filter search for it
+    /// to steer; elsewhere `FilterPolicy::None` asks for what happens anyway,
+    /// and anything else has been refused by `check_coding_options`.
     fn coding(&self) -> crate::write_plan::MemberCoding {
+        use crate::write_plan::{MemberCoding, WriterOption};
         if self.store {
-            crate::write_plan::MemberCoding::Stored
-        } else {
-            crate::write_plan::MemberCoding::Compressed
+            return MemberCoding::Stored;
+        }
+        match &self.filter_policy {
+            Some(policy)
+                if crate::write_plan::supports(
+                    self.format,
+                    WriterOption::Filter,
+                    self.plan_shape(),
+                ) =>
+            {
+                MemberCoding::Filtered(policy.clone())
+            }
+            _ => MemberCoding::Compressed,
         }
     }
 
@@ -1843,6 +2352,10 @@ impl Builder {
                     extended_times: entry.times.legacy_extended.as_deref(),
                     is_directory: entry.is_directory,
                     is_symlink: matches!(entry.attributes, EntryAttributes::Unix(mode) if mode & 0o170000 == 0o120000),
+                },
+                copied: match &entry.copied {
+                    Some(CopiedData::Rar15To40(copied)) => Some(copied),
+                    _ => None,
                 },
             })
             .collect()
@@ -1888,6 +2401,10 @@ impl Builder {
                 file_comment: entry.file_comment.as_deref(),
             },
             source: entry.source.as_ref(),
+            copied: match &entry.copied {
+                Some(CopiedData::Rar13(copied)) => Some(copied),
+                _ => None,
+            },
         }
     }
 
@@ -2118,7 +2635,7 @@ mod tests {
     fn builder_rejects_legacy_volume_directory_and_metadata_settings() {
         use crate::{ArchiveVersion, Builder, ErrorKind};
 
-        let mut volume = Builder::new(ArchiveVersion::Rar29).volume_size(Some(64));
+        let mut volume = Builder::new(ArchiveVersion::Rar14).volume_size(Some(64));
         assert_eq!(
             volume
                 .add_directory(b"dir".to_vec(), None, None)
@@ -2753,9 +3270,47 @@ mod tests {
             builder.add_path(&source, b"explicit").unwrap();
             assert_eq!(
                 builder.names().collect::<Vec<_>>(),
-                vec![name.as_slice(), &b"explicit"[..]]
+                vec![&b"root"[..], name.as_slice(), &b"explicit"[..]]
             );
         }
+    }
+
+    #[test]
+    fn add_path_queues_directories_ahead_of_their_sorted_children() {
+        let root = crate::scratch::case("builder-add-path-tree");
+        let input = root.join("input");
+        fs::create_dir_all(input.join("nested")).unwrap();
+        fs::create_dir(input.join("empty")).unwrap();
+        fs::write(input.join("a-file"), b"a").unwrap();
+        fs::write(input.join("nested/z-file"), [7; 17]).unwrap();
+        for format in ArchiveVersion::ALL {
+            let mut builder = Builder::new(format);
+            builder.add_path(&input, b"input").unwrap();
+            let queued: Vec<_> = builder
+                .entries
+                .iter()
+                .map(|entry| (entry.name.as_slice(), entry.is_directory))
+                .collect();
+            assert_eq!(
+                queued,
+                [
+                    (b"input".as_slice(), true),
+                    (b"input/a-file", false),
+                    (b"input/empty", true),
+                    (b"input/nested", true),
+                    (b"input/nested/z-file", false),
+                ],
+                "{format:?}"
+            );
+            let archive = crate::ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+            assert_eq!(archive.members().count(), 5, "{format:?}");
+        }
+        let mut builder = Builder::new(ArchiveVersion::Rar50);
+        let error = builder
+            .add_path(&root.join("missing"), b"missing")
+            .unwrap_err();
+        assert_eq!(error.entry_context(), Some((&b"missing"[..], "adding")));
+        assert_eq!(error.kind(), crate::ErrorKind::Io);
     }
 
     #[test]
@@ -2925,6 +3480,258 @@ mod tests {
             .unwrap();
         assert!(volumes.len() > 1, "expected a split, got {}", volumes.len());
     }
+
+    /// Text that compresses, with an x86 call pattern a filter can find.
+    fn filterable() -> Vec<u8> {
+        let mut data = b"the quick brown fox jumps over the lazy dog\n".repeat(400);
+        for at in (0..data.len() - 5).step_by(97) {
+            data[at] = 0xE8;
+        }
+        data
+    }
+
+    fn one_member(format: ArchiveVersion, data: &[u8]) -> Builder {
+        let mut builder = Builder::new(format);
+        builder
+            .add_bytes(b"member.bin".to_vec(), data.to_vec(), None, None)
+            .unwrap();
+        builder
+    }
+
+    fn round_trips(archive: Vec<u8>, data: &[u8]) {
+        let read = crate::ArchiveReader::read_owned(archive).unwrap();
+        assert_eq!(
+            read.read_member(b"member.bin", None).unwrap().unwrap(),
+            data
+        );
+    }
+
+    fn refused_option(error: Error) -> crate::WriterOption {
+        match error {
+            Error::UnsupportedWriterOption { option, .. } => option,
+            other => panic!("expected an unsupported option, got {other}"),
+        }
+    }
+
+    #[test]
+    fn dictionary_size_reaches_every_family_that_has_one() {
+        let data = filterable();
+        let archive = one_member(ArchiveVersion::Rar50, &data)
+            .dictionary_size(Some(256 * 1024))
+            .to_bytes()
+            .unwrap();
+        let parsed = rar50::Archive::parse(&archive).unwrap();
+        let info = parsed
+            .files()
+            .next()
+            .unwrap()
+            .decoded_compression_info()
+            .unwrap();
+        assert_eq!(info.dictionary_size, 256 * 1024);
+        round_trips(archive, &data);
+
+        let default = one_member(ArchiveVersion::Rar29, &data).to_bytes().unwrap();
+        let small = one_member(ArchiveVersion::Rar29, &data)
+            .dictionary_size(Some(64 * 1024))
+            .to_bytes()
+            .unwrap();
+        assert_ne!(small, default, "the RAR 2.9 header records the window");
+        round_trips(small, &data);
+
+        let error = one_member(ArchiveVersion::Rar14, &data)
+            .dictionary_size(Some(64 * 1024))
+            .to_bytes()
+            .unwrap_err();
+        assert_eq!(refused_option(error), crate::WriterOption::DictionarySize);
+    }
+
+    #[test]
+    fn filter_policy_steers_the_search_where_there_is_one() {
+        use crate::{FilterKind, FilterPolicy};
+        let data = filterable();
+        for format in [ArchiveVersion::Rar50, ArchiveVersion::Rar29] {
+            let off = one_member(format, &data)
+                .filter_policy(Some(FilterPolicy::None))
+                .to_bytes()
+                .unwrap();
+            let forced = one_member(format, &data)
+                .filter_policy(Some(FilterPolicy::explicit(FilterKind::E8)))
+                .to_bytes()
+                .unwrap();
+            assert_ne!(off, forced, "{format}");
+            round_trips(off, &data);
+            round_trips(forced, &data);
+        }
+        // RAR 2.0 has no search to turn off, so `None` changes nothing there.
+        assert_eq!(
+            one_member(ArchiveVersion::Rar20, &data)
+                .filter_policy(Some(FilterPolicy::None))
+                .to_bytes()
+                .unwrap(),
+            one_member(ArchiveVersion::Rar20, &data).to_bytes().unwrap()
+        );
+        let error = one_member(ArchiveVersion::Rar20, &data)
+            .filter_policy(Some(FilterPolicy::Auto))
+            .to_bytes()
+            .unwrap_err();
+        assert_eq!(refused_option(error), crate::WriterOption::Filter);
+        // A stored member is never filtered.
+        assert_eq!(
+            one_member(ArchiveVersion::Rar50, &data)
+                .store(true)
+                .filter_policy(Some(FilterPolicy::explicit(FilterKind::E8)))
+                .to_bytes()
+                .unwrap(),
+            one_member(ArchiveVersion::Rar50, &data)
+                .store(true)
+                .to_bytes()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_named_rar29_filter_codes_with_lz_unless_told_otherwise() {
+        use crate::{FilterKind, FilterPolicy};
+        use rar15_40::Rar29Method;
+        let data = filterable();
+        let filtered = || {
+            one_member(ArchiveVersion::Rar29, &data)
+                .filter_policy(Some(FilterPolicy::explicit(FilterKind::E8)))
+        };
+        assert_eq!(
+            filtered().to_bytes().unwrap(),
+            filtered()
+                .compression_method(Some(Rar29Method::Lz))
+                .to_bytes()
+                .unwrap()
+        );
+        let ppmd = one_member(ArchiveVersion::Rar29, &data)
+            .compression_method(Some(Rar29Method::Ppmd))
+            .to_bytes()
+            .unwrap();
+        let lz = one_member(ArchiveVersion::Rar29, &data)
+            .compression_method(Some(Rar29Method::Lz))
+            .to_bytes()
+            .unwrap();
+        assert_ne!(ppmd, lz);
+        round_trips(ppmd, &data);
+        let error = one_member(ArchiveVersion::Rar50, &data)
+            .compression_method(Some(Rar29Method::Ppmd))
+            .to_bytes()
+            .unwrap_err();
+        assert_eq!(
+            refused_option(error),
+            crate::WriterOption::CompressionMethod
+        );
+        // Auto is what every format does already.
+        assert_eq!(
+            one_member(ArchiveVersion::Rar50, &data)
+                .compression_method(Some(Rar29Method::Auto))
+                .to_bytes()
+                .unwrap(),
+            one_member(ArchiveVersion::Rar50, &data).to_bytes().unwrap()
+        );
+    }
+
+    #[test]
+    fn quick_open_writes_its_record_on_rar5_only() {
+        let data = filterable();
+        let archive = one_member(ArchiveVersion::Rar50, &data)
+            .quick_open(true)
+            .to_bytes()
+            .unwrap();
+        let parsed = rar50::Archive::parse(&archive).unwrap();
+        assert!(parsed.main.locator().unwrap().quick_open_offset.is_some());
+        round_trips(archive, &data);
+        assert!(one_member(ArchiveVersion::Rar29, &data)
+            .quick_open(true)
+            .to_bytes()
+            .is_err());
+        assert!(one_member(ArchiveVersion::Rar50, &data)
+            .quick_open(true)
+            .volume_size(Some(4096))
+            .build_volumes(None)
+            .is_err());
+    }
+
+    #[test]
+    fn archive_name_is_recorded_with_a_creation_time() {
+        let data = filterable();
+        let archive = one_member(ArchiveVersion::Rar50, &data)
+            .archive_name(Some(b"original.rar".to_vec()))
+            .to_bytes()
+            .unwrap();
+        let parsed = rar50::Archive::parse(&archive).unwrap();
+        let metadata = parsed.main.archive_metadata().unwrap();
+        assert_eq!(metadata.name.as_deref(), Some(&b"original.rar"[..]));
+        assert!(metadata.creation_time.is_some());
+        round_trips(archive, &data);
+        for builder in [
+            one_member(ArchiveVersion::Rar29, &data),
+            one_member(ArchiveVersion::Rar50, &data).volume_size(Some(4096)),
+        ] {
+            let builder = builder.archive_name(Some(b"original.rar".to_vec()));
+            let result = if builder.splits_into_volumes() {
+                builder.build_volumes(None).map(|_| ())
+            } else {
+                builder.to_bytes().map(|_| ())
+            };
+            assert!(result.is_err(), "{}", builder.format());
+        }
+    }
+
+    #[test]
+    fn volume_sets_are_written_under_their_format_names() {
+        let root = crate::scratch::case("builder-volume-paths");
+        let data: Vec<u8> = (0..40_000u32).flat_map(u32::to_le_bytes).collect();
+        for (format, naming) in [
+            (ArchiveVersion::Rar29, crate::volume_name::VolumeNaming::Old),
+            (
+                ArchiveVersion::Rar50,
+                crate::volume_name::VolumeNaming::Part,
+            ),
+        ] {
+            let first = root.join(format!("{format}.rar"));
+            let builder = one_member(format, &data)
+                .store(true)
+                .volume_size(Some(64 * 1024));
+            let expected = builder.build_volumes(None).unwrap();
+            let paths = builder
+                .write_volumes_to_path(&first, false, &WriterResources::default(), None)
+                .unwrap();
+            let refused = builder
+                .write_volumes_to_path(&first, false, &WriterResources::default(), None)
+                .unwrap_err();
+            assert!(
+                matches!(refused.root_cause(), Error::Io(error) if error.kind == std::io::ErrorKind::AlreadyExists),
+                "{format}: {refused}"
+            );
+            let replaced = builder
+                .write_volumes_to_path(&first, true, &WriterResources::default(), None)
+                .unwrap();
+            assert_eq!(replaced, paths, "{format}");
+            assert_eq!(paths.len(), expected.len(), "{format}");
+            for (index, (path, volume)) in paths.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    path,
+                    &crate::volume_name::for_writing(&first, naming, index, paths.len()).unwrap()
+                );
+                assert_eq!(&fs::read(path).unwrap(), volume, "{format} volume {index}");
+            }
+        }
+        let staged = fs::read_dir(&root)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.')
+            })
+            .count();
+        assert_eq!(staged, 0, "no staging files are left behind");
+    }
 }
 
 #[cfg(test)]
@@ -2965,7 +3772,10 @@ fn parentless_output_path_uses_default_resources_and_publishes_readable_archives
 #[cfg(test)]
 #[test]
 fn converted_redirections_charge_targets_and_preserve_them_in_output() {
-    let resources = WriterResources::default().with_max_memory_bytes(1 << 20);
+    let scratch = crate::scratch::case("converted-redirection-charge");
+    let resources = WriterResources::default()
+        .with_max_memory_bytes(1 << 20)
+        .with_temp_dir(&*scratch);
     let mut builder = Builder::new(ArchiveVersion::Rar50).store(true);
     builder
         .add_unix_symlink(b"link".to_vec(), b"a".to_vec(), false, None, None)

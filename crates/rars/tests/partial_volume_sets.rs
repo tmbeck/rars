@@ -3,6 +3,11 @@
 //! Volume sets with volumes missing: the members wholly inside the volumes
 //! present still read, and the split ones are named.
 
+use crate::data;
+use crate::sinks;
+use data::half_noise;
+use sinks::CollectByName;
+
 use rars::rar15_40::{write_volumes_to, CollectedVolumes, EntrySource, StreamingEntry};
 use rars::{
     drop_incomplete_members, extract_volumes_to_with_options, Archive, ArchiveReadOptions,
@@ -16,20 +21,11 @@ use std::sync::{Arc, Mutex};
 type Members = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn noise(seed: u32, len: usize) -> Vec<u8> {
-    let mut state = seed.wrapping_mul(2_654_435_761) | 1;
-    (0..len)
-        .map(|index| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            // Half noise, half text, so compressed members still span volumes.
-            if index % 2 == 0 {
-                state as u8
-            } else {
-                b"partial volume set "[index % 19]
-            }
-        })
-        .collect()
+    half_noise(
+        len,
+        seed.wrapping_mul(2_654_435_761) | 1,
+        b"partial volume set ",
+    )
 }
 
 /// Sizes that leave some members inside one volume and split others over several.
@@ -132,24 +128,6 @@ fn placement(archives: &[Archive]) -> BTreeMap<Vec<u8>, Range<usize>> {
     placement
 }
 
-struct Collect(Arc<Mutex<Members>>, Vec<u8>);
-
-impl Write for Collect {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap()
-            .entry(self.1.clone())
-            .or_default()
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Extracts a run of volumes as the CLI does: a lone volume on its own.
 fn extract(archives: &[Archive]) -> rars::Result<Members> {
     let outputs = Arc::new(Mutex::new(Members::new()));
@@ -158,7 +136,7 @@ fn extract(archives: &[Archive]) -> rars::Result<Members> {
             .lock()
             .unwrap()
             .insert(meta.name.clone(), Vec::new());
-        Ok(Box::new(Collect(outputs.clone(), meta.name.clone())) as Box<dyn Write>)
+        Ok(Box::new(CollectByName(outputs.clone(), meta.name.clone())) as Box<dyn Write>)
     };
     match archives {
         [archive] => archive.extract_to(None, open)?,

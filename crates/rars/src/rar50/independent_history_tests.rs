@@ -101,7 +101,7 @@ fn independent_history_public_extraction_keeps_all_filter_bytes_and_bounded_rout
             let (archive, data) = archive(version, filter);
             for limit in [None, Some(64 * 1024 * 1024)] {
                 let mut options =
-                    crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(u64::MAX);
+                    crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
                 options.max_reader_workspace_bytes = limit;
                 let expected = extract(&archive, false, options);
                 let actual = extract(&archive, true, options);
@@ -136,7 +136,7 @@ fn independent_history_verification_keeps_only_the_ordered_verified_prefix() {
                 }
             }
             let options =
-                crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(u64::MAX);
+                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
             let expected = extract(&archive, false, options);
             let actual = extract(&archive, true, options);
             assert_eq!(actual.0, expected.0);
@@ -179,7 +179,7 @@ fn independent_history_encrypted_digest_and_password_errors_match_stateful_decod
             Some(b"password".as_slice()),
         ] {
             let mut options =
-                crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(u64::MAX);
+                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
             options.password = password;
             let expected = extract(&archive, false, options);
             let actual = extract(&archive, true, options);
@@ -196,8 +196,8 @@ fn independent_history_encrypted_digest_and_password_errors_match_stateful_decod
     }
 }
 
-fn entry_result<B: Budget>(
-    value: Result<ParallelExtractedEntry<B>>,
+fn entry_result(
+    value: Result<ParallelExtractedEntry>,
 ) -> std::result::Result<(String, Vec<u8>), String> {
     value
         .map(|entry| match entry {
@@ -209,12 +209,13 @@ fn entry_result<B: Budget>(
 }
 #[test]
 fn independent_history_worker_limited_keeps_original_attempts_callbacks_and_errors() {
-    use crate::codec::workspace::RefusingBudget;
+    use crate::codec::workspace::Allowance;
     for filter in [None, Some(FilterKind::Delta { channels: 2 })] {
         let (archive, _) = archive(ArchiveVersion::Rar50, filter);
         let file = archive.files().next().unwrap();
-        let options = crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(u64::MAX);
-        let baseline = RefusingBudget::new(usize::MAX);
+        let options =
+            crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
+        let baseline = Allowance::refusing(usize::MAX);
         drop(
             reference_decode_parallel_entry(&archive, file, None, u64::MAX, options, &baseline)
                 .unwrap(),
@@ -222,8 +223,8 @@ fn independent_history_worker_limited_keeps_original_attempts_callbacks_and_erro
         assert_eq!(baseline.used(), 0);
         for fail_at in 0..=baseline.attempts() {
             for cancelled in [false, true] {
-                let old = RefusingBudget::new(fail_at);
-                let actual = RefusingBudget::new(fail_at);
+                let old = Allowance::refusing(fail_at);
+                let actual = Allowance::refusing(fail_at);
                 let old_token = crate::ReadCancellation::new();
                 let actual_token = crate::ReadCancellation::new();
                 // Use identical upfront cancellation, plus the decoder-level
@@ -249,8 +250,10 @@ fn independent_history_worker_limited_keeps_original_attempts_callbacks_and_erro
                     file,
                     u64::MAX,
                     actual_options,
+                    crate::extraction_links::LinkMode::Skip,
                     false,
                     &actual,
+                    &Spares::default(),
                 ));
                 assert_eq!(output, expected, "filter={filter:?}, fail_at={fail_at}");
                 assert_eq!(actual.attempts(), old.attempts());
@@ -269,7 +272,8 @@ fn independent_history_public_stream_and_scratch_fallbacks_keep_existing_results
     for filter in [None, Some(FilterKind::Delta { channels: 2 })] {
         let (archive, data) = archive(ArchiveVersion::Rar50, filter);
         for use_scratch in [false, true] {
-            let mut options = crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(1);
+            let mut options =
+                crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(1);
             if use_scratch {
                 options.rar50_scratch = Some(&scratch);
             }
@@ -298,7 +302,7 @@ fn independent_history_late_publication_cancellation_keeps_the_verified_prefix()
     for parallel in [false, true] {
         let token = crate::ReadCancellation::new();
         let mut options =
-            crate::ArchiveReadOptions::new().with_rar50_buffered_decode_limit(u64::MAX);
+            crate::ArchiveReadOptions::new().with_max_rar50_buffered_member_bytes(u64::MAX);
         options.cancellation = Some(&token);
         let mut writers = Vec::new();
         let mut open = |meta: &ExtractedEntryMeta| {
@@ -334,14 +338,14 @@ fn independent_history_late_publication_cancellation_keeps_the_verified_prefix()
 }
 
 // Original d2 private-worker pipeline, independent of the history selection.
-fn reference_decode_parallel_entry<B: Budget>(
+fn reference_decode_parallel_entry(
     archive: &Archive,
     file: &FileHeader,
     password: Option<&[u8]>,
     buffered_decode_limit: u64,
     options: crate::ArchiveReadOptions<'_>,
-    allowance: &B,
-) -> Result<ParallelExtractedEntry<B>> {
+    allowance: &Allowance,
+) -> Result<ParallelExtractedEntry> {
     options.check_cancelled()?;
     let mut budget = crate::output_limit::OutputBudget::new(options);
     file.check_dictionary_limit(options.rar50_dictionary_size_limit)?;
@@ -362,4 +366,66 @@ fn reference_decode_parallel_entry<B: Budget>(
         session.write_file_to(archive, file, writer)
     })?;
     Ok(ParallelExtractedEntry::File { meta, data })
+}
+
+#[test]
+fn independent_members_extract_alike_at_any_thread_count() {
+    let text = |seed: usize, len: usize| -> Vec<u8> {
+        let words: [&[u8]; 6] = [
+            b"ring ", b"window ", b"member ", b"spare ", b"block\n", b"zz ",
+        ];
+        let mut state = seed as u64 + 1;
+        let mut data = Vec::with_capacity(len + 8);
+        while data.len() < len {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            data.extend_from_slice(words[(state >> 59) as usize % words.len()]);
+            if state >> 62 == 0 {
+                data.push((state >> 32) as u8);
+            }
+        }
+        data.truncate(len);
+        data
+    };
+    let sizes = [
+        600 * 1024,
+        3 * 1024,
+        300 * 1024,
+        90 * 1024,
+        700 * 1024,
+        40 * 1024,
+    ];
+    let members: Vec<(Vec<u8>, Vec<u8>)> = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, &len)| (format!("m{index}").into_bytes(), text(index, len)))
+        .collect();
+    let bytes = Rar50Writer::new(
+        WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+            .with_compression_level(3)
+            .with_dictionary_size(128 * 1024),
+    )
+    .entries(members.iter().map(|(name, data)| entry(name, data)))
+    .finish()
+    .unwrap();
+    let archive = Archive::parse_owned(bytes).unwrap();
+    assert!(!archive.main.is_solid());
+    assert!(archive.files().all(|file| !file.is_stored()));
+    for buffered_decode_limit in [u64::MAX, 64 * 1024] {
+        for workspace in [None, Some(64 * 1024 * 1024)] {
+            let mut options = crate::ArchiveReadOptions::new()
+                .with_max_rar50_buffered_member_bytes(buffered_decode_limit);
+            options.max_reader_workspace_bytes = workspace;
+            for threads in [1, 2, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let (result, files) = pool.install(|| extract(&archive, true, options));
+                assert_eq!(result, Ok(()), "{threads} threads");
+                assert_eq!(files, members, "{threads} threads");
+            }
+        }
+    }
 }

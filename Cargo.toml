@@ -1,7 +1,9 @@
 [workspace]
 members = [
     "crates/rars",
+    "crates/rars-benches",
     "crates/rars-cli",
+    "crates/rars-manpages",
     "crates/rars-python",
     "crates/rars-wasm",
 ]
@@ -23,7 +25,10 @@ aes = { version = "0.9", features = ["zeroize"] }
 aho-corasick = "1.1"
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 blake2s_simd = "1.0"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crc32fast = "1.5"
+chardetng = "1.0.0"
+encoding_rs = "0.8.44"
 getrandom = "0.4"
 hmac = "0.13"
 indicatif = "0.18.6"
@@ -33,7 +38,7 @@ memchr = "2.8"
 memmap2 = "0.9.12"
 pyo3 = "0.30.1"
 rayon = "1.12.0"
-rars = { version = "0.13.1", path = "crates/rars" }
+rars = { version = "0.13.3", path = "crates/rars" }
 rpassword = "7"
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] }
 sha1 = "0.11"

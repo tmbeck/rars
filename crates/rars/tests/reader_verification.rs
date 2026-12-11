@@ -13,8 +13,7 @@ use std::sync::{
     Arc,
 };
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
 
 const DICTIONARY: u64 = 128 * 1024;
 
@@ -48,15 +47,6 @@ fn late_filtered() -> (Vec<u8>, Vec<u8>) {
     (encoded(data.clone(), policy), data)
 }
 
-fn cause(error: &Error) -> &Error {
-    match error {
-        Error::AtEntry { source, .. }
-        | Error::AtArchiveOffset { source, .. }
-        | Error::InVolume { source, .. } => cause(source),
-        error => error,
-    }
-}
-
 #[test]
 fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
     let data = b"abc"
@@ -83,18 +73,18 @@ fn verification_avoids_a_second_output_buffer_and_preserves_decode_routing() {
         .extract_to_parallel_buffered_with_options(buffered_budget, |_| Ok(Box::new(io::sink())))
         .unwrap();
     archive
-        .test_with_options(budget.with_rar50_buffered_decode_limit(0))
+        .test_with_options(budget.with_max_rar50_buffered_member_bytes(0))
         .unwrap();
     assert_eq!(
         archive
-            .test_with_options(budget.with_rar50_buffered_decode_limit(u64::MAX))
+            .test_with_options(budget.with_max_rar50_buffered_member_bytes(u64::MAX))
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit
     );
     assert_eq!(
         archive
-            .test_with_options(budget.with_rar50_dictionary_size_limit(DICTIONARY - 1))
+            .test_with_options(budget.with_max_rar50_dictionary_bytes(DICTIONARY - 1))
             .unwrap_err()
             .kind(),
         ErrorKind::ResourceLimit
@@ -147,18 +137,17 @@ fn filtered_verification_charges_total_output_once_and_preserves_explicit_routin
     assert_eq!(seen, [b"payload".to_vec()]);
     assert_eq!(archive.read_member_at(0, None).unwrap().unwrap(), data);
     assert!(matches!(
-        cause(
-            &archive
-                .test_with_options(exact.with_max_total_output_bytes(data.len() as u64 - 1))
-                .unwrap_err()
-        ),
+        archive
+            .test_with_options(exact.with_max_total_output_bytes(data.len() as u64 - 1))
+            .unwrap_err()
+            .root_cause(),
         Error::TotalOutputLimitExceeded { .. }
     ));
     archive
-        .test_with_options(exact.with_rar50_buffered_decode_limit(0))
+        .test_with_options(exact.with_max_rar50_buffered_member_bytes(0))
         .unwrap();
     archive
-        .test_with_options(exact.with_rar50_buffered_decode_limit(data.len() as u64))
+        .test_with_options(exact.with_max_rar50_buffered_member_bytes(data.len() as u64))
         .unwrap();
 }
 
@@ -230,7 +219,7 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
         .test_with_options(ArchiveReadOptions::new().with_max_member_output_bytes(1))
         .unwrap_err();
     assert!(matches!(
-        cause(&error),
+        error.root_cause(),
         Error::MemberOutputLimitExceeded { .. }
     ));
     assert_eq!(attempts.load(Ordering::Relaxed), 0);
@@ -253,7 +242,7 @@ fn admission_precedes_probe_and_source_errors_are_never_retried() {
             Ok(())
         })
         .unwrap_err();
-    assert!(matches!(cause(&error), Error::Crc32Mismatch { .. }));
+    assert!(matches!(error.root_cause(), Error::Crc32Mismatch { .. }));
     assert_eq!(
         seen, 0,
         "failed parallel verification publishes no metadata"
@@ -301,7 +290,7 @@ fn filtered_member_above_the_default_buffer_limit_streams_once() {
     let error = archive
         .test_with_options(ArchiveReadOptions::new().with_strict_member_sizes(true))
         .unwrap_err();
-    assert!(matches!(cause(&error), Error::MemberEndedEarly { .. }));
+    assert!(matches!(error.root_cause(), Error::MemberEndedEarly { .. }));
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
 }
 
@@ -333,7 +322,7 @@ fn filtered_encrypted_verification_detects_corruption() {
         }
     }
     assert!(matches!(
-        cause(&archive.test_with_options(exact).unwrap_err()),
+        archive.test_with_options(exact).unwrap_err().root_cause(),
         Error::Crc32Mismatch { .. }
     ));
 }
@@ -431,7 +420,7 @@ fn legacy_callbacks_and_volume_api_preserve_order_and_output_limits() {
             })
             .unwrap_err();
         assert!(matches!(
-            cause(&error),
+            error.root_cause(),
             Error::TotalOutputLimitExceeded { .. }
         ));
         assert_eq!(seen, [b"first".to_vec(), b"dir".to_vec()]);
@@ -465,7 +454,7 @@ fn solid_and_encrypted_verification_preserves_history_and_exact_output_budgets()
             .unwrap();
         assert_eq!(seen, [b"first".to_vec(), b"second".to_vec()]);
         archive
-            .test_with_options(options.with_rar50_buffered_decode_limit(0))
+            .test_with_options(options.with_max_rar50_buffered_member_bytes(0))
             .unwrap();
         if encrypted {
             assert!(archive
@@ -505,7 +494,7 @@ fn split_filtered_encrypted_and_solid_members_use_verification_without_duplicate
         rars::extract_volumes_to_with_options(
             &volumes,
             ArchiveReadOptions::with_optional_password(password)
-                .with_rar50_buffered_decode_limit(u64::MAX),
+                .with_max_rar50_buffered_member_bytes(u64::MAX),
             |meta| {
                 expected.push(meta.name.clone());
                 Ok(Box::new(io::sink()))
@@ -564,13 +553,13 @@ fn fragmented_filtered_verification_charges_once_and_preserves_scratch_limits() 
     })
     .unwrap();
     assert_eq!(seen, [b"payload".to_vec()]);
-    test_volumes_with_options(&volumes, exact.with_rar50_buffered_decode_limit(0)).unwrap();
+    test_volumes_with_options(&volumes, exact.with_max_rar50_buffered_member_bytes(0)).unwrap();
     let scratch =
         rars::Rar50Scratch::new(&*root, 2 * 1024 * 1024).with_filter_memory_limit(128 * 1024);
     test_volumes_with_options(
         &volumes,
         exact
-            .with_rar50_buffered_decode_limit(0)
+            .with_max_rar50_buffered_member_bytes(0)
             .with_rar50_scratch(&scratch),
     )
     .unwrap();
@@ -579,7 +568,7 @@ fn fragmented_filtered_verification_charges_once_and_preserves_scratch_limits() 
         test_volumes_with_options(
             &volumes,
             exact
-                .with_rar50_buffered_decode_limit(0)
+                .with_max_rar50_buffered_member_bytes(0)
                 .with_rar50_scratch(&small)
         )
         .unwrap_err()
@@ -618,10 +607,57 @@ fn split_callbacks_preserve_cancellation_errors_and_incomplete_volume_detection(
         Error::InvalidArgument("callback refused")
     );
     let error = test_volumes_with_options(&volumes[..2], ArchiveReadOptions::new()).unwrap_err();
-    assert!(matches!(cause(&error), Error::MissingVolume));
+    assert!(matches!(error.root_cause(), Error::MissingVolume));
     let error = test_volumes_with_options(&volumes[1..], ArchiveReadOptions::new()).unwrap_err();
     assert!(matches!(
-        cause(&error),
+        error.root_cause(),
         Error::InvalidHeader("RAR 5 split entry is missing its first part")
     ));
+}
+
+#[test]
+fn testing_reports_the_same_members_and_failure_at_any_thread_count() {
+    for version in [
+        ArchiveVersion::Rar14,
+        ArchiveVersion::Rar29,
+        ArchiveVersion::Rar50,
+    ] {
+        let mut builder = Builder::new(version).store(true);
+        for index in 0..6u8 {
+            let data = vec![b'a' + index; 4096 + usize::from(index)];
+            builder
+                .add_bytes(vec![b'm', b'0' + index], data, None, None)
+                .unwrap();
+        }
+        let mut bytes = builder.to_bytes().unwrap();
+        let test = |bytes: &[u8], threads| {
+            let archive = ArchiveReader::read_owned(bytes.to_vec()).unwrap();
+            let mut seen = Vec::new();
+            let result = archive.test_with_options_and_callback(
+                ArchiveReadOptions::new().with_threads(threads),
+                |meta| {
+                    seen.push(meta.name.clone());
+                    Ok(())
+                },
+            );
+            (seen, result.map_err(|error| error.kind()))
+        };
+        let (seen, result) = test(&bytes, 1);
+        assert_eq!(seen.len(), 6, "{version:?}");
+        assert!(result.is_ok(), "{version:?}");
+        let middle = bytes
+            .windows(4096)
+            .position(|window| window.iter().all(|&byte| byte == b'c'))
+            .unwrap();
+        bytes[middle + 100] ^= 1;
+        let broken = test(&bytes, 1);
+        assert_eq!(broken.1, Err(ErrorKind::ChecksumMismatch), "{version:?}");
+        for threads in [2, 8] {
+            assert_eq!(
+                test(&bytes, threads),
+                broken,
+                "{version:?} at {threads} threads"
+            );
+        }
+    }
 }

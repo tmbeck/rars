@@ -1,7 +1,6 @@
 #![cfg(feature = "write")]
 
-#[path = "support/volume_size.rs"]
-mod volume_size;
+use crate::volume_size;
 use rars::rar50::{self, Archive, Block};
 use rars::{ArchiveReadOptions, Error};
 use std::cell::RefCell;
@@ -9,19 +8,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-#[path = "support/scratch.rs"]
-mod scratch;
-
-struct Capture(Rc<RefCell<Vec<u8>>>);
-impl Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use crate::scratch;
+use crate::sinks;
+use sinks::Capture;
 
 fn options(limit: u64, password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
     password
@@ -29,7 +18,7 @@ fn options(limit: u64, password: Option<&[u8]>) -> ArchiveReadOptions<'_> {
             ArchiveReadOptions::default,
             ArchiveReadOptions::with_password,
         )
-        .with_rar50_buffered_decode_limit(limit)
+        .with_max_rar50_buffered_member_bytes(limit)
 }
 
 fn fixtures(prefix: &str, count: usize, padded: bool, password: Option<&[u8]>) -> Vec<Archive> {
@@ -66,15 +55,6 @@ fn collect(
         .into_iter()
         .map(|data| data.borrow().clone())
         .collect())
-}
-
-fn cause(error: &Error) -> &Error {
-    match error {
-        Error::AtEntry { source, .. }
-        | Error::AtArchiveOffset { source, .. }
-        | Error::InVolume { source, .. } => cause(source),
-        error => error,
-    }
 }
 
 #[test]
@@ -150,7 +130,7 @@ fn split_streaming_integrity_failure_can_follow_partial_emission() {
         })
         .unwrap_err();
         assert!(
-            matches!(cause(&error), Error::Crc32Mismatch { .. }),
+            matches!(error.root_cause(), Error::Crc32Mismatch { .. }),
             "{error:?}"
         );
         if limit == 1 {
@@ -179,7 +159,7 @@ fn split_streaming_preserves_sink_io_failure() {
     let error = rar50::extract_volumes_to(&volumes, options(1, None), |_| Ok(Box::new(Refuse)))
         .unwrap_err();
     assert!(
-        matches!(cause(&error), Error::Io(error) if error.kind == io::ErrorKind::PermissionDenied),
+        matches!(error.root_cause(), Error::Io(error) if error.kind == io::ErrorKind::PermissionDenied),
         "{error:?}"
     );
 }

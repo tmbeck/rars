@@ -4,8 +4,11 @@
 //! here is written by rars and then damaged.
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
+use crate::sinks;
+use crate::vint;
+use sinks::SyncCapture;
+use vint::{read_vint, vint};
 
 use rars::rar15_40::{write_compressed_archive, FileEntry, Rar29Method, WriterOptions};
 use rars::rar50::{ArchiveEntry, Rar50Writer, WriterOptions as Rar50WriterOptions};
@@ -93,32 +96,6 @@ fn member_ranges(bytes: &[u8], index: usize) -> (Range<usize>, Range<usize>) {
             )
         }
         _ => unreachable!("a RAR 1.3-5 archive"),
-    }
-}
-
-fn read_vint(bytes: &[u8], at: &mut usize) -> u64 {
-    let mut value = 0;
-    for shift in (0..).step_by(7) {
-        let byte = bytes[*at];
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            break;
-        }
-    }
-    value
-}
-
-fn vint(mut value: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return out;
-        }
-        out.push(byte | 0x80);
     }
 }
 
@@ -219,18 +196,6 @@ impl Failures {
     }
 }
 
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Extracts every member, returning each output opened, by name.
 fn extract(
     archive: &Archive,
@@ -245,7 +210,7 @@ fn extract(
                 .lock()
                 .unwrap()
                 .push((meta.name.clone(), Arc::clone(&buffer)));
-            Ok(Box::new(Shared(buffer)) as Box<dyn Write>)
+            Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
         },
         |_, _| Ok(()),
     )?;
@@ -298,7 +263,7 @@ fn salvage_with(
         .with_salvage(true)
         .with_member_error_handler(&handler);
     if let Some(limit) = buffered_limit {
-        options = options.with_rar50_buffered_decode_limit(limit);
+        options = options.with_max_rar50_buffered_member_bytes(limit);
     }
     if let Some(scratch) = scratch {
         options = options.with_rar50_scratch(scratch);
@@ -747,31 +712,8 @@ fn the_rar50_scratch_path_delivers_a_failed_member() {
     // E8 filters over all but the start of the member, so one is still open
     // when a later block fails: the bytes before it are final, and its own
     // aren't, until it is applied.
-    let mut seed = 488u32;
-    let mut code = members[0].1.clone();
-    code.extend((0..1_000_000).map(|index| {
-        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        match index % 7 {
-            0 => 0xe8,
-            1 | 2 => (seed >> 16) as u8 & 0x0f,
-            _ => (seed >> 24) as u8 & 0x3f,
-        }
-    }));
-    let entry = ArchiveEntry::new(
-        b"code.bin".to_vec(),
-        EntrySource::from_bytes(Arc::<[u8]>::from(code.clone())),
-    );
-    let mut bytes = Rar50Writer::new(
-        Rar50WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
-            .with_compression_level(1),
-    )
-    .entries([entry])
-    .filter_policy(FilterPolicy::Explicit(FilterSpec::range(
-        FilterKind::E8,
-        6000..code.len(),
-    )))
-    .finish()
-    .unwrap();
+    let code = e8_code(&members[0].1, 1_000_000);
+    let mut bytes = e8_filtered(&code, Some(6000), 2);
     let (_, packed) = member_ranges(&bytes, 0);
     let blocks = rar50_blocks(&bytes[packed.clone()]);
     assert!(blocks.len() > 2, "the member needs a later block to damage");
@@ -802,6 +744,100 @@ fn the_rar50_scratch_path_delivers_a_failed_member() {
         match &first {
             None => first = Some(delivered.to_vec()),
             Some(first) => assert_eq!(delivered, first, "{path:?}"),
+        }
+    }
+}
+
+/// `prefix`, then `len` bytes that read like x86 code to an E8 filter.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn e8_code(prefix: &[u8], len: usize) -> Vec<u8> {
+    let mut seed = 488u32;
+    let mut code = prefix.to_vec();
+    code.extend((0..len).map(|index| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        match index % 7 {
+            0 => 0xe8,
+            1 | 2 => (seed >> 16) as u8 & 0x0f,
+            _ => (seed >> 24) as u8 & 0x3f,
+        }
+    }));
+    code
+}
+
+/// A RAR 5 archive of `code.bin`, E8-filtered from `filtered_from` on, or
+/// with no filters at all.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn e8_filtered(code: &[u8], filtered_from: Option<usize>, level: u8) -> Vec<u8> {
+    let entry = ArchiveEntry::new(
+        b"code.bin".to_vec(),
+        EntrySource::from_bytes(Arc::<[u8]>::from(code)),
+    );
+    Rar50Writer::new(
+        Rar50WriterOptions::new(ArchiveVersion::Rar50, FeatureSet::store_only())
+            .with_compression_level(level),
+    )
+    .entries([entry])
+    .filter_policy(match filtered_from {
+        Some(start) => FilterPolicy::Explicit(FilterSpec::range(FilterKind::E8, start..code.len())),
+        None => FilterPolicy::None,
+    })
+    .finish()
+    .unwrap()
+}
+
+/// A last block cut short can still decode cleanly to its new end, so the
+/// stream ends before the declared size with a filter open. That is a
+/// truncated member, not one that ended early: what it delivers stops at the
+/// filter, on every path. A byte flipped in the block may decode to wrong
+/// bytes rather than fail, so it only has to be reported, and delivered
+/// alike, on every path. Where either lands depends on the block's symbols,
+/// which the writer chooses, so the damage is swept across the block rather
+/// than placed.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn damage_anywhere_in_a_rar50_last_block_is_delivered_alike_on_every_path() {
+    let code = e8_code(&members(6000)[0].1, 50_000);
+    for filtered_from in [Some(6000), None] {
+        for level in [1, 3, 5] {
+            let original = e8_filtered(&code, filtered_from, level);
+            let (_, packed) = member_ranges(&original, 0);
+            let blocks = rar50_blocks(&original[packed.clone()]);
+            let last = packed.start + blocks[blocks.len() - 1];
+            let flags = original[last];
+            let width = usize::from((flags >> 3) & 3) + 1;
+            let size_at = last + 2..last + 2 + width;
+            let size = original[size_at.clone()]
+                .iter()
+                .rev()
+                .fold(0usize, |size, &byte| size << 8 | usize::from(byte));
+            let payload = size_at.end;
+            for point in (1..16).map(|step| size * step / 16) {
+                let mut cut = original.clone();
+                cut[size_at.clone()].copy_from_slice(&point.to_le_bytes()[..width]);
+                cut[last + 1] = cut[size_at.clone()]
+                    .iter()
+                    .fold(0x5a ^ flags, |sum, &byte| sum ^ byte);
+                let mut flipped = original.clone();
+                flipped[payload + point] ^= 0x10;
+                for (damage, bytes) in [("cut", &cut), ("flip", &flipped)] {
+                    let mut first: Option<Vec<u8>> = None;
+                    for &path in RAR50_PATHS {
+                        let case = format!(
+                            "filtered={filtered_from:?} level={level} {damage}={point}/{size} {path:?}"
+                        );
+                        let (_, outputs, failed) = salvage_on(bytes, path, 1024);
+                        assert_eq!(failed.len(), 1, "{case}: {failed:?}");
+                        let delivered = output(&outputs, b"code.bin");
+                        if damage == "cut" {
+                            assert!(code.starts_with(delivered), "{case}");
+                        }
+                        match &first {
+                            None => first = Some(delivered.to_vec()),
+                            Some(first) => assert!(first == delivered, "{case}"),
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1384,4 +1420,57 @@ fn quick_open_copies_are_unused_without_salvage() {
     let handler = |member: &ArchiveMember, error: &Error| failures.handle(member, error);
     let options = ArchiveReadOptions::new().with_member_error_handler(&handler);
     assert!(ArchiveReader::read_with_options(&bytes, options).is_err());
+}
+
+/// A RAR 5 main header that fails its checksum and then doesn't parse, here
+/// because a flipped flag claims an extra area it hasn't got, is lost too:
+/// salvage reads on to the members after it.
+#[test]
+fn a_rar50_main_header_whose_flags_claim_a_missing_area_is_read_past() {
+    let members = members(6000);
+    let mut bytes = build(ArchiveVersion::Rar50, false, &members);
+    // The main header's flags: after its CRC, size and type.
+    assert_eq!(bytes[13], 1, "main header type");
+    bytes[14] ^= 1;
+    assert!(ArchiveReader::read(&bytes).is_err());
+
+    let (archive, outputs, failed) = salvage(&bytes, None);
+    assert!(
+        archive
+            .header_damage()
+            .iter()
+            .any(|damage| damage.offset == 8
+                && matches!(damage.kind, HeaderDamageKind::Checksum { .. })),
+        "{:?}",
+        archive.header_damage()
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(outputs, members);
+}
+
+/// A RAR 1.3 main header whose size is under 7 is read past from 7 bytes
+/// in, as unrar reads it, and reported. Without salvage it still fails.
+#[test]
+fn a_rar13_main_header_shorter_than_its_fields_is_read_past() {
+    let mut builder = Builder::new(ArchiveVersion::Rar14).store(true);
+    builder
+        .add_bytes(b"a.txt".to_vec(), b"hello\n".to_vec(), None, None)
+        .unwrap();
+    let bytes = builder.to_bytes().unwrap();
+    let size = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let short = [&b"RE~^\x03\x00\x00"[..], &bytes[size..]].concat();
+    assert!(ArchiveReader::read(&short).is_err());
+
+    let (archive, outputs, failed) = salvage(&short, None);
+    assert!(
+        matches!(
+            archive.header_damage(),
+            [damage] if damage.offset == 0
+                && matches!(damage.kind, HeaderDamageKind::Unreadable { .. })
+        ),
+        "{:?}",
+        archive.header_damage()
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(outputs, vec![(b"a.txt".to_vec(), b"hello\n".to_vec())]);
 }

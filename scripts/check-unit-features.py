@@ -9,11 +9,13 @@ import argparse
 import itertools
 import os
 from pathlib import Path
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = ("write", "recovery", "encryption", "parallel")
-# Clippy builds a set's unit tests a second time, so it runs on two: write
+# Clippy checks a set's unit tests a second time when they also run, so of
+# those sets it lints two (with --pairwise it lints every set it doesn't run): write
 # alone, which compiles the fewest helpers the writer's tests lean on (its
 # `useless_vec` buffers only had to be a Vec with encryption on), and no
 # features at all. The workspace clippy run lints them with every feature on.
@@ -21,9 +23,22 @@ FEATURES = ("write", "recovery", "encryption", "parallel")
 LINTED = {("write",), ()}
 
 
+def slow_unit_tests():
+    """The library unit tests .config/nextest.toml keeps out of pull requests.
+
+    Every feature set skips them: they run with every feature on in Rust
+    checks on master, and on pull requests labelled `full-tests`.
+    """
+    text = (ROOT / ".config/nextest.toml").read_text()
+    return re.findall(r"binary_id\(rars\) & test\(=([^)]+)\)", text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", help="One comma-separated subset, or 'none'")
+    parser.add_argument("--pairwise", action="store_true",
+                        help="Run the tests only of sets that cover every pair of features "
+                             "in all four on/off states; lint the others' tests without running them")
     parser.add_argument("-j", "--jobs", type=int,
                         help="Parallel cargo jobs (default: CARGO_BUILD_JOBS, else 1)")
     args = parser.parse_args()
@@ -50,17 +65,25 @@ def main():
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*flags, "-D", "warnings"])
     else:
         env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -D warnings").strip()
+    skips = [arg for name in slow_unit_tests() for arg in ("--skip", name)]
     logs = target / "unit-feature-tests"
     logs.mkdir(parents=True, exist_ok=True)
     for features in combinations:
         name = "-".join(features) or "none"
         flags = ["--features", ",".join(features)] if features else []
         selection = ["--locked", "-p", "rars", "--lib", "--no-default-features", *flags]
-        commands = [["cargo", "test", *selection]]
-        if features in LINTED:
-            # The test profile lints the unit-test target of this subset.
-            commands.insert(0, ["cargo", "clippy", *selection, "--profile", "test",
-                                "--", "-D", "warnings"])
+        # No features, and every set with all but one, cover each pair of
+        # features in all four on/off states; Rust checks runs all of them.
+        # The test profile lints the unit-test target of this subset.
+        lint = ["cargo", "clippy", *selection, "--profile", "test", "--", "-D", "warnings"]
+        test = ["cargo", "test", *selection, "--", "--exact", *skips]
+        if args.pairwise and 0 < len(features) < len(FEATURES) - 1:
+            # A check without code generation finds the compile errors and warnings.
+            commands = [lint]
+        elif features in LINTED:
+            commands = [lint, test]
+        else:
+            commands = [test]
         print(f"Testing library units: {name}", flush=True)
         log_path = logs / (name + ".log")
         with log_path.open("w") as log:

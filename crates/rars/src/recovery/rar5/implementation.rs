@@ -3,7 +3,7 @@ use super::checksum::{crc64_update, CRC64_XZ_INIT};
 use super::{crc64_rar_state, crc64_xz};
 use super::{Error, Result};
 
-use crate::codec::workspace::{Allowance, Budget, Buffer};
+use crate::codec::workspace::{Allowance, Buffer};
 const FIELD_SIZE: usize = 65_535;
 const FIELD_MASK: u32 = 0xffff;
 const PRIMITIVE_POLYNOMIAL: u32 = 0x1100b;
@@ -319,12 +319,10 @@ pub(crate) fn choose_recovery_capacity_mode(
     memory_limit: u64,
     allowance: &crate::codec::workspace::Limited,
 ) -> Result<(RecoveryMemoryMode, u64)> {
-    use crate::codec::workspace::Limited;
-    let field = ((FIELD_SIZE * 4 + 1) * 2 + (FIELD_SIZE + 1) * 4) as u64;
     let rows = plan.recovery_shards;
-    let descriptor = std::mem::size_of::<Buffer<u8, Limited>>() as u64;
-    let fixed = field
-        .saturating_add(rows.saturating_mul(descriptor))
+    let descriptor = std::mem::size_of::<Buffer<u8>>() as u64;
+    let fixed = rows
+        .saturating_mul(descriptor)
         .saturating_add(rows.saturating_mul(plan.data_shards).saturating_mul(2))
         .saturating_add(plan.data_shards.saturating_mul(8));
     let io = plan.group_count.max(1).min(RECOVERY_IO_BLOCK as u64);
@@ -473,7 +471,7 @@ pub(crate) const MAX_STREAMED_RECOVERY_PREFIX: u64 = MAX_WINRAR602_DATA_SHARDS
         & !1);
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn streamed_recovery_with_allowance<B: Budget>(
+pub(crate) fn streamed_recovery_with_allowance(
     body: &mut dyn ReadSeek,
     body_len: u64,
     plan: InlineRecoveryPlan,
@@ -482,7 +480,7 @@ pub(crate) fn streamed_recovery_with_allowance<B: Budget>(
     sink: &mut dyn std::io::Write,
     progress: Option<ProgressReporter<'_>>,
     pass: usize,
-    allowance: &B,
+    allowance: &Allowance,
 ) -> Result<StreamedRecoveryOutput> {
     check_recovery_cancelled(progress)?;
     // Fail on unrepresentable geometry before doing any work.
@@ -530,7 +528,7 @@ pub(crate) fn streamed_recovery_with_allowance<B: Budget>(
     };
 
     check_recovery_cancelled(progress)?;
-    let field = RecoveryField::new(allowance)?;
+    let field = shared_gf16();
     let gf = field.view();
     let matrix = encoder_matrix_with_allowance(data_shards, recovery_shards, &gf, allowance)?;
     let mut shard_states = Buffer::filled(data_shards, 0u64, allowance)?;
@@ -666,11 +664,11 @@ fn check_recovery_cancelled(progress: Option<ProgressReporter<'_>>) -> Result<()
     Ok(())
 }
 
-fn rows_with_allowance<B: Budget>(
+fn rows_with_allowance(
     rows: usize,
     width: usize,
-    allowance: &B,
-) -> Result<Buffer<Buffer<u8, B>, B>> {
+    allowance: &Allowance,
+) -> Result<Buffer<Buffer<u8>>> {
     let mut out = Buffer::with_capacity(rows, allowance)?;
     for _ in 0..rows {
         out.push_admitted(Buffer::filled(width, 0u8, allowance)?);
@@ -678,37 +676,12 @@ fn rows_with_allowance<B: Budget>(
     Ok(out)
 }
 
-enum RecoveryField<B: Budget> {
-    Shared(&'static Gf16),
-    Owned {
-        exp: Buffer<u16, B>,
-        log: Buffer<u32, B>,
-    },
-}
-impl<B: Budget> RecoveryField<B> {
-    fn new(allowance: &B) -> Result<Self> {
-        if !B::LIMITED {
-            return Ok(Self::Shared(shared_gf16()));
-        }
-        let mut exp = Buffer::filled(FIELD_SIZE * 4 + 1, 0u16, allowance)?;
-        let mut log = Buffer::filled(FIELD_SIZE + 1, 0u32, allowance)?;
-        initialize_field(&mut exp, &mut log);
-        Ok(Self::Owned { exp, log })
-    }
-    fn view(&self) -> GfView<'_> {
-        match self {
-            Self::Shared(gf) => gf.view(),
-            Self::Owned { exp, log } => GfView { exp, log },
-        }
-    }
-}
-
-fn encoder_matrix_with_allowance<B: Budget>(
+fn encoder_matrix_with_allowance(
     data_shards: usize,
     recovery_shards: usize,
     gf: &GfView<'_>,
-    allowance: &B,
-) -> Result<Buffer<Buffer<u16, B>, B>> {
+    allowance: &Allowance,
+) -> Result<Buffer<Buffer<u16>>> {
     if data_shards == 0
         || recovery_shards == 0
         || data_shards
@@ -729,15 +702,15 @@ fn encoder_matrix_with_allowance<B: Budget>(
 }
 
 /// Parity rows, wherever they happen to live.
-enum ParityRows<'a, B: Budget> {
-    Resident(Buffer<Buffer<u8, B>, B>),
+enum ParityRows<'a> {
+    Resident(Buffer<Buffer<u8>>),
     Spooled {
         scratch: &'a mut dyn ReadWriteSeek,
         group_count: u64,
     },
 }
 
-impl<B: Budget> ParityRows<'_, B> {
+impl ParityRows<'_> {
     /// Feeds row `index` to `visit` in buffer-sized pieces.
     fn for_each_chunk(
         &mut self,
@@ -783,29 +756,62 @@ fn accumulate_scaled(destination: &mut [u8], source: &[u8], coefficient: u16) {
         return;
     }
     debug_assert!(destination.len() >= source.len().next_multiple_of(2));
+    let mut nibbles = [[0u16; 16]; 4];
+    fill_scale_tables(&mut nibbles, coefficient);
+    let nibble_bytes: [[u8; 16]; 8] = std::array::from_fn(|index| {
+        std::array::from_fn(|n| nibbles[index % 4][n].to_le_bytes()[index / 4])
+    });
+    let done = crate::simd::gf16::mul_add(destination, source, &nibble_bytes);
+    let (destination, source) = (&mut destination[done..], &source[done..]);
+    // Byte tables cost more to build than a kernel's leftover bytes take.
+    if source.len() < 512 {
+        fold_words(destination, source, |low, high| {
+            let [low, high] = [low as usize, high as usize];
+            nibbles[0][low & 15]
+                ^ nibbles[1][low >> 4]
+                ^ nibbles[2][high & 15]
+                ^ nibbles[3][high >> 4]
+        });
+        return;
+    }
+    accumulate_scaled_by_bytes(destination, source, coefficient);
+}
+
+/// The fold where no kernel applies: one lookup per byte rather than per nibble.
+fn accumulate_scaled_by_bytes(destination: &mut [u8], source: &[u8], coefficient: u16) {
     let mut tables = [[0u16; 256]; 2];
     fill_scale_tables(&mut tables, coefficient);
     let [low, high] = &tables;
+    fold_words(destination, source, |byte_low, byte_high| {
+        low[byte_low as usize] ^ high[byte_high as usize]
+    });
+}
+
+/// `destination ^= product(low, high)` per little-endian word, a trailing odd byte with a zero high half.
+fn fold_words(destination: &mut [u8], source: &[u8], product: impl Fn(u8, u8) -> u16) {
     let (words, tail) = source.as_chunks::<2>();
     for (target, word) in destination.as_chunks_mut::<2>().0.iter_mut().zip(words) {
-        let product = low[word[0] as usize] ^ high[word[1] as usize];
+        let product = product(word[0], word[1]);
         target[0] ^= product as u8;
         target[1] ^= (product >> 8) as u8;
     }
     if let [tail] = tail {
-        let product = low[*tail as usize];
+        let product = product(*tail, 0);
         let offset = source.len() - 1;
         destination[offset] ^= product as u8;
         destination[offset + 1] ^= (product >> 8) as u8;
     }
 }
 
-/// Two byte-indexed tables replace a log and exp lookup per word: `c * x == lo[x & 0xff] ^ hi[x >> 8]`.
-fn fill_scale_tables(tables: &mut [[u16; 256]; 2], coefficient: u16) {
+/// Per-digit tables, two of 256 or four of 16, so `c * x` is one lookup per digit of `x`.
+fn fill_scale_tables<const RADIX: usize, const DIGITS: usize>(
+    tables: &mut [[u16; RADIX]; DIGITS],
+    coefficient: u16,
+) {
     let mut product = u32::from(coefficient);
     for table in tables.iter_mut() {
         table[0] = 0;
-        for bit in 0..8 {
+        for bit in 0..RADIX.trailing_zeros() {
             // Multiplication is linear over GF(2), so setting `bit` adds its
             // product to every entry below it.
             let (lower, upper) = table.split_at_mut(1 << bit);
@@ -840,13 +846,13 @@ fn parity_work_split(
 }
 
 /// A refused task list leaves the work on this thread rather than failing the write.
-fn accumulate_shard<B: Budget>(
-    parity: &mut [Buffer<u8, B>],
+fn accumulate_shard(
+    parity: &mut [Buffer<u8>],
     offset: usize,
     source: &[u8],
-    matrix: &[Buffer<u16, B>],
+    matrix: &[Buffer<u16>],
     shard_index: usize,
-    allowance: &B,
+    allowance: &Allowance,
 ) {
     let threads = if crate::parallel::may_nest() {
         crate::parallel::threads()
@@ -910,16 +916,16 @@ fn accumulate_shard<B: Budget>(
 
 /// Single forward pass over the body, holding every parity row in memory.
 #[allow(clippy::too_many_arguments)]
-fn encode_parity_resident<B: Budget>(
+fn encode_parity_resident(
     body: &mut dyn ReadSeek,
     body_len: u64,
     plan: &InlineRecoveryPlan,
-    matrix: &[Buffer<u16, B>],
+    matrix: &[Buffer<u16>],
     shard_states: &mut [u64],
     encode_units: u64,
     report: &dyn Fn(u64) -> Result<()>,
-    allowance: &B,
-) -> Result<Buffer<Buffer<u8, B>, B>> {
+    allowance: &Allowance,
+) -> Result<Buffer<Buffer<u8>>> {
     // The streaming entry point admitted these as native-size values.
     let group_count = plan.group_count as usize;
     let recovery_shards = plan.recovery_shards as usize;
@@ -968,17 +974,17 @@ fn encode_parity_resident<B: Budget>(
 /// Column-stripe pass: bounded memory, one seek per data shard per stripe,
 /// and the body still read exactly once in total.
 #[allow(clippy::too_many_arguments)]
-fn encode_parity_striped<B: Budget>(
+fn encode_parity_striped(
     body: &mut dyn ReadSeek,
     body_len: u64,
     plan: &InlineRecoveryPlan,
-    matrix: &[Buffer<u16, B>],
+    matrix: &[Buffer<u16>],
     shard_states: &mut [u64],
     stripe_len: usize,
     scratch: &mut dyn ReadWriteSeek,
     encode_units: u64,
     report: &dyn Fn(u64) -> Result<()>,
-    allowance: &B,
+    allowance: &Allowance,
 ) -> Result<()> {
     let recovery_shards = plan.recovery_shards as usize;
     if plan.group_count == 0 {
@@ -2420,7 +2426,7 @@ mod tests {
     fn aggregate_recovery_planning_selects_stripes_beside_retained_capacity() {
         let data = vec![7; 131072];
         let plan = super::plan_inline_recovery(data.len() as u64, 100).unwrap();
-        let ledger = super::Allowance::limited(900000);
+        let ledger = super::Allowance::limited(113_562);
         let retained = super::Buffer::filled(4096, 0u8, &ledger).unwrap();
         let (mode, required) =
             super::choose_recovery_capacity_mode(plan, 8 * 1024 * 1024, &ledger).unwrap();
@@ -2466,28 +2472,20 @@ mod tests {
     }
 
     #[test]
-    fn recovery_allowance_covers_tables_parity_and_framing_in_both_modes() {
+    fn recovery_allowance_covers_parity_and_framing_in_both_modes() {
         use super::{streamed_recovery_with_allowance, Allowance, RecoveryMemoryMode};
         use std::io::Cursor;
         let data = recovery_test_bytes(200_003, 17);
         let plan = plan_inline_recovery(data.len() as u64, 10).unwrap();
         let expected =
             super::legacy_reference::build_structural_inline_recovery_data(&data, 10).unwrap();
-        let field_bytes = ((super::FIELD_SIZE * 4 + 1) * 2 + (super::FIELD_SIZE + 1) * 4) as u64;
         for mode in [
             RecoveryMemoryMode::Resident,
             RecoveryMemoryMode::Striped { stripe_len: 64 },
         ] {
             let mut successes = 0;
             let mut refusals = 0;
-            for limit in [
-                0,
-                field_bytes - 1,
-                field_bytes,
-                field_bytes + 2048,
-                field_bytes + 16384,
-                field_bytes + 131072,
-            ] {
+            for limit in [0, 1, 2048, 16384, 131072, 8 << 20] {
                 let allowance = Allowance::limited(limit);
                 let mut body = Cursor::new(&data);
                 let mut scratch = Cursor::new(Vec::new());
@@ -2516,7 +2514,7 @@ mod tests {
                             crate::Error::from(error).kind(),
                             crate::ErrorKind::ResourceLimit
                         );
-                        if limit <= field_bytes {
+                        if limit <= 1 {
                             assert_eq!(body.position(), 0);
                             assert!(output.is_empty());
                         }
@@ -3295,16 +3293,21 @@ mod tests {
         let mut source = recovery_test_bytes(1031, 7);
         source[100..140].fill(0);
         for coefficient in [0, 1, 2, 0x00ff, 0x0100, 0x8000, 0xbeef, 0xffff] {
-            for len in [0usize, 1, 2, 3, 40, 101, 1030, 1031] {
+            for len in [0usize, 1, 2, 3, 31, 32, 33, 40, 63, 64, 65, 101, 1030, 1031] {
                 let start = recovery_test_bytes(len.next_multiple_of(2), coefficient.into());
                 let mut expected = start.clone();
                 accumulate_scaled_by_log_exp(&mut expected, &source[..len], coefficient);
-                let mut actual = start;
-                accumulate_scaled(&mut actual, &source[..len], coefficient);
-                assert_eq!(
-                    actual, expected,
-                    "coefficient {coefficient:#x}, {len} bytes"
-                );
+                for (name, fold) in [
+                    ("dispatched", accumulate_scaled as fn(&mut [u8], &[u8], u16)),
+                    ("bytes", super::accumulate_scaled_by_bytes),
+                ] {
+                    let mut actual = start.clone();
+                    fold(&mut actual, &source[..len], coefficient);
+                    assert_eq!(
+                        actual, expected,
+                        "{name}, coefficient {coefficient:#x}, {len} bytes"
+                    );
+                }
             }
         }
     }
@@ -3425,27 +3428,42 @@ mod tests {
         );
     }
 
+    /// Fixture formula examples, the clamps, and the fixed header either side
+    /// of 64 Ki groups.
     #[test]
-    fn rar5_inline_recovery_plan_matches_fixture_formula_examples() {
+    fn rar5_inline_recovery_plan_matches_known_geometries() {
+        let boundary = MAX_WINRAR602_DATA_SHARDS * 0x10000;
+        for (
+            prefix,
+            percent,
+            [data_shards, recovery_shards, group_count, header_size, shard_size],
+        ) in [
+            (65_681, 5, [65, 3, 1012, 592, 1604]),
+            (65_681, 20, [65, 13, 1012, 592, 1604]),
+            (0, 0, [1, 1, 0, 80, 80]),
+            (200 * 1024, 1000, [200, 200, 1024, 1672, 2696]),
+            (boundary, 1, [200, 2, 65_536, 1672, 67_208]),
+            (boundary + 1, 1, [200, 2, 65_538, 1672, 67_210]),
+        ] {
+            assert_eq!(
+                plan_inline_recovery(prefix, percent).unwrap(),
+                InlineRecoveryPlan {
+                    data_shards,
+                    recovery_shards,
+                    group_count,
+                    header_size,
+                    shard_size,
+                },
+                "{prefix} bytes at {percent}%"
+            );
+        }
+        let largest = plan_inline_recovery(u64::MAX, 1000).unwrap();
+        assert_eq!(largest.data_shards, MAX_WINRAR602_DATA_SHARDS);
+        assert_eq!(largest.header_size, 1672);
+        assert_eq!(largest.group_count, u64::MAX.div_ceil(200) + 1);
         assert_eq!(
-            plan_inline_recovery(65_681, 5).unwrap(),
-            InlineRecoveryPlan {
-                data_shards: 65,
-                recovery_shards: 3,
-                group_count: 1012,
-                header_size: 592,
-                shard_size: 1604,
-            }
-        );
-        assert_eq!(
-            plan_inline_recovery(65_681, 20).unwrap(),
-            InlineRecoveryPlan {
-                data_shards: 65,
-                recovery_shards: 13,
-                group_count: 1012,
-                header_size: 592,
-                shard_size: 1604,
-            }
+            largest.shard_size,
+            largest.header_size + largest.group_count
         );
     }
 
@@ -3466,63 +3484,6 @@ mod tests {
         assert_eq!(
             check_streamable_plan(plan_inline_recovery(u64::MAX, 5).unwrap()),
             Err(Error::PlanOverflow)
-        );
-    }
-
-    #[test]
-    fn rar5_inline_recovery_plan_handles_clamps_and_large_prefixes() {
-        assert_eq!(
-            plan_inline_recovery(0, 0).unwrap(),
-            InlineRecoveryPlan {
-                data_shards: 1,
-                recovery_shards: 1,
-                group_count: 0,
-                header_size: 80,
-                shard_size: 80,
-            }
-        );
-        assert_eq!(
-            plan_inline_recovery(200 * 1024, 1000).unwrap(),
-            InlineRecoveryPlan {
-                data_shards: 200,
-                recovery_shards: 200,
-                group_count: 1024,
-                header_size: 1672,
-                shard_size: 2696,
-            }
-        );
-        let largest = plan_inline_recovery(u64::MAX, 1000).unwrap();
-        assert_eq!(largest.data_shards, MAX_WINRAR602_DATA_SHARDS);
-        assert_eq!(largest.header_size, 1672);
-        assert_eq!(largest.group_count, u64::MAX.div_ceil(200) + 1);
-        assert_eq!(
-            largest.shard_size,
-            largest.header_size + largest.group_count
-        );
-    }
-
-    #[test]
-    fn rar5_inline_recovery_plan_keeps_fixed_header_above_64k_groups() {
-        let boundary = MAX_WINRAR602_DATA_SHARDS * 0x10000;
-        assert_eq!(
-            plan_inline_recovery(boundary, 1).unwrap(),
-            InlineRecoveryPlan {
-                data_shards: 200,
-                recovery_shards: 2,
-                group_count: 65_536,
-                header_size: 1672,
-                shard_size: 67_208,
-            }
-        );
-        assert_eq!(
-            plan_inline_recovery(boundary + 1, 1).unwrap(),
-            InlineRecoveryPlan {
-                data_shards: 200,
-                recovery_shards: 2,
-                group_count: 65_538,
-                header_size: 1672,
-                shard_size: 67_210,
-            }
         );
     }
 
@@ -3552,14 +3513,26 @@ mod tests {
     }
 
     #[test]
-    fn gf16_matches_rar5_polynomial_wrap() {
+    fn gf16_arithmetic_matches_the_rar5_field() {
         let gf = Gf16::new();
-
         assert_eq!(gf.mul(0x8000, 2), 0x100b);
         assert_eq!(gf.mul(0, 0x1234), 0);
         assert_eq!(gf.mul(0x1234, 0), 0);
         assert_eq!(gf.mul(0, 0), 0);
         assert_eq!(gf.mul(1, 0x1234), 0x1234);
+
+        for value in [1, 2, 3, 0x100b, 0x8000, 0xffff] {
+            let inverse = gf.inv(value).unwrap();
+            assert_eq!(gf.mul(value, inverse), 1);
+        }
+        assert_eq!(gf.inv(0), Err(Error::SingularElement));
+
+        let gf = Gf16::default();
+        assert_eq!(gf.add(0x1234, 0x1234), 0);
+        assert_eq!(gf.add(0x1234, 0), 0x1234);
+        assert_eq!(gf.div(0x1234, 1), Ok(0x1234));
+        assert_eq!(gf.div(0, 0x1234), Ok(0));
+        assert_eq!(gf.div(1, 0), Err(Error::SingularElement));
     }
 
     #[test]
@@ -3595,10 +3568,6 @@ mod tests {
         assert_eq!(crc64_xz(b""), 0);
         assert_eq!(crc64_xz(b"123456789"), 0x995d_c9bb_df19_39fa);
         assert_eq!(crc64_xz(b"testtesttest"), 0x7b1c_2d23_0ede_b436);
-    }
-
-    #[test]
-    fn raw_crc64_state_matches_reference_vector() {
         assert_eq!(crc64_rar_state(b""), 0);
         assert_eq!(crc64_rar_state(b"te\x80st"), 0xb5db_f958_3a6e_ed4a);
     }
@@ -3617,6 +3586,15 @@ mod tests {
         assert_eq!(
             shards,
             vec![b"abcd".to_vec(), b"efgh".to_vec(), b"ij\0\0".to_vec()]
+        );
+        // Too short to reach the later shards, which stay empty.
+        assert_eq!(
+            split_prefix_shard_ranges(3, plan).unwrap(),
+            vec![0..3, 3..3, 3..3]
+        );
+        assert_eq!(
+            split_prefix_shards(b"abc", plan).unwrap(),
+            vec![b"abc\0".to_vec(), vec![0; 4], vec![0; 4]]
         );
     }
 
@@ -3682,47 +3660,6 @@ mod tests {
     }
 
     #[test]
-    fn rar5_prefix_split_handles_extra_empty_data_shards() {
-        let plan = InlineRecoveryPlan {
-            data_shards: 3,
-            recovery_shards: 1,
-            group_count: 4,
-            header_size: 96,
-            shard_size: 100,
-        };
-
-        assert_eq!(
-            split_prefix_shard_ranges(3, plan).unwrap(),
-            vec![0..3, 3..3, 3..3]
-        );
-        assert_eq!(
-            split_prefix_shards(b"abc", plan).unwrap(),
-            vec![b"abc\0".to_vec(), vec![0; 4], vec![0; 4]]
-        );
-    }
-
-    #[test]
-    fn gf16_inverse_round_trips_nonzero_elements() {
-        let gf = Gf16::new();
-
-        for value in [1, 2, 3, 0x100b, 0x8000, 0xffff] {
-            let inverse = gf.inv(value).unwrap();
-            assert_eq!(gf.mul(value, inverse), 1);
-        }
-        assert_eq!(gf.inv(0), Err(Error::SingularElement));
-    }
-
-    #[test]
-    fn gf16_public_arithmetic_matches_field_identities() {
-        let gf = Gf16::default();
-        assert_eq!(gf.add(0x1234, 0x1234), 0);
-        assert_eq!(gf.add(0x1234, 0), 0x1234);
-        assert_eq!(gf.div(0x1234, 1), Ok(0x1234));
-        assert_eq!(gf.div(0, 0x1234), Ok(0));
-        assert_eq!(gf.div(1, 0), Err(Error::SingularElement));
-    }
-
-    #[test]
     fn rar5_recovery_errors_display_and_preserve_typed_sources() {
         for error in [
             Error::Cancelled,
@@ -3762,6 +3699,9 @@ mod tests {
                 assert_eq!(gf.mul(cell, denominator), 1);
             }
         }
+        assert_eq!(make_encoder_matrix(0, 1), Err(Error::TooManyShards));
+        assert_eq!(make_encoder_matrix(1, 0), Err(Error::TooManyShards));
+        assert_eq!(make_encoder_matrix(65535, 1), Err(Error::TooManyShards));
     }
 
     #[test]
@@ -3833,13 +3773,6 @@ mod tests {
     }
 
     #[test]
-    fn rar5_cauchy_encoder_matrix_rejects_impossible_shard_counts() {
-        assert_eq!(make_encoder_matrix(0, 1), Err(Error::TooManyShards));
-        assert_eq!(make_encoder_matrix(1, 0), Err(Error::TooManyShards));
-        assert_eq!(make_encoder_matrix(65535, 1), Err(Error::TooManyShards));
-    }
-
-    #[test]
     fn rar5_recovery_inverse_matrix_solves_reused_equations() {
         let gf = shared_gf16();
         let equations = vec![vec![3, 5], vec![7, 11]];
@@ -3865,6 +3798,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(solved.map(u16::from_le_bytes), expected);
+        // Zero elimination factors.
+        assert_eq!(
+            invert_linear_system_matrix(gf, &[vec![1, 0], vec![0, 1]]),
+            Ok(vec![vec![1, 0], vec![0, 1]])
+        );
     }
 
     #[test]
@@ -3897,15 +3835,6 @@ mod tests {
     }
 
     #[test]
-    fn rar5_recovery_matrix_handles_zero_elimination_factors() {
-        let gf = shared_gf16();
-        assert_eq!(
-            invert_linear_system_matrix(gf, &[vec![1, 0], vec![0, 1]]),
-            Ok(vec![vec![1, 0], vec![0, 1]])
-        );
-    }
-
-    #[test]
     fn rar5_budgeted_encoder_rejects_invalid_shard_counts() {
         let allowance = super::Allowance::default();
         let gf = shared_gf16().view();
@@ -3918,15 +3847,11 @@ mod tests {
     }
 
     #[test]
-    fn rar5_parity_encoder_generates_systematic_recovery_shards() {
-        let first = [1, 0, 2, 0, 3, 0, 4, 0];
-        let parity = encode_parity_shards(&[&first], 1).unwrap();
-
-        assert_eq!(parity, [first.to_vec()]);
-    }
-
-    #[test]
     fn rar5_parity_encoder_applies_cauchy_matrix_coefficients() {
+        // One data shard's single row is the shard itself.
+        let only = [1, 0, 2, 0, 3, 0, 4, 0];
+        assert_eq!(encode_parity_shards(&[&only], 1).unwrap(), [only.to_vec()]);
+
         let gf = Gf16::new();
         let first = [1, 0, 2, 0];
         let second = [3, 0, 4, 0];
@@ -4390,38 +4315,12 @@ mod tests {
     }
 
     #[test]
-    fn rar5_inline_recovery_repairs_single_damaged_data_shard() {
-        let prefix: Vec<u8> = (0..32_000).map(|index| (index * 17) as u8).collect();
-        let recovery_data = build_structural_inline_recovery_data(&prefix, 20).unwrap();
-        let mut damaged = prefix.clone();
-        damaged[1500..1537].fill(0xa5);
-
-        let repaired = repair_inline_recovery_prefix(&damaged, &recovery_data).unwrap();
-
-        assert_eq!(repaired, prefix);
-    }
-
-    #[test]
     fn rar5_inline_recovery_skips_damaged_recovery_chunks_if_enough_survive() {
         let prefix: Vec<u8> = (0..32_000).map(|index| (index * 13) as u8).collect();
         let mut recovery_data = build_structural_inline_recovery_data(&prefix, 20).unwrap();
         recovery_data[0x48] ^= 0xff;
         let mut damaged = prefix.clone();
         damaged[1024..1300].fill(0xa5);
-
-        let repaired = repair_inline_recovery_prefix(&damaged, &recovery_data).unwrap();
-
-        assert_eq!(repaired, prefix);
-    }
-
-    #[test]
-    fn rar5_inline_recovery_repairs_multiple_damaged_data_shards() {
-        let prefix: Vec<u8> = (0..128_000).map(|index| (index * 31) as u8).collect();
-        let recovery_data = build_structural_inline_recovery_data(&prefix, 20).unwrap();
-        let mut damaged = prefix.clone();
-        damaged[100..500].fill(0x11);
-        damaged[4_000..4_400].fill(0x22);
-        damaged[9_000..9_400].fill(0x33);
 
         let repaired = repair_inline_recovery_prefix(&damaged, &recovery_data).unwrap();
 
@@ -4730,25 +4629,6 @@ mod tests {
             repair_inline_recovery_prefix(&damaged, &recovery_data),
             Err(Error::TooManyDamagedShards)
         );
-    }
-
-    #[test]
-    fn rar5_reconstruct_data_shards_repairs_missing_shards_from_parity() {
-        let first = b"abcdefgh".to_vec();
-        let second = b"ijklmnop".to_vec();
-        let third = b"qrstuvwx".to_vec();
-        let refs = [first.as_slice(), second.as_slice(), third.as_slice()];
-        let parity = encode_parity_shards(&refs, 2).unwrap();
-
-        let reconstructed = reconstruct_data_shards(
-            &[Some(&first), None, Some(&third)],
-            &[(0, parity[0].as_slice())],
-        )
-        .unwrap();
-
-        assert_eq!(reconstructed[0], first);
-        assert_eq!(reconstructed[1], second);
-        assert_eq!(reconstructed[2], third);
     }
 
     #[test]

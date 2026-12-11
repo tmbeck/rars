@@ -29,6 +29,7 @@ __all__ = [
     "MissingPart",
     "HeaderDamage",
     "HeaderDamageKind",
+    "Symlinks",
     "check_password",
     "is_rarfile",
     "is_rarfile_sfx",
@@ -59,6 +60,8 @@ _Password: TypeAlias = str | bytes
 _Member: TypeAlias = RarInfo | str | bytes
 _NewName: TypeAlias = str | bytes
 _Overwrite: TypeAlias = bool | Literal["rename"]
+_Symlinks: TypeAlias = Symlinks | Literal["inside", "all", "skip"]
+_MarkOfTheWeb: TypeAlias = Literal["off", "zone", "everything"]
 _Progress: TypeAlias = Callable[[ProgressEvent], object]
 _MemberErrorHandler: TypeAlias = Callable[[Exception], object]
 
@@ -127,13 +130,29 @@ class HeaderDamageKind(str, Enum):
     UNREADABLE = "unreadable"
     """The header doesn't parse; its member, or every member after it, is lost."""
 
+class Symlinks(str, Enum):
+    """Which symlinks and junctions `extract` and `extractall` make, as unrar's `-ol` switches do."""
+    def __new__(cls, value: str) -> Self: ...
+    INSIDE = "inside"
+    """Those whose target stays inside the output directory; the rest warn `UnsafeLinkWarning`."""
+    ALL = "all"
+    """Every one as stored; nothing is written through one, a later member replaces it with a directory."""
+    SKIP = "skip"
+    """None, without a warning."""
+
 
 class Error(Exception):
     member: str | None
     """The member the error is about, when known; set on every error `on_member_error` is given."""
+    written: list[Path] | None
+    """Raised by `extract` or `extractall`, what it left on disk; see `extractall`. None elsewhere."""
 
 class BadRarFile(Error):
-    """The archive is damaged or malformed."""
+    """The archive is damaged or malformed. In a volume set, `volume_index` names
+    the volume the damage was traced to, counting the one opened as 0, and `path`
+    the file it was read from; None when the error doesn't say or there was no file."""
+    volume_index: int | None
+    path: Path | None
 
 class BadPassword(Error): ...
 class PasswordRequired(Error): ...
@@ -148,7 +167,6 @@ class VolumeOrderError(Error):
 
 class ChecksumError(BadRarFile):
     member: str | None
-    volume_index: int | None
 
 class MemberCutShort(BadRarFile):
     """The file ends `present` bytes into the member's `packed` bytes of data.
@@ -168,11 +186,21 @@ class NotRarFile(Error): ...
 class UnsafeArchivePath(Error): ...
 
 class LimitExceeded(Error):
-    """A configured limit refused the archive or the write."""
+    """A configured limit refused the archive or the write. `limit_kind` names
+    the limit, such as "total_output", and the numbers are bytes, apart from
+    "header_count", which counts headers. All are None when the limit gives
+    no numbers; `used` and `dictionary_size` are None where it doesn't track them."""
+    limit_kind: str | None
+    limit: int | None
+    required: int | None
+    used: int | None
+    dictionary_size: int | None
 class UnsafeLinkWarning(UserWarning): ...
 
 class Cancelled(Exception):
     """A CancellationToken or progress callback stopped the call. Not a rars.Error."""
+    written: list[Path] | None
+    """Raised by `extract` or `extractall`, what it left on disk; see `extractall`. None elsewhere."""
 
 @final
 class ProgressEvent:
@@ -322,6 +350,9 @@ class RarFile:
         or raises it.
 
         `mode` may only be `"r"`, as `RarFile` only reads; `RarBuilder` writes."""
+    @property
+    def legacy_name_encoding(self) -> str | None:
+        """The resolved source encoding for legacy filenames."""
     def namelist(self) -> list[str]: ...
     def infolist(self) -> list[RarInfo]: ...
     def getinfo(self, member: _Member) -> RarInfo: ...
@@ -375,8 +406,11 @@ class RarFile:
         cancellation: CancellationToken | None = None,
         volumes: Iterable[_Source] | None = None,
         restore_times: bool = True,
+        restore_modes: bool = True,
+        symlinks: _Symlinks = ...,
         in_place: bool = False,
         flatten: bool = False,
+        mark_of_the_web: _MarkOfTheWeb = ...,
     ) -> Path: ...
     def extractall(
         self,
@@ -390,14 +424,26 @@ class RarFile:
         cancellation: CancellationToken | None = None,
         volumes: Iterable[_Source] | None = None,
         restore_times: bool = True,
+        restore_modes: bool = True,
+        symlinks: _Symlinks = ...,
         in_place: bool = False,
         flatten: bool = False,
         on_member_error: _MemberErrorHandler | None = None,
         keep_broken: bool = False,
+        mark_of_the_web: _MarkOfTheWeb = ...,
     ) -> list[Path]:
-        """`on_member_error` works as in `testrar`, and no output of a failed member is kept.
+        """Any exception it raises, a callback's own included, carries `written`: the paths
+        left on disk, listed as the return value lists them, followed with `in_place=True`
+        by any file opened in place that never verified, such as one cut off by cancelling.
+        Removing them removes everything the call wrote.
+        `on_member_error` works as in `testrar`, and no output of a failed member is kept.
         `keep_broken=True`, with `salvage=True`, keeps it under its own name, holding what
-        was delivered for it, unless it failed on its password."""
+        was delivered for it, unless it failed on its password.
+        `restore_modes` sets the recorded modes on Unix, and 0o444 on a DOS read-only file.
+        `symlinks` chooses which symlinks and junctions are made; see `Symlinks`.
+        `mark_of_the_web` chooses what of the archive's Mark of the Web each extracted file
+        carries on Windows: its zone alone, the whole stream, or none; on macOS, the first
+        two carry its quarantine. It needs a `RarFile` opened from a path."""
     def testrar(
         self,
         *,

@@ -5,6 +5,8 @@ pub(crate) struct WorkTracker<'a> {
     progress: Option<ProgressReporter<'a>>,
     operation: WriteOperation,
     total: u64,
+    /// The member count an operation reports, when this tracks a whole one.
+    entries: Option<usize>,
     state: Mutex<WorkState>,
 }
 
@@ -30,8 +32,48 @@ impl<'a> WorkTracker<'a> {
             progress,
             operation,
             total,
+            entries: None,
             state: Mutex::new(WorkState::default()),
         }
+    }
+
+    /// Reports `operation` started over `total` bytes in `entries` members, and
+    /// tracks its work until [`Self::finish_operation`].
+    pub(crate) fn operation(
+        progress: Option<ProgressReporter<'a>>,
+        operation: WriteOperation,
+        total: u64,
+        entries: usize,
+    ) -> Self {
+        if let Some(progress) = progress {
+            progress.report(WriteProgressEvent::OperationStarted {
+                operation,
+                total_bytes: Some(total),
+                total_entries: Some(entries),
+                pass: 1,
+            });
+        }
+        Self {
+            entries: Some(entries),
+            ..Self::new(progress, operation, total)
+        }
+    }
+
+    /// Completes the operation's bytes and reports it finished, unless the
+    /// caller cancelled.
+    pub(crate) fn finish_operation(&self) -> crate::Result<()> {
+        if !self.finish() {
+            return Err(crate::Error::Cancelled);
+        }
+        if let Some(progress) = self.progress {
+            progress.report(WriteProgressEvent::OperationFinished {
+                operation: self.operation,
+                total_bytes: Some(self.total),
+                total_entries: self.entries,
+                pass: 1,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -301,6 +343,15 @@ impl<W: std::io::Write + ?Sized> std::io::Write for EmissionWriter<'_, W> {
     fn flush(&mut self) -> std::io::Result<()> {
         check_cancelled(self.progress).map_err(std::io::Error::other)?;
         self.output.flush()
+    }
+}
+/// Reading back what was written, as a recovery record does, is not emission.
+impl<W: std::io::Read + ?Sized> std::io::Read for EmissionWriter<'_, W> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        check_cancelled(self.progress).map_err(std::io::Error::other)?;
+        let read = self.output.read(buffer)?;
+        self.position += read as u64;
+        Ok(read)
     }
 }
 impl<W: std::io::Write + std::io::Seek + ?Sized> std::io::Seek for EmissionWriter<'_, W> {

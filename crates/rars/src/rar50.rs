@@ -10,6 +10,7 @@ pub use crate::file_times::{RecordTime, TimeRecord};
 use crate::io_util::align16 as checked_align16;
 use crate::io_util::read_exact_at;
 use crate::key_cache::KeyCache;
+use crate::resync::{salvage_skips, salvage_stops, Resync, SIZES_PAST_END};
 pub(crate) use crate::source::ArchiveSource;
 use crate::truncation::{TruncatedBlock, Truncation};
 use crate::version::ArchiveFamily;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 pub use crate::filter::{FilterKind, FilterPolicy, FilterSpec};
 
-mod blake2sp;
+pub(super) mod blake2sp;
 mod extract;
 #[cfg(any(feature = "write", feature = "recovery"))]
 mod framing;
@@ -30,20 +31,20 @@ pub(crate) mod producer;
 #[cfg(feature = "write")]
 pub(crate) mod write;
 
-pub(crate) use extract::test_volumes_to;
-pub(crate) use extract::CommentChecksum;
-pub(crate) use extract::{extract_from_feed, Redirections};
 pub use extract::{
     extract_volumes_to, extract_volumes_to_with_errors, extract_volumes_to_with_redirections,
     extract_volumes_to_with_redirections_and_errors,
 };
+pub(crate) use extract::{packed_bytes, CommentChecksum};
 #[cfg(feature = "write")]
+#[allow(deprecated)]
 pub use write::{
     write_readable_archive_to, write_readable_archive_with_progress, write_seekable_archive_to,
     write_seekable_archive_with_progress, write_streaming_archive_to,
     write_streaming_archive_with_progress, write_streaming_volumes_to,
     write_streaming_volumes_with_progress, ArchiveEntry, ArchiveExtras, ArchiveMetadataEntry,
-    CollectedVolumes, Rar50Writer, ServiceEntry, VolumeOutput, VolumeSink, WriterOptions,
+    CollectedVolumes, Rar50Writer, ReadableVolumeOutput, ServiceEntry, VolumeOutput, VolumeSink,
+    WriterOptions,
 };
 
 const HEAD_MAIN: u64 = 1;
@@ -57,6 +58,11 @@ const HFL_EXTRA: u64 = 0x0001;
 const HFL_DATA: u64 = 0x0002;
 const HFL_SPLIT_BEFORE: u64 = 0x0008;
 const HFL_SPLIT_AFTER: u64 = 0x0010;
+/// Asks an updater to drop the block if it does not know the type. RAR sets
+/// it on its main, quick-open, recovery and end headers; it carries no data,
+/// and a rewrite that regenerates those headers loses nothing by clearing it.
+#[cfg(feature = "write")]
+pub(crate) const HFL_SKIP_IF_UNKNOWN: u64 = 0x0004;
 
 /// Set on the end-of-archive block of every volume that is not the last, so a
 /// reader knows to look for the next one rather than stopping where the file
@@ -66,6 +72,7 @@ const EFL_NEXT_VOLUME: u64 = 0x0001;
 const MHFL_VOLUME: u64 = 0x0001;
 const MHFL_VOLUME_NUMBER: u64 = 0x0002;
 const MHFL_SOLID: u64 = 0x0004;
+const COMPRESSION_SOLID: u64 = 0x40;
 const MHFL_RECOVERY: u64 = 0x0008;
 const MHFL_LOCKED: u64 = 0x0010;
 
@@ -95,7 +102,7 @@ pub struct Archive {
     pub sfx_offset: usize,
     pub main: MainHeader,
     pub blocks: Vec<Block>,
-    source: ArchiveSource,
+    pub(super) source: ArchiveSource,
     // Shared with later volumes parsed in the same session, so keys outlive one call.
     pub(crate) key_cache: Arc<KeyCache>,
     truncation: Option<Truncation>,
@@ -427,6 +434,23 @@ pub struct CompressionInfo {
     pub dictionary_size: u64,
 }
 
+impl CompressionInfo {
+    /// The algorithm the member's data is coded with, as the decoder takes
+    /// it: 0 for RAR 5, 1 for RAR 7. That is `algorithm_version`, except
+    /// that a version 1 header with `rar5_compat` set holds RAR 5 coded
+    /// data, whose tables have 64 distance codes rather than RAR 7's 80.
+    /// RAR 7 writes such headers when it appends to a solid stream of RAR 5
+    /// files with a dictionary only a version 1 header can declare: the
+    /// files already there get the new dictionary and keep their data.
+    pub fn coding_version(&self) -> u8 {
+        if self.rar5_compat {
+            0
+        } else {
+            self.algorithm_version
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExtractedEntryMeta {
@@ -448,6 +472,14 @@ pub struct ExtractedEntryMeta {
 }
 
 impl FileHeader {
+    /// Whether this member continues the decoded history of the one before.
+    ///
+    /// This is the header's solid bit, whether or not the rest of the
+    /// compression info decodes.
+    pub fn is_solid(&self) -> bool {
+        self.compression_info & COMPRESSION_SOLID != 0
+    }
+
     /// Declared logical output size, unless the format marks it unknown.
     /// Early split fragments can have unknown sizes while the final one is known.
     /// This does not imply that the decoder supports unknown-size streams.
@@ -599,10 +631,45 @@ impl FileHeader {
 }
 
 impl Archive {
+    /// A copy holding only the member at `index`, which a non-solid archive needs alone to decode.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn with_only_member(&self, index: usize) -> Self {
+        let mut files = 0;
+        let blocks = self
+            .blocks
+            .iter()
+            .filter(|block| {
+                let Block::File(_) = block else {
+                    return false;
+                };
+                files += 1;
+                files - 1 == index
+            })
+            .cloned()
+            .collect();
+        Self {
+            sfx_offset: self.sfx_offset,
+            main: self.main.clone(),
+            blocks,
+            source: self.source.clone(),
+            key_cache: Arc::clone(&self.key_cache),
+            truncation: self.truncation.clone(),
+            damage: self.damage.clone(),
+        }
+    }
+
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse(input: &[u8]) -> Result<Self> {
         Self::parse_with_options(input, crate::ArchiveReadOptions::default())
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_owned(input: Vec<u8>) -> Result<Self> {
         Self::parse_owned_with_options(input, crate::ArchiveReadOptions::default())
     }
@@ -632,6 +699,10 @@ impl Archive {
         Self::parse_shared(Arc::from(input.into_boxed_slice()), options, key_cache)
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_with_password(input: &[u8], password: Option<&[u8]>) -> Result<Self> {
         Self::parse_with_options(
             input,
@@ -639,6 +710,10 @@ impl Archive {
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_owned_with_password(input: Vec<u8>, password: Option<&[u8]>) -> Result<Self> {
         Self::parse_owned_with_options(
             input,
@@ -646,10 +721,18 @@ impl Archive {
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self> {
         Self::parse_path_with_options(path, crate::ArchiveReadOptions::default())
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_password(
         path: impl AsRef<Path>,
         password: Option<&[u8]>,
@@ -689,18 +772,27 @@ impl Archive {
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_signature_and_password(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
         password: Option<&[u8]>,
     ) -> Result<Self> {
-        Self::parse_path_with_signature(
+        Self::parse_path_with_signature_cached(
             path,
             signature,
             crate::ArchiveReadOptions::with_optional_password(password),
+            Arc::default(),
         )
     }
 
+    #[deprecated(
+        since = "0.13.3",
+        note = "use rars::Archive, or this type's parse_with_options, parse_owned_with_options or parse_path_with_options; leaves the public API in 0.14.0"
+    )]
     pub fn parse_path_with_signature(
         path: impl AsRef<Path>,
         signature: ArchiveSignature,
@@ -734,6 +826,39 @@ impl Archive {
             options,
             key_cache,
         )
+    }
+
+    pub(crate) fn parse_source(
+        signature: ArchiveSignature,
+        source: crate::parse_source::ParseSource<'_>,
+        options: crate::ArchiveReadOptions<'_>,
+        key_cache: Arc<KeyCache>,
+    ) -> Result<Self> {
+        use crate::parse_source::ParseSource;
+        match source {
+            ParseSource::Borrowed(input) => {
+                options.check_cancelled()?;
+                Self::parse_shared(Arc::from(input.to_vec()), options, key_cache)
+            }
+            ParseSource::Owned(input) => Self::parse_owned_cached(input, options, key_cache),
+            // The legacy parsers bound headers by the source length; RAR 5
+            // bounds them by the archive's own length, past any SFX prefix.
+            ParseSource::Reader {
+                mut cursor,
+                len,
+                source,
+            } => Self::parse_file_backed_cached(
+                &mut cursor,
+                len.checked_sub(signature.offset).ok_or(Error::TooShort)?,
+                signature.offset,
+                source,
+                options,
+                key_cache,
+            ),
+            ParseSource::Path(path) => {
+                Self::parse_path_with_signature_cached(path, signature, options, key_cache)
+            }
+        }
     }
 
     fn parse_shared(
@@ -926,6 +1051,14 @@ impl Archive {
 
     pub fn truncation(&self) -> Option<&Truncation> {
         self.truncation.as_ref()
+    }
+
+    /// The end block's next-volume flag, if there is an end block.
+    pub(crate) fn end_has_next_volume(&self) -> Option<bool> {
+        self.blocks.iter().find_map(|block| match block {
+            Block::End(end) => Some(end.has_next_volume()),
+            _ => None,
+        })
     }
 
     pub fn files(&self) -> impl Iterator<Item = &FileHeader> {
@@ -1957,7 +2090,7 @@ fn parse_main_header_bytes(parsed: &ParsedBlockHeader) -> Result<MainHeader> {
         volume_number,
         extras,
         encrypted_headers: false,
-        rewrite_metadata_complete: complete && reader.pos == reader.range.end,
+        rewrite_metadata_complete: complete && reader.pos == reader.end,
     })
 }
 
@@ -1974,7 +2107,7 @@ fn parse_main_extra_area(
             complete &= seen.insert(record_type);
             match record_type {
                 MHEXTRA_LOCATOR => {
-                    let mut reader = SliceReader::new(input, data.start, data.end);
+                    let mut reader = HeaderReader::new(input, data.start..data.end);
                     let flags = reader.read_vint()?;
                     let quick_open_offset = if flags & MHEXTRA_LOCATOR_QUICK_OPEN != 0 {
                         Some(reader.read_vint()?)
@@ -1998,7 +2131,7 @@ fn parse_main_extra_area(
                     Ok(())
                 }
                 MHEXTRA_ARCHIVE_METADATA => {
-                    let mut reader = SliceReader::new(input, data.start, data.end);
+                    let mut reader = HeaderReader::new(input, data.start..data.end);
                     let flags = reader.read_vint()?;
                     let name = if flags & MHEXTRA_ARCHIVE_METADATA_NAME != 0 {
                         let name_len = usize_from_u64(
@@ -2068,7 +2201,7 @@ fn parse_file_header_bytes(parsed: &ParsedBlockHeader) -> Result<FileHeader> {
         version: None,
         block: parsed.block.clone(),
         file_flags,
-        rewrite_metadata_complete: reader.pos == reader.range.end,
+        rewrite_metadata_complete: reader.pos == reader.end,
         unpacked_size,
         attributes,
         mtime,
@@ -2489,7 +2622,7 @@ fn archive_encryption_record(
     } else {
         None
     };
-    if reader.pos != reader.range.end {
+    if reader.pos != reader.end {
         return Err(Error::InvalidHeader(
             "RAR 5 archive encryption header has trailing bytes",
         ));
@@ -2827,6 +2960,15 @@ where
         {
             Err("it is not a main header")
         }
+        // A main header that fails its checksum and then doesn't parse, as
+        // when a flipped flag claims an area it hasn't got, is lost too.
+        Ok(first)
+            if first.damaged
+                && first.block.header_type == HEAD_MAIN
+                && parse_main_header_bytes(&first).is_err() =>
+        {
+            Err("its checksum fails and its fields do not parse")
+        }
         first => Ok(first.map_err(|error| at_offset(error, pos))?),
     };
     let (mut main, header_keys, main_end) = match first {
@@ -2993,7 +3135,7 @@ where
                 parsed.block.header_type,
                 HEAD_FILE | HEAD_SERVICE | HEAD_END
             );
-            if let Some(reason) = salvage.read_header(pos, parsed.damaged, known) {
+            if let Some(reason) = salvage.resync.read_header(pos, parsed.damaged, known) {
                 if let Some((next, _)) = resume!(pos, reason) {
                     pos = next;
                     continue;
@@ -3001,7 +3143,7 @@ where
             }
             let next = parsed.next_offset;
             if next > archive_len {
-                if salvage.suspect.is_some() {
+                if salvage.resync.suspect.is_some() {
                     // A damaged header whose sizes run past the end: if a
                     // header follows, its member's data ends there.
                     if let Some((next, start)) = resume!(pos, SIZES_PAST_END) {
@@ -3191,18 +3333,6 @@ where
     Ok((main, blocks, truncation, budget.control.take_damage()))
 }
 
-/// Why a salvaging walk resynced: a header whose sizes run past the file.
-const SIZES_PAST_END: &str = "the header's sizes run past the end of the file";
-/// Why a salvaging walk resynced: a header of no type a walk reads, which
-/// fails its checksum, is taken for no header at all.
-const UNKNOWN_DAMAGED: &str = "it fails its checksum and its type is unknown";
-/// Why a salvaging walk resynced: the header fails its checksum, as do the
-/// ones just before it.
-const DAMAGED_RUN: &str = "it fails its checksum, as do the headers before it";
-/// How many headers in a row a salvaging walk reads as stored when their
-/// checksums fail.
-const MAX_DAMAGED_RUN: usize = 3;
-
 /// Where a block's header starts and its data ends, in the file.
 fn block_span(block: &Block) -> Range<usize> {
     let block = match block {
@@ -3215,13 +3345,7 @@ fn block_span(block: &Block) -> Range<usize> {
 
 /// What a salvaging walk keeps to resync past a header that doesn't parse.
 struct Salvage {
-    resync: crate::resync::ResyncBudget,
-    /// The first of the blocks just read whose header failed its checksum,
-    /// by offset from the archive's start. Its sizes may be wrong, and so may
-    /// everything the walk read after it.
-    suspect: Option<usize>,
-    /// How many headers in a row failed their checksums.
-    run: usize,
+    resync: Resync,
     /// Whether any member may have been lost.
     lost: bool,
     /// Whether the main header was lost, so members before the first block
@@ -3234,49 +3358,14 @@ struct Salvage {
 impl Salvage {
     fn new(archive_len: usize) -> Self {
         Self {
-            resync: crate::resync::ResyncBudget::new(archive_len),
-            suspect: None,
-            run: 0,
+            resync: Resync::new(archive_len),
             lost: false,
             start_lost: false,
             passed: Vec::new(),
         }
     }
 
-    /// Notes a block header just read at `pos`, and whether its checksum
-    /// failed. Returns the reason to resync instead of reading it as stored:
-    /// it is of no type the walk reads, or too many damaged headers came in
-    /// a row. The walk got to those by the sizes of a damaged one, and
-    /// following them on would let a crafted file send it through the same
-    /// bytes again after every resync.
-    fn read_header(&mut self, pos: usize, damaged: bool, known: bool) -> Option<&'static str> {
-        if !damaged {
-            self.suspect = None;
-            self.run = 0;
-            return None;
-        }
-        if self.suspect.is_none() {
-            self.suspect = Some(pos);
-        }
-        self.run += 1;
-        if !known {
-            Some(UNKNOWN_DAMAGED)
-        } else if self.run > MAX_DAMAGED_RUN {
-            Some(DAMAGED_RUN)
-        } else {
-            None
-        }
-    }
-
-    /// Where the walk carries on after the header at `pos` failed with
-    /// `reason`: the next header after it that checks out, or after the first
-    /// damaged header of the run that led here, if one did. Blocks read since
-    /// that one are dropped, with what they reported, as the walk only got to
-    /// them by its sizes. Returns the header found and where the damage
-    /// began; `None` when no header is found, and then nothing is changed.
-    ///
-    /// `pos` and the result are relative to `archive_offset`, where the
-    /// archive starts in the file, and `archive_len` is its length from there.
+    /// [`Resync::resume`] over this archive's `blocks`.
     #[allow(clippy::too_many_arguments)]
     fn resume(
         &mut self,
@@ -3288,36 +3377,19 @@ impl Salvage {
         budget: &crate::parse_budget::ParseBudget,
         read: &mut dyn FnMut(usize, usize) -> Result<Vec<u8>>,
     ) -> Result<Option<(usize, usize)>> {
-        let start = self.suspect.unwrap_or(pos);
-        let Some(next) = crate::resync::scan(
-            start + 1,
+        let found = self.resync.resume(
+            pos,
+            reason,
             archive_len,
-            &mut self.resync,
+            archive_offset,
             &budget.control,
             read,
-            &|prefix, left| resync_probe(prefix, left),
+            &resync_probe,
             &mut |at, header| resync_confirm(at, header, archive_len, archive_offset, budget),
-        )?
-        else {
-            return Ok(None);
-        };
-        if self.suspect.is_some() {
-            blocks.retain(|block| block_span(block).start <= archive_offset + start);
-            budget
-                .control
-                .retract_damage(archive_offset + start + 1..archive_offset + pos + 1);
-        }
-        budget.control.report_damage(
-            archive_offset + start,
-            crate::HeaderDamageKind::Resynced {
-                reason,
-                next: (archive_offset + next) as u64,
-            },
-        );
-        self.suspect = None;
-        self.run = 0;
-        self.lost = true;
-        Ok(Some((next, start)))
+            &mut |start| blocks.retain(|block| block_span(block).start <= archive_offset + start),
+        )?;
+        self.lost |= found.is_some();
+        Ok(found)
     }
 
     /// Marks each solid member whose stream lost an earlier member: one
@@ -3345,7 +3417,7 @@ impl Salvage {
             if file.is_stored() {
                 continue;
             }
-            if file.compression_info & 0x40 != 0 {
+            if file.is_solid() {
                 file.history_lost = broken;
             } else {
                 broken = false;
@@ -3519,7 +3591,7 @@ fn quick_open_members(
         if crc32(&record[4..]) != crc {
             continue;
         }
-        let mut reader = SliceReader::new(&record, 4 + size_len, record_len);
+        let mut reader = HeaderReader::new(&record, 4 + size_len..record_len);
         let cached = (|| {
             let _flags = reader.read_vint()?;
             let distance = reader.read_vint()?;
@@ -3560,21 +3632,6 @@ fn quick_open_members(
         found.push(file);
     }
     Ok(found)
-}
-
-/// Whether a salvaging parse passes over a header whose block was read
-/// whole but whose own fields fail with `error`. Here even a field that runs
-/// past the header is damage, not a cut.
-fn salvage_skips(options: &crate::ArchiveReadOptions<'_>, error: &Error) -> bool {
-    options.salvage && error.kind() == crate::ErrorKind::InvalidArchive
-}
-
-/// Whether a salvaging parse goes past `error` in a header, rather than
-/// failing: damage, not cancellation, a limit or a missing password.
-fn salvage_stops(options: &crate::ArchiveReadOptions<'_>, error: &Error) -> bool {
-    options.salvage
-        && error.kind() == crate::ErrorKind::InvalidArchive
-        && !matches!(error.root_cause(), Error::TooShort)
 }
 
 /// How many bytes [`cut_header_block`] reads to name a block cut short.
@@ -4063,7 +4120,7 @@ fn parse_block_header_image(
         checked => checked?,
     }
     let type_start = 4 + prefix.size_len;
-    let mut reader = SliceReader::new(&header, type_start, header_total);
+    let mut reader = HeaderReader::new(&header, type_start..header_total);
     let header_type = reader.read_vint()?;
     let flags = reader.read_vint()?;
     let extra_area_size = if flags & HFL_EXTRA != 0 {
@@ -4132,68 +4189,21 @@ fn validate_block_header_crc(header: &[u8], expected: u32) -> Result<()> {
     Ok(())
 }
 
+/// A cursor over one header field area, `input[pos..end]`.
 struct HeaderReader<'a> {
     input: &'a [u8],
-    range: Range<usize>,
     pos: usize,
+    end: usize,
 }
 
 impl<'a> HeaderReader<'a> {
+    /// Callers keep `range` inside `input`.
     fn new(input: &'a [u8], range: Range<usize>) -> Self {
-        // parse_block_header_image bounds this range within the header image.
         Self {
             input,
             pos: range.start,
-            range,
+            end: range.end,
         }
-    }
-
-    fn read_vint(&mut self) -> Result<u64> {
-        let (value, len) = read_vint_at(self.input, self.pos, self.range.end)?;
-        self.pos += len;
-        Ok(value)
-    }
-
-    fn read_u32(&mut self) -> Result<u32> {
-        self.read_array::<4>().map(u32::from_le_bytes)
-    }
-
-    fn read_byte(&mut self) -> Result<u8> {
-        if self.pos >= self.range.end {
-            return Err(Error::TooShort);
-        }
-        let value = self.input[self.pos];
-        self.pos += 1;
-        Ok(value)
-    }
-
-    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        read_array_at::<N>(self.input, &mut self.pos, self.range.end)
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(Error::InvalidHeader("RAR 5 field size overflows usize"))?;
-        if end > self.range.end {
-            return Err(Error::TooShort);
-        }
-        let bytes = &self.input[self.pos..end];
-        self.pos = end;
-        Ok(bytes)
-    }
-}
-
-struct SliceReader<'a> {
-    input: &'a [u8],
-    end: usize,
-    pos: usize,
-}
-
-impl<'a> SliceReader<'a> {
-    fn new(input: &'a [u8], pos: usize, end: usize) -> Self {
-        Self { input, pos, end }
     }
 
     fn read_vint(&mut self) -> Result<u64> {
@@ -4203,15 +4213,19 @@ impl<'a> SliceReader<'a> {
     }
 
     fn read_u32(&mut self) -> Result<u32> {
-        let bytes = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        self.read_array::<4>().map(u32::from_le_bytes)
     }
 
     fn read_u64(&mut self) -> Result<u64> {
-        let bytes = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+        self.read_array::<8>().map(u64::from_le_bytes)
+    }
+
+    fn read_byte(&mut self) -> Result<u8> {
+        self.read_array::<1>().map(|[byte]| byte)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        read_array_at::<N>(self.input, &mut self.pos, self.end)
     }
 
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -4294,7 +4308,7 @@ fn decode_compression_info(raw: u64) -> Result<CompressionInfo> {
 
     Ok(CompressionInfo {
         algorithm_version,
-        solid: raw & 0x40 != 0,
+        solid: raw & COMPRESSION_SOLID != 0,
         method: ((raw >> 7) & 0x07) as u8,
         dictionary_power,
         dictionary_fraction,

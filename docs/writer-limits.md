@@ -17,7 +17,7 @@ Formats go by their `--format` names. `rar14` writes RAR 1.3 archives, and
 | `rar50`, `rar70` | 2⁶⁴ − 1; a named filter covers the first 4 GiB, as automatic filters do | no limit; a recovery record covers at most 858,993,124,400 bytes, so a larger archive is refused before writing and volumes close at that size | `rar5_members_over_4_gib_round_trip`*, `explicit_filter_runs_past_4_gib_are_coded_unfiltered`, `a_layout_whose_recovery_record_cannot_be_built_is_refused`, `a_volume_closes_before_its_recovery_record_stops_covering_it`, `compression_dictionary_fields_obey_version_and_wire_limits`, `encode_options_refuse_a_valid_dictionary_above_the_host_limit` |
 
 \* Ignored by default, because they write archives over 4 GiB; run with
-`cargo test --release -p rars --test legacy_large_members --test legacy_large_volumes -- --ignored`.
+`cargo test --release -p rars --test integration -- --ignored legacy_large_`.
 
 A legacy compressed member held in memory, rather than streamed, is capped at
 4 GiB in a volume set ("compressed legacy volume sets cannot hold a member
@@ -35,9 +35,9 @@ Pinned by `writer_limits_table_matches_what_each_format_supports`.
 | `rar14` | volumes | yes | no | no | no | no | yes |
 | `rar15` | single | yes | yes | no | no | yes | yes |
 | `rar15` | volumes | yes | yes | no | no | no | no |
-| `rar20` | single | yes | yes | no | no | yes | yes |
+| `rar20` | single | yes | yes | no | yes | yes | yes |
 | `rar20` | volumes | yes | yes | no | no | no | no |
-| `rar40` | single | yes | yes | yes | no | yes | yes |
+| `rar40` | single | yes | yes | yes | yes | yes | yes |
 | `rar40` | volumes | yes | yes | yes | no | no | no |
 | `rar50`, `rar70` | either | yes | yes | yes | yes | yes | yes |
 
@@ -48,7 +48,7 @@ What each writer holds, what bounds it, and the tests that pin it:
 | format and path | holds | bounded by | tests |
 |---|---|---|---|
 | any format, stored | a copy buffer | constant | `a_stored_member_is_copied_through_not_loaded_in_every_format`, `a_stored_volume_set_is_copied_through_in_every_legacy_format`, `stored_split_member_reads_its_source_at_most_twice` |
-| `rar14` compressed | one 64 KiB window, the next 1 MiB and a match index over the window; a member over 64 MiB is packed into a spool in the temp directory, verified by decoding the spool against the source, then copied out | the window, plus disk | `a_spooled_member_writes_the_archive_the_in_memory_writer_does`, `a_spooled_member_is_encrypted_as_it_is_copied_out`, `a_member_coded_a_window_at_a_time_packs_as_it_does_whole` |
+| `rar14` compressed | one 64 KiB window, the next 1 MiB and a match index over the window; a member over 64 MiB is packed into a spool in the temp directory, then copied out | the window, plus disk | `a_spooled_member_writes_the_archive_the_in_memory_writer_does`, `a_spooled_member_is_encrypted_as_it_is_copied_out`, `a_member_coded_a_window_at_a_time_packs_as_it_does_whole` |
 | `rar15` compressed | one 64 KiB window, the next 1 MiB and a match index over the window | the window, whatever the member's size | `rar15_charges_an_index_whatever_the_member_size`, `a_streamed_rar15_member_writes_the_archive_the_in_memory_writer_does`, `solid_rar15_members_stream_on_the_chain_and_are_never_stored`, `a_member_coded_a_window_at_a_time_packs_as_it_does_whole` |
 | `rar20` compressed | one 1 MiB block and its tables | the block, whatever the member's size | `rar20_charges_a_block_whatever_the_member_size`, `a_streamed_rar20_member_writes_the_archive_the_in_memory_writer_does`, `solid_rar20_members_stream_on_the_chain_and_leave_it_for_the_next` |
 | `rar40` compressed | the LZ window or PPMd model; levels 4 and 5 try larger models, up to 128 MB | dictionary and level | `a_streamed_member_is_charged_what_it_holds_not_its_size`, `a_streamed_member_writes_the_archive_the_in_memory_writer_does`, `rar29_levels_are_charged_for_the_models_and_parse_they_hold` |
@@ -61,6 +61,7 @@ What each writer holds, what bounds it, and the tests that pin it:
 | `rar50`, `rar70` compressed | blocks in flight | `--memory-limit`, dictionary × jobs; disk only if a spool quota is set | `default_builder_and_explicit_dictionaries_fit_fixed_managed_ceilings`, `two_codec_workers_hold_admitted_capacity_concurrently`, `the_workspace_charge_covers_what_a_member_measured`, `spool_quota_does_not_change_successful_archive_bytes` |
 | `rar50`, `rar70` solid | the dictionary carried between members | dictionary | `solid_multirun_history_fits_fixed_ceiling_and_extracts` |
 | `rar50`, `rar70` recovery | the parity, or 64 MiB stripes of it under pressure | `--memory-limit` | `recovery_memory_mode_switches_to_striping_under_pressure`, `striped_recovery_matches_resident_recovery_byte_for_byte` |
+| `rar20`, `rar40` recovery | the parity and two bytes a sector; to a pipe, the archive is spooled first so it can be read back | the percentage, plus disk | `a_legacy_recovery_record_is_the_same_at_any_thread_count` |
 | `rar50`, `rar70` encrypted | a cipher block; volume sets spool the ciphertext | constant, plus disk | `encrypted_streaming_writer_round_trips_across_input_blocks`, `encrypted_volume_preparation_uses_the_shared_spool_quota` |
 
 Some library calls hold the whole archive by design, because they return it:

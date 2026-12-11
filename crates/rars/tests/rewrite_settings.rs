@@ -690,12 +690,14 @@ fn preservation_preflight_checks_derived_service_and_locator_consistency() {
         .iter()
         .any(|issue| issue.contains("locator refers to a missing service")));
 
-    let mut conflicting_encryption = seed;
-    conflicting_encryption.main.encrypted_headers = true;
-    assert!(Archive::Rar50Plus(conflicting_encryption)
+    // A quick-open index behind encrypted headers is derived data like any
+    // other: a rewrite writes it anew, encrypted under the header key.
+    let mut encrypted_headers = seed;
+    encrypted_headers.main.encrypted_headers = true;
+    assert!(!Archive::Rar50Plus(encrypted_headers)
         .rewrite_preservation_issues()
         .iter()
-        .any(|issue| issue.contains("quick-open index with encrypted headers")));
+        .any(|issue| issue.contains("quick-open")));
 }
 
 #[test]
@@ -748,9 +750,11 @@ fn preservation_preflight_checks_every_derived_service_field() {
         });
     });
     check(q, |service| service.file_flags |= 8);
-    check(q, |service| service.block.flags |= 4);
+    // Skip-if-unknown and a Unix host are what RAR for Unix writes, and the
+    // record is regenerated; split-before and an unknown host are refused.
+    check(q, |service| service.block.flags |= 8);
     check(q, |service| service.attributes = 1);
-    check(q, |service| service.host_os = 1);
+    check(q, |service| service.host_os = 2);
     check(q, |service| service.compression_info = 1);
     check(b"RR", |service| service.service_data = Some(vec![0]));
 
@@ -815,9 +819,9 @@ fn preservation_preflight_checks_comment_service_metadata_and_duplicates() {
         });
     });
     check(|service| service.file_flags |= 8);
-    check(|service| service.block.flags |= 4);
+    check(|service| service.block.flags |= 8);
     check(|service| service.attributes = 1);
-    check(|service| service.host_os = 1);
+    check(|service| service.host_os = 2);
     check(|service| service.compression_info |= 1 << 15);
     check(|service| service.compression_info |= 1);
 

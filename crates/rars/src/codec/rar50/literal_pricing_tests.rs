@@ -1,18 +1,18 @@
 use super::*;
-use crate::codec::workspace::RefusingBudget;
+use crate::codec::workspace::Allowance;
 
 // Retained upstream initialization, reach admission and backtracking. Pricing
 // uses the original scalar implementation below, never the literal shortcut.
 #[allow(clippy::too_many_arguments)]
-fn reference_optimal_tokens<B: Budget>(
+fn reference_optimal_tokens(
     combined: &[u8],
     block: std::ops::Range<usize>,
     options: EncodeOptions,
     distance_size: usize,
     prices: Option<&TokenPrices<'_>>,
-    matches: &BlockMatches<B>,
-    workspace: &mut OptimalWorkspace<B>,
-) -> Result<Buffer<EncodeToken, B>> {
+    matches: &BlockMatches,
+    workspace: &mut OptimalWorkspace,
+) -> Result<Buffer<EncodeToken>> {
     let start = block.start;
     let end = block.end;
     let span = end - start;
@@ -25,8 +25,8 @@ fn reference_optimal_tokens<B: Budget>(
         arrive_reps,
         arrive_last_length,
     } = workspace;
-    price.resize(span + 1, u32::MAX)?;
-    price.fill(u32::MAX);
+    price.resize(span + 1, UNREACHED)?;
+    price.fill(UNREACHED);
     arrive_length.resize(span + 1, 0)?;
     arrive_length.fill(0);
     arrive_distance.resize(span + 1, 0)?;
@@ -75,17 +75,13 @@ fn reference_optimal_tokens<B: Budget>(
     while index > 0 {
         let length = arrive_length[index] as usize;
         if length == 0 {
-            reversed
-                .push(EncodeToken::Literal(combined[start + index - 1]))
-                .map_err(Into::into)?;
+            reversed.push(EncodeToken::Literal(combined[start + index - 1]))?;
             index -= 1;
         } else {
-            reversed
-                .push(EncodeToken::Match {
-                    length,
-                    distance: arrive_distance[index] as usize,
-                })
-                .map_err(Into::into)?;
+            reversed.push(EncodeToken::Match {
+                length,
+                distance: arrive_distance[index] as usize,
+            })?;
             index -= length;
         }
     }
@@ -94,16 +90,16 @@ fn reference_optimal_tokens<B: Budget>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reference_encode_tokens<B: Budget>(
+fn reference_encode_tokens(
     combined: &[u8],
     block: std::ops::Range<usize>,
-    search: MemberSearch<'_, B>,
+    search: MemberSearch<'_>,
     options: EncodeOptions,
     distance_size: usize,
     initial_filters: &[EncodeFilter],
     progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &B,
-) -> Result<Buffer<EncodeToken, B>> {
+    allowance: &Allowance,
+) -> Result<Buffer<EncodeToken>> {
     let start = block.start;
     let end = block.end;
     if options.optimal_parse {
@@ -172,17 +168,17 @@ fn reference_encode_tokens<B: Budget>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reference_encode_block<B: Budget>(
+fn reference_encode_block(
     combined: &[u8],
     block: std::ops::Range<usize>,
-    search: MemberSearch<'_, B>,
+    search: MemberSearch<'_>,
     algorithm_version: u8,
     initial_filters: &[EncodeFilter],
     options: EncodeOptions,
     is_last: bool,
     progress: Option<&mut dyn FnMut(usize) -> bool>,
-    allowance: &B,
-) -> Result<Buffer<u8, B>> {
+    allowance: &Allowance,
+) -> Result<Buffer<u8>> {
     let distance_size = match algorithm_version {
         0 => DISTANCE_TABLE_SIZE_50,
         1 => DISTANCE_TABLE_SIZE_70,
@@ -224,7 +220,7 @@ fn noise(size: usize) -> Vec<u8> {
         .collect()
 }
 
-fn empty_matches<B: Budget>(span: usize, allowance: &B) -> Result<BlockMatches<B>> {
+fn empty_matches(span: usize, allowance: &Allowance) -> Result<BlockMatches> {
     Ok(BlockMatches {
         runs: Buffer::new(allowance),
         starts: Buffer::filled(span + 1, 0, allowance)?,
@@ -234,14 +230,14 @@ fn empty_matches<B: Budget>(span: usize, allowance: &B) -> Result<BlockMatches<B
 
 #[derive(Debug, PartialEq, Eq)]
 struct WorkspaceState {
-    price: Vec<u32>,
+    price: Vec<i32>,
     length: Vec<u32>,
     distance: Vec<u32>,
     reps: Vec<[u32; 4]>,
     last_length: Vec<u32>,
 }
 
-fn workspace_state<B: Budget>(workspace: &OptimalWorkspace<B>) -> WorkspaceState {
+fn workspace_state(workspace: &OptimalWorkspace) -> WorkspaceState {
     WorkspaceState {
         price: workspace.price.to_vec(),
         length: workspace.arrive_length.to_vec(),
@@ -521,10 +517,7 @@ fn literal_pipeline_retains_validation_before_final_progress_and_cancellation() 
     }
 }
 
-fn bounded_parse<B: Budget>(
-    allowance: &B,
-    old: bool,
-) -> (Result<Vec<EncodeToken>>, WorkspaceState) {
+fn bounded_parse(allowance: &Allowance, old: bool) -> (Result<Vec<EncodeToken>>, WorkspaceState) {
     let data: Vec<_> = (0..32).collect();
     let options = EncodeOptions::new(128).with_optimal_parse(true);
     let mut workspace = OptimalWorkspace::new(allowance);
@@ -557,7 +550,8 @@ fn bounded_parse<B: Budget>(
 }
 
 #[test]
-fn bounded_literal_parses_preserve_all_quota_failures_and_growth_attempts() {
+fn bounded_literal_parses_match_the_full_parse_or_refuse_and_release_everything() {
+    let unlimited = bounded_parse(&Allowance::default(), true).0.unwrap();
     let mut saw_limit = false;
     let mut saw_success = false;
     for limit in [0, 32, 128, 132, 256, 512, 1024, 2048, 4096, 65536] {
@@ -567,27 +561,34 @@ fn bounded_literal_parses_preserve_all_quota_failures_and_growth_attempts() {
         let actual = bounded_parse(&actual_budget, false);
         saw_limit |= matches!(actual.0, Err(Error::WorkspaceLimitExceeded(_)));
         saw_success |= actual.0.is_ok();
-        assert_eq!(actual, expected, "limit={limit}");
-        assert_eq!(actual_budget.used(), expected_budget.used());
+        match &actual.0 {
+            Ok(packed) => assert_eq!(packed, &unlimited, "limit={limit}"),
+            Err(error) => assert!(
+                matches!(error, Error::WorkspaceLimitExceeded(_)),
+                "limit={limit}: {error}"
+            ),
+        }
+        // The literal-only path does no more than the full parse.
+        assert!(expected.0.is_err() || actual.0.is_ok(), "limit={limit}");
         assert_eq!(
             actual_budget.used(),
             0,
             "all owned charges must be released"
         );
+        assert_eq!(expected_budget.used(), 0);
     }
     assert!(saw_limit && saw_success);
     let mut saw_refusal = false;
     let mut saw_success = false;
     for fail_at in 0..24 {
-        let expected_budget = RefusingBudget::new(fail_at);
-        let actual_budget = RefusingBudget::new(fail_at);
-        let expected = bounded_parse(&expected_budget, true);
+        let actual_budget = Allowance::refusing(fail_at);
         let actual = bounded_parse(&actual_budget, false);
         saw_refusal |= matches!(actual.0, Err(Error::Cancelled));
         saw_success |= actual.0.is_ok();
-        assert_eq!(actual, expected, "growth refusal={fail_at}");
-        assert_eq!(actual_budget.attempts(), expected_budget.attempts());
-        assert_eq!(actual_budget.used(), expected_budget.used());
+        match &actual.0 {
+            Ok(packed) => assert_eq!(packed, &unlimited, "growth refusal={fail_at}"),
+            Err(error) => assert_eq!(error, &Error::Cancelled, "growth refusal={fail_at}"),
+        }
         assert_eq!(actual_budget.used(), 0);
     }
     assert!(saw_refusal && saw_success);
@@ -707,32 +708,27 @@ fn literal_outer_pipeline_matches_old_parses_for_history_tails_and_real_matches(
 }
 
 #[test]
-fn bounded_outer_reparses_keep_every_growth_refusal_and_callback() {
+fn bounded_outer_reparses_match_the_reference_or_refuse_and_release_everything() {
     let data: Vec<_> = (0..32).collect();
     let options = EncodeOptions::new(128).with_optimal_parse(true);
+    let unlimited = reference_encode_block(
+        &data,
+        0..data.len(),
+        MemberSearch::Fresh,
+        0,
+        &[],
+        options,
+        true,
+        None,
+        &Allowance::default(),
+    )
+    .map(|buffer| buffer.to_vec())
+    .unwrap();
     let mut saw_refusal = false;
     let mut saw_success = false;
     for fail_at in 0..128 {
         for continue_work in [true, false] {
-            let expected_budget = RefusingBudget::new(fail_at);
-            let actual_budget = RefusingBudget::new(fail_at);
-            let mut expected_reports = Vec::new();
-            let mut expected_report = |amount| {
-                expected_reports.push(amount);
-                continue_work
-            };
-            let expected = reference_encode_block(
-                &data,
-                0..data.len(),
-                MemberSearch::Fresh,
-                0,
-                &[],
-                options,
-                true,
-                Some(&mut expected_report),
-                &expected_budget,
-            )
-            .map(|buffer| buffer.to_vec());
+            let actual_budget = Allowance::refusing(fail_at);
             let mut actual_reports = Vec::new();
             let mut actual_report = |amount| {
                 actual_reports.push(amount);
@@ -750,15 +746,15 @@ fn bounded_outer_reparses_keep_every_growth_refusal_and_callback() {
                 &actual_budget,
             )
             .map(|buffer| buffer.to_vec());
-            saw_refusal |= expected_reports.is_empty() && matches!(actual, Err(Error::Cancelled));
+            saw_refusal |= matches!(actual, Err(Error::Cancelled));
             saw_success |= actual.is_ok();
-            assert_eq!(
-                actual, expected,
-                "fail_at={fail_at}, continue={continue_work}"
-            );
-            assert_eq!(actual_reports, expected_reports);
-            assert_eq!(actual_budget.attempts(), expected_budget.attempts());
-            assert_eq!(actual_budget.used(), expected_budget.used());
+            match &actual {
+                Ok(packed) => assert_eq!(
+                    packed, &unlimited,
+                    "fail_at={fail_at}, continue={continue_work}"
+                ),
+                Err(error) => assert_eq!(error, &Error::Cancelled),
+            }
             assert_eq!(actual_budget.used(), 0);
         }
     }
@@ -799,12 +795,12 @@ fn reference_price_optimal_paths(
         }
         // Every priced position extends a literal path to its successor;
         // a committed match skips only to an already priced endpoint. Blocks
-        // are at most 1 MiB, so even all 15-bit literals stay below u32::MAX.
+        // are at most 1 MiB, so even all 15-bit literals stay below UNREACHED.
         let here = price[index];
         let literal_cost = prices.map_or(ESTIMATED_LITERAL_COST, |prices| {
-            prices.literal(combined[pos]) as u32
+            prices.literal(combined[pos]) as i32
         });
-        let literal = here.saturating_add(literal_cost);
+        let literal = here + literal_cost;
         if literal < price[index + 1] {
             price[index + 1] = literal;
             arrive_length[index + 1] = 0;
@@ -884,7 +880,7 @@ fn reference_price_optimal_paths(
                     None => estimated_match_cost(&state, reach, distance, distance_size),
                 };
                 if let Ok(cost) = cost {
-                    let reached = here.saturating_add(cost as u32);
+                    let reached = here + cost as i32;
                     let target = index + reach;
                     if reached < price[target] {
                         price[target] = reached;

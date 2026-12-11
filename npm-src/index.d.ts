@@ -27,8 +27,13 @@ export interface OperationOptions {
 
 /** Options given to `open()` are the defaults for later calls on that archive; a call's own fields override them one by one. Numbers must be safe integers; bigint supports all u64 values. */
 export interface ReadOptions extends OperationOptions {
-  /** Source encoding for names without Unicode; open() retains the decoded entry view. */
-  legacyNameEncoding?: "cp437" | "cp850" | "cp852" | "cp866" | "cp1251" | "cp1252" | "windows-1251" | "windows-1252" | "utf8" | "utf-8";
+  /**
+   * Source encoding for names without Unicode; open() retains the decoded entry view.
+   * Use "detect" to guess one encoding from the legacy names across the archive or volume set.
+   */
+  legacyNameEncoding?:
+    | "cp437" | "cp850" | "cp852" | "cp866" | "cp1251" | "cp1252" | "windows-1251" | "windows-1252" | "utf8" | "utf-8"
+    | "cp932" | "shift_jis" | "cp936" | "gbk" | "cp949" | "euc-kr" | "cp950" | "big5" | "detect";
   maxHeaderCount?: number | bigint;
   maxHeaderBytes?: number | bigint;
   maxMemberOutputBytes?: number | bigint;
@@ -183,10 +188,18 @@ export type RarErrorCode =
 export class RarError extends Error {
   readonly code: RarErrorCode;
   /** Core context records retain raw entry-name bytes; byte counts and offsets
-   * are decimal strings so values beyond Number.MAX_SAFE_INTEGER remain exact. */
+   * are decimal strings so values beyond Number.MAX_SAFE_INTEGER remain exact.
+   * A `RESOURCE_LIMIT` error names its limit in `limitKind` (such as
+   * "total_output") with `limitBytes` and `requiredBytes`, or `limitHeaders`
+   * and `requiredHeaders` for "header_count", plus `usedBytes` and
+   * `dictionaryBytes` where the limit tracks them. An error traced to one
+   * volume of a set carries its `volumeIndex`, counting the first as 0, and
+   * the `path` it was read from where it was read from one. */
   readonly details?: unknown;
   /** The member that failed, on the errors `onMemberError` is given. */
   readonly member?: string;
+  /** On an error `extractAll()` or `extract()` throws, the files left on disk; see `extractAll()`. */
+  readonly written?: readonly string[];
 }
 
 export class RarEntry {
@@ -217,12 +230,14 @@ export class RarEntry {
   /** The raw target of this link, read from the headers and never followed. */
   readLink(options?: ReadOptions): Promise<Uint8Array>;
   /** Node only: extracts this entry under `directory`, as `archive.extractAll()` does, and returns the path written. */
-  extract(directory: string | URL, options?: ReadOptions & { overwrite?: boolean | "rename"; flatten?: boolean; restoreTimes?: boolean }): Promise<string>;
+  extract(directory: string | URL, options?: ReadOptions & { overwrite?: boolean | "rename"; flatten?: boolean; restoreTimes?: boolean; restoreModes?: boolean; symlinks?: "inside" | "all" | "skip" }): Promise<string>;
 }
 
 export class RarArchive {
   static open(input: RarInput | readonly RarInput[], options?: OpenOptions): Promise<RarArchive>;
   readonly entries: readonly RarEntry[];
+  /** Resolved source encoding for legacy names, or null when raw bytes are used. */
+  readonly legacyNameEncoding: string | null;
   readonly family: ArchiveFamily;
   readonly sfxOffset: number;
   readonly needsPassword: boolean;
@@ -258,6 +273,7 @@ export class RarWriter {
    * Every member of `archive`, a volume set included, to edit and write again. `preserve`
    * (default true) keeps the source's format, settings and encryption; `false` writes RAR 5
    * at level 3. Data is decoded and verified when written, `maxStagedBytes` at most at once.
+   * With `preserve`, the files of a single non-solid archive keep their packed data instead.
    */
   static fromArchive(archive: RarArchive, options?: ReadOptions & { preserve?: boolean; maxStagedBytes?: number }): Promise<RarWriter>;
   readonly names: readonly RarName[];

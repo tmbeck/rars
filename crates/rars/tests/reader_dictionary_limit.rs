@@ -1,19 +1,15 @@
 #![cfg(feature = "write")]
 
+use crate::data;
+#[cfg(feature = "encryption")]
+use data::xorshift;
+
 use rars::{Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, ErrorKind};
 
 #[test]
 #[cfg(feature = "encryption")]
 fn dictionary_limit_covers_streaming_and_encrypted_split_members() {
-    let mut state = 0x1234_5678u32;
-    let noise: Vec<u8> = (0..4096)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let noise = xorshift(4096, 0x1234_5678);
     for format in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
         let mut builder = Builder::new(format).password(Some(b"secret".to_vec()));
         builder
@@ -45,8 +41,8 @@ fn dictionary_limit_covers_streaming_and_encrypted_split_members() {
                     } else {
                         Some(b"secret".as_slice())
                     })
-                    .with_rar50_buffered_decode_limit(buffered)
-                    .with_rar50_dictionary_size_limit(if reject { 0 } else { required });
+                    .with_max_rar50_buffered_member_bytes(buffered)
+                    .with_max_rar50_dictionary_bytes(if reject { 0 } else { required });
                     let mut opened = 0;
                     let open = |_: &rars::ExtractedEntryMeta| {
                         opened += 1;
@@ -83,7 +79,7 @@ fn zero_dictionary_limit_allows_stored_members_and_directories() {
     let mut opened = 0;
     archive
         .extract_to_with_options(
-            ArchiveReadOptions::new().with_rar50_dictionary_size_limit(0),
+            ArchiveReadOptions::new().with_max_rar50_dictionary_bytes(0),
             |_| {
                 opened += 1;
                 Ok(Box::new(std::io::sink()))
@@ -113,7 +109,7 @@ fn invalid_compression_info_keeps_member_context_during_dictionary_admission() {
         let mut opened = false;
         let error = invalid
             .extract_to_with_options(
-                ArchiveReadOptions::new().with_rar50_dictionary_size_limit(u64::MAX),
+                ArchiveReadOptions::new().with_max_rar50_dictionary_bytes(u64::MAX),
                 |_| {
                     opened = true;
                     Ok(Box::new(std::io::sink()))

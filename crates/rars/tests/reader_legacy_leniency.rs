@@ -3,26 +3,19 @@
 //! refused. Zero padding after a member's last code, malformed optional old
 //! blocks, and a file that ends in or before a block that follows every member.
 
+use crate::data;
+use crate::fixtures;
+use crate::sinks;
+use data::lcg;
+use fixtures::fixture;
+use sinks::SyncCapture;
+
 use rars::crc32::crc32;
 use rars::{Archive, ArchiveReader, ArchiveVersion, Builder, Error, TruncatedBlock};
-use std::io::Write;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/rar15_40")
-        .join(name)
-}
-
 fn members() -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut state = 489u32;
-    let noise: Vec<u8> = (0..5000)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (state >> 24) as u8
-        })
-        .collect();
+    let noise = lcg(5000, 489);
     vec![
         (
             b"first.txt".to_vec(),
@@ -40,18 +33,6 @@ fn build(builder: Builder) -> Vec<u8> {
     builder.to_bytes().unwrap()
 }
 
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Tests every member, then extracts each one by name.
 fn verified(archive: &Archive) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
     archive.test(None)?;
@@ -62,7 +43,7 @@ fn verified(archive: &Archive) -> rars::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         sink.lock()
             .unwrap()
             .push((meta.name.clone(), Arc::clone(&data)));
-        Ok(Box::new(Shared(data)))
+        Ok(Box::new(SyncCapture(data)))
     })?;
     let entries = entries.lock().unwrap();
     Ok(entries
@@ -107,7 +88,7 @@ fn pad_legacy_member(bytes: &mut Vec<u8>, pos: usize, padding: &[u8]) {
 
 #[test]
 fn rar29_lz_members_may_end_in_whole_zero_bytes() {
-    let bytes = std::fs::read(fixture("zero_padding/rar29.rar")).unwrap();
+    let bytes = std::fs::read(fixture("rar15_40/zero_padding/rar29.rar")).unwrap();
     let archive = ArchiveReader::read(&bytes).unwrap();
     let entries = verified(&archive).unwrap();
     let mut first = (0..=255u8).collect::<Vec<_>>().repeat(6);

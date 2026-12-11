@@ -273,7 +273,56 @@ pub(crate) struct ArchiveOutput<W, S> {
 /// Smaller members keep the whole-member engine and filter trials.
 pub(crate) const STREAM_MEMBERS_ABOVE: u64 = 64 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STREAM_ABOVE: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(STREAM_MEMBERS_ABOVE) };
+}
+
+/// The size a compressed member is coded above as it is read. Tests lower it
+/// on their own thread with [`StreamAbove::set`], so a member streams without
+/// coding 64 MiB in a debug build; read it on the calling thread, never on a
+/// worker.
+pub(crate) fn stream_members_above() -> u64 {
+    #[cfg(test)]
+    return TEST_STREAM_ABOVE.get();
+    #[cfg(not(test))]
+    STREAM_MEMBERS_ABOVE
+}
+
+/// [`stream_members_above`] lowered on this thread until dropped.
+#[cfg(test)]
+pub(crate) struct StreamAbove(u64);
+
+#[cfg(test)]
+impl StreamAbove {
+    pub(crate) fn set(limit: u64) -> Self {
+        Self(TEST_STREAM_ABOVE.replace(limit))
+    }
+}
+
+#[cfg(test)]
+impl Drop for StreamAbove {
+    fn drop(&mut self) {
+        TEST_STREAM_ABOVE.set(self.0);
+    }
+}
+
 pub(crate) type CallerOutput<'a> = ArchiveOutput<&'a mut dyn Write, SeekableOutput<'a>>;
+
+/// A legacy writer's output that cannot seek, large members spooled.
+pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
+    CallerOutput::stream(output).streaming_above(stream_members_above())
+}
+
+pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
+    CallerOutput::seekable(output).streaming_above(stream_members_above())
+}
+
+/// As [`seekable_output`], for an output a legacy recovery record can read back.
+pub(crate) fn readable_output(output: &mut dyn ReadSeekWrite) -> CallerOutput<'_> {
+    CallerOutput::readable(output).streaming_above(stream_members_above())
+}
 
 /// Every write checks cancellation, so a large copy stops promptly.
 pub(crate) type CancellableOutput<'o, 'p> = ArchiveOutput<
@@ -404,13 +453,18 @@ impl MemberPayload<'_> {
         }
     }
 
-    pub(crate) fn write_to(&self, output: &mut dyn Write, expected: u64) -> Result<()> {
+    pub(crate) fn write_to(
+        &self,
+        output: &mut dyn Write,
+        expected: u64,
+        resources: &crate::WriterResources,
+    ) -> Result<()> {
         match self {
             Self::Packed(packed) => output.write_all(packed)?,
             Self::Borrowed(data) => output.write_all(data)?,
             Self::Copied(source) => {
                 let mut reader = source.open()?;
-                let copied = std::io::copy(&mut reader.by_ref().take(expected), output)?;
+                let copied = copy_in_blocks(&mut *reader, expected, output, resources)?;
                 check_source_length(
                     &mut *reader,
                     copied,
@@ -421,6 +475,59 @@ impl MemberPayload<'_> {
         }
         Ok(())
     }
+}
+
+/// Large enough to cut read syscalls and let BLAKE2sp split across two threads.
+const STORED_BLOCK: u64 = 1024 * 1024;
+
+/// The buffer a copy or a hash of `len` bytes goes through.
+pub(crate) fn stored_block_len(len: u64) -> usize {
+    len.clamp(1, STORED_BLOCK) as usize
+}
+
+/// Copies `range` of `source`, a member's packed data in another archive, to
+/// `output` as it is. A source that ends before the range does has changed
+/// since it was read.
+pub(crate) fn copy_packed_range(
+    source: &crate::source::ArchiveSource,
+    range: std::ops::Range<usize>,
+    output: &mut dyn Write,
+    resources: &crate::WriterResources,
+) -> Result<()> {
+    let len = range.len() as u64;
+    let mut reader = source.owned_range_reader(range)?;
+    if copy_in_blocks(&mut reader, len, output, resources)? != len {
+        return Err(Error::SourceChanged(
+            "copied member's source archive ended early",
+        ));
+    }
+    Ok(())
+}
+
+/// Copies up to `len` bytes of `reader` to `output` through one buffer of
+/// [`stored_block_len`], charged to `resources`. Fewer than `len` copied
+/// means `reader` ran out.
+pub(crate) fn copy_in_blocks(
+    reader: &mut dyn Read,
+    len: u64,
+    output: &mut dyn Write,
+    resources: &crate::WriterResources,
+) -> Result<u64> {
+    let mut buffer =
+        crate::streaming::preparation::Bytes::zeroed(stored_block_len(len), resources)?;
+    let mut copied = 0u64;
+    while copied < len {
+        let want = (len - copied).min(buffer.len() as u64) as usize;
+        let read = match reader.read(&mut buffer[..want]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        output.write_all(&buffer[..read])?;
+        copied += read as u64;
+    }
+    Ok(copied)
 }
 
 // Consume at most the advertised length plus one probe byte, including for a
@@ -746,7 +853,7 @@ mod tests {
                 let mut output = Vec::new();
                 assert_eq!(
                     MemberPayload::Copied(&source)
-                        .write_to(&mut output, expected)
+                        .write_to(&mut output, expected, &crate::WriterResources::default())
                         .is_ok(),
                     valid
                 );

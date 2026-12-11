@@ -35,7 +35,10 @@ export function createApi(runtime) {
     const limits = {};
     if (options.legacyNameEncoding != null) {
       const encoding = options.legacyNameEncoding;
-      if (typeof encoding !== "string" || !["cp437", "cp850", "cp852", "cp866", "cp1251", "cp1252", "windows-1251", "windows-1252", "utf8", "utf-8"].includes(encoding.toLowerCase())) {
+      if (typeof encoding !== "string" || ![
+        "cp437", "cp850", "cp852", "cp866", "cp1251", "cp1252", "windows-1251", "windows-1252", "utf8", "utf-8",
+        "cp932", "shift_jis", "shift-jis", "sjis", "windows-31j", "cp936", "gbk", "cp949", "euc-kr", "uhc", "cp950", "big5", "detect", "auto",
+      ].includes(encoding.toLowerCase())) {
         throw new RarError("INVALID_OPTION", "unsupported legacyNameEncoding");
       }
       limits.legacyNameEncoding = encoding;
@@ -139,6 +142,11 @@ export function createApi(runtime) {
   class RarArchive {
     #nameEntries = new Map();
     #indexedEntries;
+    #legacyNameEncoding;
+
+    get legacyNameEncoding() {
+      return this.#legacyNameEncoding;
+    }
 
     static async open(input, options) {
       const operation = operationOptions(options);
@@ -154,7 +162,7 @@ export function createApi(runtime) {
 
     constructor(sources, password, metadata, defaults) {
       this._defaults = defaults;
-      this._legacyNameEncoding = defaults.legacyNameEncoding;
+      this.#legacyNameEncoding = metadata.legacyNameEncoding ?? null;
       this._sources = sources;
       // The volume a set opened by path stopped short of, to name if it turns out missing.
       this._volumeNotFound = metadata.volumeNotFound;
@@ -224,7 +232,12 @@ export function createApi(runtime) {
           ...payload, sources: this._sources.slice(0, 1), volumeFeed: feed.channel,
         }, { ...options, transfer: feed.transfer });
       } catch (error) {
-        throw feed.failure ?? error;
+        if (feed.failure === undefined) throw error;
+        // What an extraction that stopped left on disk; client.js attaches it the same way.
+        if (error?.written !== undefined && typeof feed.failure === "object" && feed.failure !== null) {
+          try { feed.failure.written = error.written; } catch {}
+        }
+        throw feed.failure;
       } finally {
         feed.close();
       }
@@ -232,7 +245,7 @@ export function createApi(runtime) {
 
     get(name) {
       const matches = this.#matchingEntries(name, false);
-      if (this._legacyNameEncoding != null && typeof name === "string"
+      if (this.legacyNameEncoding !== null && typeof name === "string"
           && matches.some((entry) => !sameName(entry.nameBytes, matches[0].nameBytes))) {
         throw new RarError("AMBIGUOUS_ENTRY", "decoded name is ambiguous; use getAll() or an entry index");
       }
@@ -288,9 +301,12 @@ export function createApi(runtime) {
     /**
      * Extracts entries under `directory` (Node) in one pass and returns the files written.
      * `members` selects some; `overwrite` is false (refuse), true or "rename" (name(N).ext);
-     * `flatten` drops stored directories; `restoreTimes` (default true) sets modification times.
+     * `flatten` drops stored directories; `restoreTimes` (default true) sets modification times;
+     * `restoreModes` (default true) sets Unix modes; `symlinks` is "inside" (default), "all"
+     * or "skip", as unrar's -ol, -ola and -ol-.
      * `onMemberError` carries on past members that fail, writing none of their output, unless
      * `keepBroken`, which needs `salvage`, keeps what was delivered for each.
+     * What it throws carries `written`, the files left on disk, as it would have returned them.
      */
     async extractAll(directory, options) {
       assertOpen(this);
@@ -298,6 +314,10 @@ export function createApi(runtime) {
       const overwrite = operation.overwrite ?? false;
       if (overwrite !== true && overwrite !== false && overwrite !== "rename") {
         throw new TypeError('overwrite must be true, false or "rename"');
+      }
+      const symlinks = operation.symlinks ?? "inside";
+      if (symlinks !== "inside" && symlinks !== "all" && symlinks !== "skip") {
+        throw new TypeError('symlinks must be "inside", "all" or "skip"');
       }
       const onMemberError = memberErrorCallback(operation);
       const keepBroken = operation.keepBroken ?? false;
@@ -331,10 +351,12 @@ export function createApi(runtime) {
         overwrite,
         flatten: operation.flatten ?? false,
         restoreTimes: operation.restoreTimes ?? true,
+        restoreModes: operation.restoreModes ?? true,
+        symlinks,
         keepBroken,
         readOptions: this._readOptions(operation),
         password: operation.password ?? this._password,
-      }, operation);
+      }, { ...operation, stoppable: true });
       // A link that could lead out of the directory is skipped, as Python warns with UnsafeLinkWarning.
       for (const link of skipped) {
         globalThis.process?.emitWarning?.(
@@ -426,7 +448,14 @@ export function createApi(runtime) {
       if (!Number.isInteger(options.recoveryPercent)) {
         throw new TypeError("recoveryPercent must be an integer");
       }
-      if (!modern) throw invalid(`${version} cannot write a recovery record`);
+      if (!modern) {
+        if (!["rar20", "rar29", "rar30", "rar40"].includes(version)) {
+          throw invalid(`${version} cannot write a recovery record`);
+        }
+        if (options.volumeSize !== undefined) {
+          throw invalid(`${version} cannot write a recovery record into volumes`);
+        }
+      }
       if (options.recoveryPercent < 1 || options.recoveryPercent > 100) {
         throw invalid("recoveryPercent must be from 1 to 100");
       }
@@ -503,7 +532,8 @@ export function createApi(runtime) {
      * source's format, settings and encryption, and refuses one whose settings can't be
      * kept; `preserve: false` writes RAR 5 at level 3. Members' data is decoded and
      * verified when the archive is written, so the source must still be readable then;
-     * `maxStagedBytes` caps the decoded data held at once.
+     * `maxStagedBytes` caps the decoded data held at once. With `preserve`, the files of a
+     * single non-solid archive keep their packed data instead, copied as it is written.
      */
     static async fromArchive(archive, options) {
       if (!(archive instanceof RarArchive)) throw new TypeError("archive must be a RarArchive");
@@ -720,6 +750,7 @@ export function createApi(runtime) {
     const rarError = new RarError(error?.code ?? "INTERNAL", error?.message ?? String(error), error?.details);
     // Set on the errors onMemberError is given: the name of the member that failed.
     if (error?.member !== undefined) rarError.member = error.member;
+    if (error?.written !== undefined) rarError.written = error.written;
     return rarError;
   });
 

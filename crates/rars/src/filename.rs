@@ -90,6 +90,148 @@ pub fn relative_path(name: &[u8], backslash_separator: bool) -> Result<PathBuf> 
     Ok(out)
 }
 
+/// Where a member goes under the output directory, rewriting a name that would
+/// leave it as the reference does rather than refusing it: the name ends at a NUL;
+/// a leading `//server/share/`, leading separators and leading runs of dots go;
+/// everything up to the last `..` goes; `.` and repeated separators vanish.
+/// Each part left then follows `rules`. `None` when nothing is left, which
+/// extraction passes over. A bare `.` or `..`, and a file name ending in a
+/// separator, are refused, as the reference can't create them either.
+pub fn output_relative_path(
+    name: &[u8],
+    backslash_separator: bool,
+    directory: bool,
+    rules: NameRules,
+) -> Result<Option<PathBuf>> {
+    let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+    let bytes: Cow<'_, [u8]> = if backslash_separator && name.contains(&b'\\') {
+        Cow::Owned(
+            name.iter()
+                .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(name)
+    };
+    let unsafe_path = || Error::UnsafePath("unsafe archive path");
+    if matches!(&*bytes, b"." | b"..") {
+        return Err(unsafe_path());
+    }
+    let mut rest: &[u8] = &bytes;
+    if let Some(unc) = rest
+        .strip_prefix(b"//")
+        .filter(|unc| unc.first() != Some(&b'/'))
+    {
+        let mut parts = unc.splitn(3, |&byte| byte == b'/');
+        if let (Some(_server), Some(_share), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            rest = path;
+        }
+    }
+    let trailing = rest.ends_with(b"/");
+    let parts: Vec<&[u8]> = rest
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty() && *part != b".")
+        .collect();
+    let after_parent = parts
+        .iter()
+        .rposition(|part| *part == b"..")
+        .map_or(0, |at| at + 1);
+    let mut parts = &parts[after_parent..];
+    while let [first, more @ ..] = parts {
+        let followed = !more.is_empty() || trailing;
+        if !(followed && first.iter().all(|&byte| byte == b'.')) {
+            break;
+        }
+        parts = more;
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    if trailing && !directory {
+        return Err(unsafe_path());
+    }
+    let mut out = PathBuf::new();
+    for &part in parts {
+        let part = rules.component(part);
+        let part = native_str(&part)?;
+        match Path::new(part).components().collect::<Vec<_>>()[..] {
+            [Component::Normal(normal)] => out.push(normal),
+            _ => return Err(unsafe_path()),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The file names a destination can hold. [`output_relative_path`] rewrites
+/// each part of a member's path to follow them once the path stays inside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NameRules {
+    windows: bool,
+}
+
+impl NameRules {
+    /// Any name: only the rewriting that keeps a path inside applies.
+    pub const ANY: Self = Self { windows: false };
+    /// Names any version of Windows creates as asked, so a device name with an
+    /// extension is renamed too, though Windows 11 would create it.
+    pub const WINDOWS: Self = Self { windows: true };
+
+    /// The rules of the platform this was built for.
+    pub const fn host() -> Self {
+        if cfg!(windows) {
+            Self::WINDOWS
+        } else {
+            Self::ANY
+        }
+    }
+
+    pub(crate) const fn windows(self) -> bool {
+        self.windows
+    }
+
+    fn component(self, part: &[u8]) -> Cow<'_, [u8]> {
+        if self.windows {
+            Cow::Owned(windows_component(part))
+        } else {
+            Cow::Borrowed(part)
+        }
+    }
+}
+
+/// Names that open a device rather than a file on Windows, whatever their case,
+/// and on older versions with an extension or trailing spaces too.
+const WINDOWS_DEVICES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+    "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+    "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+];
+
+/// A path part as the reference would write it on Windows, decided up front rather
+/// than after Windows refuses it: a character Windows can't hold, or a final `.` or
+/// space it would drop, becomes `_`, and a device name gains a `_` prefix.
+fn windows_component(part: &[u8]) -> Vec<u8> {
+    let mut part: Vec<u8> = part
+        .iter()
+        .map(|&byte| match byte {
+            b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*' | 0..=31 => b'_',
+            byte => byte,
+        })
+        .collect();
+    let stem = part.split(|&byte| byte == b'.').next().unwrap_or_default();
+    if WINDOWS_DEVICES.iter().any(|device| {
+        stem.trim_ascii_end()
+            .eq_ignore_ascii_case(device.as_bytes())
+    }) {
+        part.insert(0, b'_');
+    }
+    if let Some(last @ (b'.' | b' ')) = part.last_mut() {
+        *last = b'_';
+    }
+    part
+}
+
 /// Joins normal relative components to a caller-selected, trusted root.
 /// Rejects existing symlinks in appended components; an empty relative path
 /// returns the root. This does not create or open files. Symlink checks are a
@@ -158,9 +300,10 @@ pub(crate) fn encode_legacy_unicode(name: &[u8]) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// Restore a RAR5 Unix mapped name to filename bytes. Call only for Unix-host
-/// names when writing to a Unix filesystem. Unmarked names, including malformed
-/// UTF-8 from tolerant archive readers, retain their exact bytes.
+/// Restore a RAR5 Unix mapped name to filename bytes. Call only when writing to
+/// a filesystem whose names are bytes; the mark means the same whatever the
+/// member's host. Unmarked names, including malformed UTF-8 from tolerant
+/// archive readers, retain their exact bytes.
 pub fn decode_rar50(name: &[u8]) -> Cow<'_, [u8]> {
     let Ok(text) = std::str::from_utf8(name) else {
         return Cow::Borrowed(name);
@@ -204,6 +347,7 @@ pub(crate) fn validate_relative(name: &[u8]) -> Result<()> {
 
 /// Explicit source encoding for legacy names without a Unicode representation.
 /// These mappings are locale independent and shared by every binding.
+/// The CJK encodings and detection require the `cjk-names` feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LegacyNameEncoding {
@@ -214,28 +358,80 @@ pub enum LegacyNameEncoding {
     Windows1251,
     Windows1252,
     Utf8,
+    Cp932,
+    Cp936,
+    Cp949,
+    Cp950,
+    /// Resolve using the archive's legacy names before decoding.
+    Detect,
 }
+
+const UNRESOLVED_DETECT: Error =
+    Error::InvalidArgument("resolve Detect with Archive::detect_legacy_name_encoding first");
+const UNDEFINED_LEGACY_NAME_BYTE: &str = "undefined byte in selected legacy name encoding";
+
+#[cfg(not(feature = "cjk-names"))]
+const CJK_NAMES_DISABLED: Error = Error::FeatureDisabled {
+    feature: "cjk-names",
+};
 
 impl std::str::FromStr for LegacyNameEncoding {
     type Err = Error;
     fn from_str(value: &str) -> Result<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "cp437" => Ok(Self::Cp437),
-            "cp850" => Ok(Self::Cp850),
-            "cp852" => Ok(Self::Cp852),
-            "cp866" => Ok(Self::Cp866),
-            "cp1251" | "windows-1251" => Ok(Self::Windows1251),
-            "cp1252" | "windows-1252" => Ok(Self::Windows1252),
-            "utf8" | "utf-8" => Ok(Self::Utf8),
-            _ => Err(Error::InvalidArgument("unsupported legacy name encoding (use cp437, cp850, cp852, cp866, windows-1251, windows-1252 or utf-8)")),
+        let encoding = match value.to_ascii_lowercase().as_str() {
+            "cp437" => Self::Cp437,
+            "cp850" => Self::Cp850,
+            "cp852" => Self::Cp852,
+            "cp866" => Self::Cp866,
+            "cp1251" | "windows-1251" => Self::Windows1251,
+            "cp1252" | "windows-1252" => Self::Windows1252,
+            "utf8" | "utf-8" => Self::Utf8,
+            "cp932" | "shift_jis" | "shift-jis" | "sjis" | "windows-31j" => Self::Cp932,
+            "cp936" | "gbk" => Self::Cp936,
+            "cp949" | "euc-kr" | "uhc" => Self::Cp949,
+            "cp950" | "big5" => Self::Cp950,
+            "detect" | "auto" => Self::Detect,
+            _ => {
+                return Err(Error::InvalidArgument(concat!(
+                    "unsupported legacy name encoding (use cp437, cp850, cp852, cp866, ",
+                    "windows-1251, windows-1252, utf-8, cp932, cp936, cp949, cp950 or detect)"
+                )));
+            }
+        };
+        #[cfg(not(feature = "cjk-names"))]
+        if matches!(
+            encoding,
+            Self::Cp932 | Self::Cp936 | Self::Cp949 | Self::Cp950 | Self::Detect
+        ) {
+            return Err(CJK_NAMES_DISABLED);
         }
+        Ok(encoding)
     }
 }
 
 impl LegacyNameEncoding {
+    /// The canonical spelling accepted by the read options.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cp437 => "cp437",
+            Self::Cp850 => "cp850",
+            Self::Cp852 => "cp852",
+            Self::Cp866 => "cp866",
+            Self::Windows1251 => "windows-1251",
+            Self::Windows1252 => "windows-1252",
+            Self::Utf8 => "utf-8",
+            Self::Cp932 => "cp932",
+            Self::Cp936 => "cp936",
+            Self::Cp949 => "cp949",
+            Self::Cp950 => "cp950",
+            Self::Detect => "detect",
+        }
+    }
+
     /// Strict decoding: undefined bytes never become replacement characters.
     pub fn decode(self, name: &[u8]) -> Result<String> {
         let table = match self {
+            Self::Detect => return Err(UNRESOLVED_DETECT),
             Self::Utf8 => {
                 return std::str::from_utf8(name)
                     .map(str::to_owned)
@@ -247,36 +443,99 @@ impl LegacyNameEncoding {
             Self::Cp866 => &CP866,
             Self::Windows1251 => &CP1251,
             Self::Windows1252 => &CP1252,
+            #[cfg(feature = "cjk-names")]
+            Self::Cp932 => return decode_cjk(name, encoding_rs::SHIFT_JIS),
+            #[cfg(feature = "cjk-names")]
+            Self::Cp936 => return decode_cjk(name, encoding_rs::GBK),
+            #[cfg(feature = "cjk-names")]
+            Self::Cp949 => return decode_cjk(name, encoding_rs::EUC_KR),
+            #[cfg(feature = "cjk-names")]
+            Self::Cp950 => return decode_cjk(name, encoding_rs::BIG5),
+            #[cfg(not(feature = "cjk-names"))]
+            Self::Cp932 | Self::Cp936 | Self::Cp949 | Self::Cp950 => {
+                return Err(CJK_NAMES_DISABLED)
+            }
         };
         name.iter()
             .map(|&byte| {
                 if byte < 128 {
                     Ok(char::from(byte))
                 } else {
-                    char::from_u32(u32::from(table[usize::from(byte - 128)])).ok_or(
-                        Error::InvalidArgument("undefined byte in selected legacy name encoding"),
-                    )
+                    char::from_u32(u32::from(table[usize::from(byte - 128)]))
+                        .ok_or(Error::InvalidArgument(UNDEFINED_LEGACY_NAME_BYTE))
                 }
             })
             .collect()
     }
 }
 
-/// Interpret a legacy name without changing its stored identity. `unicode` means
-/// the format already supplied Unicode, which always takes precedence. Without
-/// an explicit encoding the existing bytes are returned unchanged.
+#[cfg(feature = "cjk-names")]
+fn decode_cjk(name: &[u8], encoding: &'static encoding_rs::Encoding) -> Result<String> {
+    encoding
+        .decode_without_bom_handling_and_without_replacement(name)
+        .map(Cow::into_owned)
+        .ok_or(Error::InvalidArgument(UNDEFINED_LEGACY_NAME_BYTE))
+}
+
+/// Interpret a legacy name without changing its stored identity. When `unicode`
+/// is true or no encoding is set, returns the existing bytes.
+/// Resolve [`LegacyNameEncoding::Detect`] before calling this function.
 pub fn decoded_name(
     name: &[u8],
     unicode: bool,
     encoding: Option<LegacyNameEncoding>,
 ) -> Result<Cow<'_, [u8]>> {
     match encoding {
+        Some(LegacyNameEncoding::Detect) => Err(UNRESOLVED_DETECT),
         Some(encoding) if !unicode => encoding
             .decode(name)
             .map(|text| Cow::Owned(text.into_bytes()))
             .map_err(|error| error.at_entry(name.to_vec(), "decoding legacy filename")),
         _ => Ok(Cow::Borrowed(name)),
     }
+}
+
+#[cfg(not(feature = "cjk-names"))]
+pub(crate) fn detect_legacy_name_encoding<'a>(
+    _archives: impl Iterator<Item = &'a crate::Archive> + Clone,
+) -> Option<LegacyNameEncoding> {
+    None
+}
+
+#[cfg(feature = "cjk-names")]
+pub(crate) fn detect_legacy_name_encoding<'a>(
+    archives: impl Iterator<Item = &'a crate::Archive> + Clone,
+) -> Option<LegacyNameEncoding> {
+    use encoding_rs::*;
+    use LegacyNameEncoding::*;
+
+    let mut names = archives
+        .flat_map(crate::Archive::member_refs)
+        .filter(|member| !member.name_is_unicode())
+        .map(crate::ArchiveMemberRef::name_bytes);
+    let mut non_ascii = names.clone().filter(|name| !name.is_ascii());
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+    detector.feed(non_ascii.next()?, false);
+    for name in non_ascii {
+        // NUL cannot occur in a valid member path.
+        detector.feed(b"\0", false);
+        detector.feed(name, false);
+    }
+    detector.feed(b"", true);
+    let encoding = match detector.guess(None, chardetng::Utf8Detection::Allow) {
+        e if e == SHIFT_JIS => Cp932,
+        e if e == GBK || e == GB18030 => Cp936,
+        e if e == EUC_KR => Cp949,
+        e if e == BIG5 => Cp950,
+        e if e == UTF_8 => Utf8,
+        e if e == WINDOWS_1251 => Windows1251,
+        e if e == WINDOWS_1252 => Windows1252,
+        e if e == IBM866 => Cp866,
+        _ => return None,
+    };
+    names
+        .all(|name| encoding.decode(name).is_ok())
+        .then_some(encoding)
 }
 
 // High-byte mappings from Python's standard-library IBM/Microsoft codec tables.
@@ -397,6 +656,161 @@ pub fn entry_relative_path(name: &[u8]) -> Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_names_are_rewritten_as_the_reference_rewrites_them() {
+        let rewritten = |name: &[u8], separator: bool| {
+            output_relative_path(name, separator, false, NameRules::ANY)
+                .map(|path| path.map(|path| path.to_string_lossy().replace('\\', "/")))
+        };
+        for separator in [false, true] {
+            for (name, expected) in [
+                (&b"../escape.txt"[..], Some("escape.txt")),
+                (b"a/../../escape.txt", Some("escape.txt")),
+                (b"a/../b.txt", Some("b.txt")),
+                (b"a/b/../../../c.txt", Some("c.txt")),
+                (b"a/../../b/c.txt", Some("b/c.txt")),
+                (b"a/.../../b.txt", Some("b.txt")),
+                (b"..a/../b.txt", Some("b.txt")),
+                (b"./a/../../b.txt", Some("b.txt")),
+                (b"./x.txt", Some("x.txt")),
+                (b"a/./b.txt", Some("a/b.txt")),
+                (b"a//b.txt", Some("a/b.txt")),
+                (b"/x.txt", Some("x.txt")),
+                (b"//x.txt", Some("x.txt")),
+                (b"///x.txt", Some("x.txt")),
+                (b"/../x.txt", Some("x.txt")),
+                (b"/abs/dir/x.txt", Some("abs/dir/x.txt")),
+                (b"//srv/sh/x.txt", Some("x.txt")),
+                (b"//srv/x.txt", Some("srv/x.txt")),
+                (b".../x.txt", Some("x.txt")),
+                (b"..../x.txt", Some("x.txt")),
+                (b".../.../x.txt", Some("x.txt")),
+                (b"./.../x.txt", Some("x.txt")),
+                (b"...", Some("...")),
+                (b"a/..../b.txt", Some("a/..../b.txt")),
+                (b"a/.../b.txt", Some("a/.../b.txt")),
+                (b".a/x.txt", Some(".a/x.txt")),
+                (b"..x/y.txt", Some("..x/y.txt")),
+                (b"a/..b/c.txt", Some("a/..b/c.txt")),
+                (b"with\0nul.txt", Some("with")),
+                (b"x\0/../../y", Some("x")),
+                (b"../", None),
+                (b"x/..", None),
+                (b"a/./..", None),
+                (b"a/../..", None),
+                (b"./", None),
+                (b"/", None),
+                (b"/..", None),
+                (b"..../", None),
+                (b"\0lead.txt", None),
+            ] {
+                let label = String::from_utf8_lossy(name);
+                assert_eq!(
+                    rewritten(name, separator).unwrap().as_deref(),
+                    expected,
+                    "{label} separator={separator}"
+                );
+            }
+        }
+        for name in [&b"."[..], b"..", b"a/b/", b"x/"] {
+            assert!(matches!(rewritten(name, true), Err(Error::UnsafePath(_))));
+        }
+        assert_eq!(
+            output_relative_path(b"a/b/", false, true, NameRules::ANY).unwrap(),
+            Some(PathBuf::from("a").join("b"))
+        );
+        // Legacy names separate on backslashes; a RAR 5 one keeps it as a character.
+        assert_eq!(
+            rewritten(b"a\\..\\..\\escape.txt", true)
+                .unwrap()
+                .as_deref(),
+            Some("escape.txt")
+        );
+        assert_eq!(
+            rewritten(b"\\\\srv\\sh\\x.txt", true).unwrap().as_deref(),
+            Some("x.txt")
+        );
+        // A Windows build's `Path` reads a drive whatever the rules asked for.
+        #[cfg(not(windows))]
+        for name in ["C:/w/x.txt", "C:x.txt"] {
+            assert_eq!(
+                rewritten(name.as_bytes(), true).unwrap().as_deref(),
+                Some(name)
+            );
+        }
+    }
+
+    #[test]
+    fn windows_rules_rename_what_windows_cannot_create() {
+        let rewritten = |name: &[u8], separator: bool| {
+            output_relative_path(name, separator, false, NameRules::WINDOWS)
+                .map(|path| path.map(|path| path.to_string_lossy().replace('\\', "/")))
+        };
+        for separator in [false, true] {
+            for (name, expected) in [
+                (&b"C:/x.txt"[..], Some("C_/x.txt")),
+                (b"C:x.txt", Some("C_x.txt")),
+                (b"c:/d/x.txt", Some("c_/d/x.txt")),
+                (b"1:/x.txt", Some("1_/x.txt")),
+                (b"CC:/x.txt", Some("CC_/x.txt")),
+                (b"C:", Some("C_")),
+                (b"C:.", Some("C__")),
+                (b"a/C:/x.txt", Some("a/C_/x.txt")),
+                (b"a:b.txt", Some("a_b.txt")),
+                (b"d:/e:/f:g.txt", Some("d_/e_/f_g.txt")),
+                (b"C:/../x.txt", Some("x.txt")),
+                (b"//?/C:/x.txt", Some("x.txt")),
+                (b"dot.", Some("dot_")),
+                (b"sp ", Some("sp_")),
+                (b"x..", Some("x._")),
+                (b"x. .", Some("x. _")),
+                (b"...", Some(".._")),
+                (b"a/...", Some("a/.._")),
+                (b"a./b.txt", Some("a_/b.txt")),
+                (b"a ./b.txt", Some("a _/b.txt")),
+                (b"a/x:..", Some("a/x_._")),
+                (b".../x.txt", Some("x.txt")),
+                (b"../x.txt", Some("x.txt")),
+                (b"a<b>c.txt", Some("a_b_c.txt")),
+                (b"a\"b|c.txt", Some("a_b_c.txt")),
+                (b"a?b*c.txt", Some("a_b_c.txt")),
+                (b"a\x01b\x1fc.txt", Some("a_b_c.txt")),
+                (b"a\x7fb.txt", Some("a\x7fb.txt")),
+                (b"d?r/x*.txt", Some("d_r/x_.txt")),
+                (b"CON", Some("_CON")),
+                (b"con", Some("_con")),
+                (b"NUL.txt", Some("_NUL.txt")),
+                (b"nul.tar.gz", Some("_nul.tar.gz")),
+                (b"NUL .txt", Some("_NUL .txt")),
+                (b"aux.", Some("_aux_")),
+                (b"CON/x.txt", Some("_CON/x.txt")),
+                (b"COM1", Some("_COM1")),
+                ("LPT³.log".as_bytes(), Some("_LPT³.log")),
+                (b"CONIN$", Some("_CONIN$")),
+                (b"COM0", Some("COM0")),
+                (b"COM10", Some("COM10")),
+                (b"NULL", Some("NULL")),
+                (b"CONx.txt", Some("CONx.txt")),
+                (b"x.CON", Some("x.CON")),
+            ] {
+                let label = String::from_utf8_lossy(name);
+                assert_eq!(
+                    rewritten(name, separator).unwrap().as_deref(),
+                    expected,
+                    "{label} separator={separator}"
+                );
+            }
+        }
+        assert_eq!(
+            rewritten(b"C:\\x.txt", true).unwrap().as_deref(),
+            Some("C_/x.txt")
+        );
+        assert!(matches!(
+            rewritten(b"C:/", false),
+            Err(Error::UnsafePath(_))
+        ));
+    }
 
     #[test]
     fn legacy_unicode_names_respect_the_header_length_limit() {

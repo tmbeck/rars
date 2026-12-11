@@ -1,19 +1,11 @@
 #![cfg(feature = "write")]
 #![cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 
-use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
-use std::{cell::RefCell, io, io::Write, rc::Rc};
+use crate::sinks;
+use sinks::Capture;
 
-struct Capture(Rc<RefCell<Vec<u8>>>);
-impl Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
+use rars::{ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder};
+use std::{cell::RefCell, rc::Rc};
 
 fn member(len: usize, seed: u32) -> Vec<u8> {
     let mut state = seed;
@@ -48,7 +40,7 @@ fn solid_archive(members: &[Vec<u8>]) -> Vec<u8> {
 fn extract(archive: &[u8], workers: usize) -> (Vec<u8>, Option<String>) {
     let output = Rc::new(RefCell::new(Vec::new()));
     let options = ArchiveReadOptions::new()
-        .with_rar50_buffered_decode_limit(0)
+        .with_max_rar50_buffered_member_bytes(0)
         .with_rar50_decode_workers(workers);
     let result = ArchiveReader::read_owned(archive.to_vec())
         .and_then(|archive| {

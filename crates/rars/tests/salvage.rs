@@ -2,15 +2,18 @@
 //! Reading past damage with a member error handler: a corrupt member, and a
 //! file cut short through a member or its header.
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::scratch;
+use crate::sinks;
+use crate::vint;
+use sinks::SyncCapture;
+use vint::read_vint;
 
 use rars::rar15_40::{write_compressed_archive, FileEntry, Rar29Method, WriterOptions};
 use rars::{
     Archive, ArchiveMember, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
     ExtractionErrorAction, FeatureSet, TruncatedBlock,
 };
-use std::io::{self, Write};
+use std::io::Write;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -91,18 +94,6 @@ impl Failures {
     }
 }
 
-struct Shared(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Extracts every member as the CLI does, returning each output by name.
 fn extract(
     archive: &Archive,
@@ -117,7 +108,7 @@ fn extract(
                 .lock()
                 .unwrap()
                 .push((meta.name.clone(), Arc::clone(&buffer)));
-            Ok(Box::new(Shared(buffer)) as Box<dyn Write>)
+            Ok(Box::new(SyncCapture(buffer)) as Box<dyn Write>)
         },
         |_, _| Ok(()),
     )?;
@@ -321,18 +312,6 @@ fn shift_declared_size(bytes: &mut [u8], index: usize, delta: i64) {
 /// RAR 5 keeps the size as a variable-length number after the file flags.
 /// The new size is written in as many bytes as the old one took.
 fn shift_rar50_declared_size(bytes: &mut [u8], block: &rars::rar50::BlockHeader, delta: i64) {
-    fn read_vint(bytes: &[u8], at: &mut usize) -> u64 {
-        let mut value = 0;
-        for shift in (0..).step_by(7) {
-            let byte = bytes[*at];
-            *at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-        }
-        value
-    }
     let mut at = block.header_range.start;
     read_vint(bytes, &mut at);
     let start = at;

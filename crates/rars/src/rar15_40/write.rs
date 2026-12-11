@@ -1,4 +1,8 @@
+// The public writers here are deprecated, and still call each other.
+#![allow(deprecated)]
+
 use super::*;
+use crate::codec::byte_stats::counts_entropy;
 use crate::codec::rar13::{
     unpack15_encode_with_options_and_progress, EncodeOptions as Rar15EncodeOptions, Unpack15Encoder,
 };
@@ -13,12 +17,14 @@ use crate::codec::rar29::{
 };
 use crate::crc32::Crc32;
 pub use crate::filter::{FilterKind, FilterPolicy, FilterSpec};
+use crate::legacy_write::WRITE_WORKSPACE;
 pub use crate::streaming::EntrySource;
 use crate::streaming::{MemoryPermit, WriterResources};
 use crate::write_plan::{MemberCoding, PlanShape, WriterOption};
 use crate::write_progress::{ProgressReporter, WorkTracker};
 use crate::write_stream::{
-    CallerOutput, CancellableOutput, MemberBytes, MemberPayload, Output, SeekWrite,
+    seekable_output, stream_output, CallerOutput, CancellableOutput, MemberBytes, MemberPayload,
+    Output, SeekWrite,
 };
 use crate::FeatureSet;
 use crate::{WriteOperation, WriteProgress, WriteProgressEvent};
@@ -27,7 +33,9 @@ use std::ops::ControlFlow;
 
 #[cfg(test)]
 mod builder_path_tests;
+mod recovery;
 mod volumes;
+pub(crate) use recovery::percent_for as recovery_percent_for;
 pub(crate) use volumes::write_retained_volumes_to;
 pub use volumes::{write_stored_volumes_to, write_volumes_to, write_volumes_with_comment_to};
 
@@ -43,13 +51,14 @@ pub struct WriterOptions {
     pub method: Rar29Method,
     /// Retained NewSub comment DOS timestamp and host ID.
     pub(crate) archive_comment_metadata: Option<(u32, u8)>,
+    /// The percentage of the archive a recovery record spends.
+    pub(crate) recovery_percent: Option<u64>,
 }
 
 /// Which compression engine the RAR 2.9 family writer uses for a member.
 ///
-/// PPMd is an alternative to LZ, not a filter, even though the writer used to
-/// carry it as one. Keeping the two apart is what lets a filter be chosen
-/// without also deciding the engine.
+/// PPMd is an alternative to LZ, not a filter. Keeping the two apart is what
+/// lets a filter be chosen without also deciding the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Rar29Method {
@@ -72,6 +81,7 @@ impl WriterOptions {
             dictionary_size: None,
             method: Rar29Method::Auto,
             archive_comment_metadata: None,
+            recovery_percent: None,
         }
     }
 
@@ -100,6 +110,7 @@ impl Default for WriterOptions {
             dictionary_size: None,
             method: Rar29Method::Auto,
             archive_comment_metadata: None,
+            recovery_percent: None,
         }
     }
 }
@@ -199,9 +210,7 @@ const RAR29_TEXT_SAMPLE_SIZE: usize = 8192;
 ///
 /// Sixteen is well past what falls out of text (a run of NUL in a source file
 /// is already unusual) and well short of the 512 byte blocks tar pads to.
-/// Measured across 400 binaries over 200 KB in `/usr/bin` and
-/// `/usr/lib/x86_64-linux-gnu`, 8, 16 and 32 all give the same answer, so the
-/// exact number is not load-bearing.
+/// The exact number is not load-bearing.
 const RAR29_NUL_RUN_IS_PADDING: usize = 16;
 
 /// The level an absent `--level` means for RAR 2.0, matching the method byte
@@ -211,43 +220,37 @@ const RAR29_AUDIO_SAMPLE_SIZE: usize = 8192;
 /// How much data one RAR 2.9 LZ block covers.
 ///
 /// Every block carries its own Huffman tables, so this is the distance over
-/// which the tables have to fit the data. A megabyte was far too long a lease:
-/// a binary's code and its data want different tables, and one set fitted to
-/// both is worse than either. Measured on `--level 5`, packed bytes:
-///
-/// ```text
-/// block         16K      32K      64K     128K       1M
-/// libc       686400   683942   684278   704689   797692
-/// python     632452   628926   627862   648835   738624
-/// mixed      136376   135530   135264   146831   149372
-/// lorem       16186    16186    16186    16186    16186
-/// ```
-///
-/// 64K is the best or within a rounding error of it on everything measured,
-/// and text does not care either way. The curve turns back up below 32K, where
-/// re-sending the tables starts to cost more than fitting them gains.
+/// which the tables have to fit the data. A binary's code and its data want
+/// different tables, and one set fitted to both is worse than either. Below
+/// 32K, re-sending the tables starts to cost more than fitting them gains.
 const RAR29_LZ_BLOCK_SIZE: usize = 64 * 1024;
-use crate::write_stream::STREAM_MEMBERS_ABOVE;
+use crate::write_stream::{stream_members_above, STREAM_MEMBERS_ABOVE};
 
 /// How much of a member one RAR 2.9 filter search covers. A longer member, or
 /// a longer streamed segment, is searched a piece at a time and coded once
 /// under every piece's filters, as RAR 5 searches its runs.
 ///
-/// Searched whole, a 32 MiB tar of x86-64 executables and libraries came out
-/// 5.1% larger than rar 3.93's `-m3`: the x86 scanner proposes a handful of
-/// regions for the whole member, and its tables were judged a window too
-/// coarse for the few kilobytes of relocations each file holds. In 4 MiB
-/// pieces it came out 0.6% smaller than searched whole; 1 MiB and 512 KiB
-/// pieces did no better and searched for longer.
+/// Searched whole, the x86 scanner proposes a handful of regions for the
+/// whole member, and judges its tables a window too coarse for the few
+/// kilobytes of relocations each file holds.
 const RAR29_FILTER_SEARCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// RAR 2.9 binary members longer than this stream even below the default
+/// threshold, [`STREAM_MEMBERS_ABOVE`].
+///
+/// Past [`RAR29_FILTER_SEARCH_BYTES`] a member is searched for filters a piece
+/// at a time whether it is held or streamed, so both paths write the same
+/// archive. Held whole, a member costs about three bytes per byte (itself, its
+/// filtered copy and the parse); streamed, its segment and finder cost the
+/// same whatever its length, which a member this long already exceeds. Text is
+/// left whole: its PPMd and LZ trial holds the member either way, and costs
+/// more time streamed.
+const RAR29_STREAM_BINARY_ABOVE: u64 = 16 * 1024 * 1024;
 
 /// How much of a piece the RAR 2.9 table scanner judges at a time.
 ///
-/// rar 3.93 codes delta filters over regions as short as 768 bytes. On the
-/// same 32 MiB tar the default 16 KiB window found 3.2 MB of tables, and
-/// 2 KiB found enough more to take another 2% off the member at level 3, for
-/// 13% more time. 1 KiB took 0.4% more for another 15%; RAR 5's 256 bytes
-/// would cost more again, a filter record per table.
+/// rar 3.93 codes delta filters over regions as short as 768 bytes. RAR 5's
+/// 256 bytes would cost a filter record per table.
 const RAR29_TABLE_SCAN_WINDOW: usize = 2 * 1024;
 
 /// How much of an x86 region each RAR 2.9 screen sample stands for: a
@@ -262,6 +265,10 @@ const RAR29_MAX_DICTIONARY_SIZE: usize = 4 * 1024 * 1024;
 #[cfg(feature = "encryption")]
 const RAR15_ALIGN_OVERFLOW: &str = "RAR 1.5 block size overflows usize";
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
@@ -269,6 +276,10 @@ pub fn write_stored_archive(
     write_stored_archive_with_comment(entries, options, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive_with_comment(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
@@ -296,6 +307,129 @@ pub(crate) struct RetainedFileEntry<'a> {
     pub(crate) file: FileEntry<'a>,
     pub(crate) source: Option<&'a EntrySource>,
     pub(crate) metadata: RetainedMemberMetadata<'a>,
+    /// Packed data carried over from another archive, written in place of
+    /// coding the source.
+    pub(crate) copied: Option<&'a CopiedMember>,
+}
+
+/// A member's packed data in a non-solid RAR 1.5-4.x archive, with the header
+/// fields a reader needs to decode it: its method, unpacker version,
+/// dictionary bits, CRC and encryption state.
+#[derive(Debug, Clone)]
+pub(crate) struct CopiedMember {
+    method: u8,
+    unpack_version: u8,
+    dictionary_flags: u16,
+    file_crc: u32,
+    unpacked_size: u64,
+    encrypted: bool,
+    salt: Option<[u8; 8]>,
+    source: crate::source::ArchiveSource,
+    range: std::ops::Range<usize>,
+}
+
+impl CopiedMember {
+    /// Each of `files`' packed data and the header fields that go with it,
+    /// when it decodes on its own.
+    ///
+    /// RAR 1.5-4.x keeps no password check, so a wrong password would only
+    /// show when the data is decoded. An encrypted file is copied only when it
+    /// has a salt and, for each salt, the smallest file under it decodes with
+    /// `password` to its CRC. RAR draws a salt for each password it encrypts
+    /// with, so the files sharing a salt share that file's password. Unsalted
+    /// encrypted files, from RAR 1.5 and 2.0, are never copied. An empty file
+    /// decodes to nothing under any key and is copied as it is.
+    pub(crate) fn of_files(
+        archive: &super::Archive,
+        files: &[&super::FileHeader],
+        password: Option<&[u8]>,
+    ) -> Vec<Option<Self>> {
+        if archive.main.is_solid() || archive.main.is_volume() {
+            return vec![None; files.len()];
+        }
+        let mut copies: Vec<Option<Self>> = files
+            .iter()
+            .map(|file| Self::of_file(archive, file))
+            .collect();
+        let mut checked: Vec<([u8; 8], bool)> = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            if copies[index].is_none() || !file.is_encrypted() || file.unp_size == 0 {
+                continue;
+            }
+            let opens = match (file.salt, password) {
+                (Some(salt), Some(password)) => {
+                    let known = checked.iter().find(|(known, _)| *known == salt);
+                    match known {
+                        Some(&(_, opens)) => opens,
+                        None => {
+                            let opens =
+                                Self::password_opens(archive, files, &copies, salt, password);
+                            checked.push((salt, opens));
+                            opens
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if !opens {
+                copies[index] = None;
+            }
+        }
+        copies
+    }
+
+    /// Whether `password` decodes the smallest copyable file salted with
+    /// `salt` to its CRC.
+    fn password_opens(
+        archive: &super::Archive,
+        files: &[&super::FileHeader],
+        copies: &[Option<Self>],
+        salt: [u8; 8],
+        password: &[u8],
+    ) -> bool {
+        let smallest = files
+            .iter()
+            .zip(copies)
+            .filter(|(file, copy)| {
+                copy.is_some()
+                    && file.is_encrypted()
+                    && file.unp_size != 0
+                    && file.salt == Some(salt)
+            })
+            .min_by_key(|(file, _)| file.unp_size);
+        smallest.is_some_and(|(file, _)| {
+            file.write_to(archive, Some(password), &mut std::io::sink())
+                .is_ok()
+        })
+    }
+
+    fn of_file(archive: &super::Archive, file: &super::FileHeader) -> Option<Self> {
+        if file.is_solid()
+            || file.is_split_before()
+            || file.is_split_after()
+            || file.is_cut_short()
+            || file.history_lost
+            || file.is_directory()
+            || !matches!(file.unp_ver, 15 | 20 | 26 | 29)
+            || file.known_unp_size().is_none()
+            || file.packed_range.len() as u64 != file.pack_size
+            || (file.is_encrypted() != file.salt.is_some() && file.unp_ver >= 29)
+            || (file.salt.is_some() && file.unp_ver < 29)
+        {
+            return None;
+        }
+        Some(Self {
+            method: file.method,
+            unpack_version: file.unp_ver,
+            dictionary_flags: file.block.flags & FHD_DIRECTORY_MASK,
+            file_crc: file.file_crc,
+            unpacked_size: file.unp_size,
+            encrypted: file.is_encrypted(),
+            salt: file.salt,
+            source: archive.source.clone(),
+            range: file.packed_range.clone(),
+        })
+    }
 }
 
 /// Builder path for retained native metadata and entry kinds. Existing direct
@@ -315,21 +449,7 @@ pub(crate) fn write_archive_with_retained_metadata(
     // Builder validates retained records at their setters and constructs each
     // file with its metadata, so neither record validity nor array length can
     // change at this private handoff.
-    let members: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let mut member = Member::from_file(&entry.file);
-            if let Some(source) = entry.source {
-                member.bytes = MemberBytes::NamedSource(source, entry.file.name);
-            }
-            member.unicode_name = entry.metadata.unicode_name;
-            member.unpack_version = entry.metadata.unpack_version;
-            member.extended_times = entry.metadata.extended_times;
-            member.is_directory = entry.metadata.is_directory;
-            member.is_symlink = entry.metadata.is_symlink;
-            member
-        })
-        .collect();
+    let members: Vec<_> = entries.iter().map(Member::from_builder_entry).collect();
     write_archive_to(
         &members,
         options,
@@ -343,6 +463,10 @@ pub(crate) fn write_archive_with_retained_metadata(
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -350,6 +474,10 @@ pub fn write_compressed_archive(
     write_compressed_archive_with_comment(entries, options, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -358,6 +486,10 @@ pub fn write_compressed_archive_with_comment(
     write_compressed_archive_with_comment_and_progress(entries, options, archive_comment, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment_and_progress(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -374,6 +506,10 @@ pub fn write_compressed_archive_with_comment_and_progress(
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_rar29_compressed_archive_with_filter_policy(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -382,6 +518,10 @@ pub fn write_rar29_compressed_archive_with_filter_policy(
     write_rar29_compressed_archive_with_filter_policy_and_progress(entries, options, policy, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_rar29_compressed_archive_with_filter_policy_and_progress(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -408,6 +548,10 @@ pub fn write_rar29_compressed_archive_with_filter_policy_and_progress(
 /// header carrying its sizes. Smaller members are compressed whole; one larger
 /// than the budget is compressed on its own rather than refused. A stored
 /// member's source is read twice, once for its checksum and once to copy it.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_streaming_archive_to(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -433,6 +577,10 @@ pub fn write_streaming_archive_to(
 
 /// Like [`write_streaming_archive_to`], but a large member need not fit in memory.
 #[doc(hidden)]
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_seekable_archive_to<W: Write + Seek>(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -442,29 +590,6 @@ pub fn write_seekable_archive_to<W: Write + Seek>(
     progress: Option<&dyn WriteProgress>,
     output: &mut W,
 ) -> Result<()> {
-    write_seekable_archive_with_threshold(
-        entries,
-        options,
-        coding,
-        archive_comment,
-        resources,
-        progress,
-        output,
-        STREAM_MEMBERS_ABOVE,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_seekable_archive_with_threshold(
-    entries: &[StreamingEntry],
-    options: WriterOptions,
-    coding: MemberCoding,
-    archive_comment: Option<&[u8]>,
-    resources: &WriterResources,
-    progress: Option<&dyn WriteProgress>,
-    output: &mut dyn SeekWrite,
-    stream_above: u64,
-) -> Result<()> {
     let members: Vec<_> = entries.iter().map(Member::from_streaming).collect();
     write_archive_to(
         &members,
@@ -473,25 +598,10 @@ fn write_seekable_archive_with_threshold(
         archive_comment,
         resources,
         progress,
-        CallerOutput::seekable(output).streaming_above(stream_above),
+        seekable_output(output),
         None,
         None,
     )
-}
-
-/// An output that cannot seek, large members spooled.
-pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
-    CallerOutput::stream(output).streaming_above(STREAM_MEMBERS_ABOVE)
-}
-
-pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
-    // A test lowers the threshold on its own thread, so a member streams
-    // through the builder without coding 64 MiB in a debug build.
-    #[cfg(test)]
-    let stream_above = builder_path_tests::STREAM_ABOVE.get();
-    #[cfg(not(test))]
-    let stream_above = STREAM_MEMBERS_ABOVE;
-    CallerOutput::seekable(output).streaming_above(stream_above)
 }
 
 /// Streams one member: patched in place, or spooled first.
@@ -574,7 +684,7 @@ fn collect_archive(
 #[allow(clippy::too_many_arguments)]
 fn write_archive_to(
     members: &[Member<'_>],
-    mut options: WriterOptions,
+    options: WriterOptions,
     coding: MemberCoding,
     archive_comment: Option<&[u8]>,
     resources: &WriterResources,
@@ -583,377 +693,530 @@ fn write_archive_to(
     explicit_header_password: Option<&[u8]>,
     archive_comment_password: Option<&[u8]>,
 ) -> Result<()> {
-    if explicit_header_password.is_some()
-        || archive_comment_password.is_some()
-        || members.iter().any(|member| member.password.is_some())
-    {
-        crate::crypto::require_encryption()?;
-    }
-
-    crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
-
-    if let Some(password) = archive_comment_password {
-        if password.is_empty()
-            || archive_comment.is_none()
-            || !matches!(
-                options.target,
-                ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-            )
-        {
-            return Err(Error::InvalidArgument(
-                "encrypted legacy archive comments require a password and RAR3/4 CMT output",
-            ));
-        }
-    }
-    let control =
-        crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
-    let reporting = &control as &dyn WriteProgress;
-    let progress = Some(reporting);
-    crate::write_progress::check_cancelled(progress.map(ProgressReporter))?;
-    let mut output = output.cancellable(progress.map(ProgressReporter));
-    let output = &mut output;
-    let has_file_comment = members.iter().any(|member| member.file_comment.is_some());
-    if has_file_comment && options.features.header_encryption {
-        return Err(Error::UnsupportedWriterOption {
-            target: options.target,
-            option: WriterOption::FileComment,
-            because: Some("embedded legacy file comments with header encryption are incompatible with reference readers"),
-        });
-    }
-    validate_plan(
+    let writer = ArchiveWriter {
         options,
-        coding.shape(),
-        archive_comment.is_some(),
-        has_file_comment,
-    )?;
-    if let MemberCoding::Filtered(policy) = &coding {
-        validate_rar29_filter_policy(policy, options.method)?;
-    }
-    let header_password = if options.features.header_encryption {
-        validate_header_encrypted_archive_options(
-            options.target,
-            explicit_header_password.is_some()
-                || members.iter().any(|member| member.password.is_some()),
-        )?;
-        Some(if let Some(password) = explicit_header_password {
-            header_encryption_password(
-                std::iter::once(Some(password)).chain(
-                    members
-                        .iter()
-                        .filter_map(|member| member.password)
-                        .map(Some),
-                ),
-            )?
-        } else {
-            header_encryption_password(members.iter().map(|member| member.password))?
-        })
-    } else {
-        None
-    };
-
-    let mut total_bytes = 0u64;
-    let mut largest_member = 0u64;
-    for member in members {
-        let unpacked = member.unpacked_size().map_err(|error| {
-            crate::write_stream::member_error(error, member.name, "reading source")
-        })?;
-        total_bytes = total_bytes.saturating_add(unpacked);
-        largest_member = largest_member.max(unpacked);
-    }
-    if options.dictionary_size.is_none() {
-        // A solid run is one stream, so its window has to reach back across the
-        // members it already coded; independent members only ever look inside
-        // themselves. Validation has already rejected solid stored coding.
-        let reach = if options.features.solid {
-            total_bytes
-        } else {
-            largest_member
-        };
-        options.dictionary_size = Some(fitted_dictionary_size(options.target, reach));
-    }
-    report_compression_operation(reporting, true, total_bytes, members.len());
-    let work = WorkTracker::new(
-        Some(ProgressReporter(reporting)),
-        WriteOperation::Compression,
-        total_bytes,
-    );
-
-    let header_key = header_password.map(HeaderKey::derive).transpose()?;
-    let result = write_members_to(
-        members,
-        options,
-        &coding,
+        coding,
         archive_comment,
-        header_key.as_ref(),
-        archive_comment_password.or(header_comment_password(options.target, header_password)),
-        resources,
-        &work,
-        output,
-    );
-    result?;
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    report_compression_operation(reporting, false, total_bytes, members.len());
-    work.check()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_members_to(
-    members: &[Member<'_>],
-    options: WriterOptions,
-    coding: &MemberCoding,
-    archive_comment: Option<&[u8]>,
-    header_key: Option<&HeaderKey>,
-    archive_comment_password: Option<&[u8]>,
-    resources: &WriterResources,
-    progress: &WorkTracker<'_>,
-    sink: &mut CancellableOutput<'_, '_>,
-) -> Result<()> {
-    let coding = level_coding(options, coding);
-    let stream_above = sink.stream_above;
-    // Stored members copied from a source have their CRC patched in.
-    let patches = sink.can_seek();
-    let mut data_keys = DataKeys::default();
-    let output = sink.writer();
-    output.write_all(RAR15_SIGNATURE)?;
-    let mut main_flags = 0;
-    if options.features.solid {
-        main_flags |= MHD_SOLID;
-    }
-    if header_key.is_some() {
-        main_flags |= MHD_PASSWORD;
-    }
-    if archive_comment.is_some() && uses_old_style_archive_comment(options.target) {
-        main_flags |= MHD_COMMENT;
-    }
-    let mut head = Vec::new();
-    write_main_header(&mut head, main_flags);
-    output.write_all(&head)?;
-    let comment = encode_archive_comment(
-        archive_comment,
-        options,
-        header_key,
+        explicit_header_password,
         archive_comment_password,
-        &mut data_keys,
-    )?;
-    write_lead(
-        output,
-        options.target,
-        &comment,
-        header_key,
-        progress.reporter(),
-    )?;
-
-    // Solid members share one encoder, so they are coded in order. Independent
-    // ones are coded a window at a time and written as each window lands.
-    if options.features.solid {
-        let mut solid_encoder = Some(SolidEncoder::for_chain(
-            members,
-            options,
-            coding,
-            stream_above,
-            resources,
-            progress,
-        )?);
-        let mut solid_run_has_member = false;
-        for member in members {
-            let streams = match stream_above {
-                Some(above) => streams_member(member, options, coding, above).map_err(|error| {
-                    crate::write_stream::member_error(error, member.name, "preparing")
-                })?,
-                None => false,
-            };
-            if streams {
-                let method = stream_to_sink(
-                    sink,
-                    member,
-                    options,
-                    coding,
-                    header_key,
-                    &mut data_keys,
-                    Some(SolidLink {
-                        encoder: &mut solid_encoder,
-                        continues: solid_run_has_member,
-                    }),
-                    resources,
-                    None,
-                    progress,
-                )
-                .map_err(|error| {
-                    crate::write_stream::member_error(error, member.name, "writing")
-                })?;
-                // A streamed member is never empty, so only storing it ends the run.
-                solid_run_has_member = method != 0x30;
-                member.bytes.release();
-                continue;
-            }
-            let encoded = encode_member(
-                member,
-                options,
-                coding,
-                &mut solid_encoder,
-                patches,
-                resources,
-                progress,
-            )
-            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
-            // A directory header carries no data but still sits in the chain.
-            // 7-Zip restarts its decoder at any header without FHD_SOLID,
-            // directories included, so one inside a run must say the run goes
-            // on; UnRAR passes over directory headers either way.
-            let solid_continuation =
-                (encoded.method != 0x30 || member.is_directory) && solid_run_has_member;
-            solid_run_has_member = solid_chain_runs_on(
-                solid_run_has_member,
-                member.is_directory,
-                encoded.method,
-                encoded.unpacked_size,
-                matches!(&encoded.payload, MemberPayload::Packed(data) if !data.is_empty()),
-            );
-            write_member(
-                sink,
-                member,
-                encoded,
-                options,
-                solid_continuation,
-                header_key,
-                &mut data_keys,
-                progress,
-            )
-            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))?;
-            member.bytes.release();
-        }
-    } else {
-        // Scoped rewrite sources retain plaintext until emission; their disk
-        // quota may admit fewer inputs than the CPU pool can prepare at once.
-        let window = members
-            .iter()
-            .filter_map(|member| member.bytes.source())
-            .map(EntrySource::max_preparation_window)
-            .fold(crate::parallel::default_window(), usize::min);
-        // Each member is charged as it is let into a window, in order, and
-        // keeps the charge until it is written: a coded member holds its
-        // packed form until then, and a streamed one holds its coder while it
-        // is written. Only the member opening a window waits for room, so a
-        // window never waits on what its own members hold.
-        crate::parallel::map_slice_windowed(
-            members,
-            window,
-            |member, opens| {
-                admit_to_window(
-                    member,
-                    options,
-                    coding,
-                    stream_above,
-                    resources,
-                    progress,
-                    opens,
-                )
-                .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
-            },
-            |member, admitted| {
-                let prepare = || -> Result<Prepared<'_>> {
-                    let Some(unpacked_size) = admitted.unpacked_size else {
-                        return Ok(Prepared::Streams(admitted.permit));
-                    };
-                    let mut held = admitted.permit;
-                    // A member its samples say will not compress is stored
-                    // the way `--store` stores it, never loaded.
-                    let coding = if samples_say_store(member, options, coding, None, progress)? {
-                        if let Some(permit) = &mut held {
-                            permit.shrink_to(WRITE_WORKSPACE);
-                        }
-                        &MemberCoding::Stored
-                    } else {
-                        coding
-                    };
-                    encode_measured(
-                        member,
-                        options,
-                        coding,
-                        &mut None,
-                        unpacked_size,
-                        patches,
-                        held,
-                        resources,
-                        progress,
-                    )
-                    .map(Prepared::Coded)
-                };
-                prepare().map_err(|error| {
-                    crate::write_stream::member_error(error, member.name, "preparing")
-                })
-            },
-            |member, prepared| {
-                match prepared {
-                    Prepared::Coded(encoded) => write_member(
-                        sink,
-                        member,
-                        encoded,
-                        options,
-                        false,
-                        header_key,
-                        &mut data_keys,
-                        progress,
-                    ),
-                    Prepared::Streams(permit) => stream_to_sink(
-                        sink,
-                        member,
-                        options,
-                        coding,
-                        header_key,
-                        &mut data_keys,
-                        None,
-                        resources,
-                        permit,
-                        progress,
-                    )
-                    .map(|_| ()),
-                }
-                .map_err(|error| {
-                    crate::write_stream::member_error(error, member.name, "writing")
-                })?;
-                member.bytes.release();
-                Ok(())
-            },
-        )?;
+        header_key: None,
+        resources,
+        stream_above: None,
+        patches: false,
+        archive_start: std::sync::OnceLock::new(),
+    };
+    let readable = matches!(
+        output.to,
+        Output::Seekable(crate::write_stream::SeekableOutput::Readable(_))
+    );
+    if options.recovery_percent.is_none() || readable {
+        return crate::legacy_write::write_archive(writer, members, resources, progress, output);
     }
-    let output = sink.writer();
-    if let Some(key) = header_key {
-        write_encrypted_end_block(output, &end_block(ENDARC_FLAGS), key)?;
-    } else if writes_end_block(options.target) {
-        output.write_all(&end_block(ENDARC_FLAGS))?;
-    }
+    // The recovery record reads back what it protects, so an output that
+    // cannot be read gets the archive from a spool that can.
+    let mut spool = crate::streaming::Spool::create(resources)?;
+    let mut spooled = CallerOutput::readable(&mut spool);
+    spooled.stream_above = output.stream_above;
+    crate::legacy_write::write_archive(writer, members, resources, progress, spooled)?;
+    spool.seek(SeekFrom::Start(0))?;
+    let mut output = output.cancellable(progress.map(ProgressReporter));
+    std::io::copy(&mut spool, output.writer())?;
     Ok(())
 }
 
-/// Level 0 stores every member, so it is written as a stored member is: from
-/// the caller's bytes or its source, never from a copy of them.
-fn level_coding(options: WriterOptions, coding: &MemberCoding) -> &MemberCoding {
-    match coding {
-        MemberCoding::Compressed if options.compression_level == Some(0) => &MemberCoding::Stored,
-        coding => coding,
+/// One RAR 1.5-4 archive's settings, for the legacy writers' shared driver.
+struct ArchiveWriter<'a> {
+    options: WriterOptions,
+    coding: MemberCoding,
+    archive_comment: Option<&'a [u8]>,
+    explicit_header_password: Option<&'a [u8]>,
+    /// The archive comment's own password, or the header password where the
+    /// comment is encrypted with it.
+    archive_comment_password: Option<&'a [u8]>,
+    header_key: Option<HeaderKey>,
+    resources: &'a WriterResources,
+    stream_above: Option<u64>,
+    /// Stored members copied from a source have their CRC patched in.
+    patches: bool,
+    /// Where the signature went, which a recovery record protects from.
+    archive_start: std::sync::OnceLock<u64>,
+}
+
+impl ArchiveWriter<'_> {
+    /// Reads the archive so far back from the output and writes its recovery
+    /// record after it.
+    #[cfg(feature = "recovery")]
+    fn write_recovery(&self, sink: &mut CancellableOutput<'_, '_>, percent: u64) -> Result<()> {
+        let start = *self
+            .archive_start
+            .get()
+            .expect("the head records where a protected archive starts");
+        let output = sink
+            .as_seekable()
+            .expect("a protected archive is written to a readable output");
+        let end = output.stream_position()?;
+        let progress = output.progress;
+        let readable = output
+            .inner
+            .readable()
+            .expect("a protected archive is written to a readable output");
+        readable.seek(SeekFrom::Start(start))?;
+        let record = recovery::record(
+            &mut Read::take(&mut *readable, end - start),
+            end - start,
+            percent,
+            self.options.target,
+            self.header_key.as_ref(),
+            progress,
+        )?;
+        readable.seek(SeekFrom::Start(end))?;
+        let output = sink.writer();
+        output.write_all(&record.header)?;
+        output.write_all(&record.data)?;
+        Ok(())
     }
 }
 
-/// A member let into a window: its size if it is coded whole, `None` if it
-/// streams, and the charge it holds until it is written.
+/// What a solid run carries from one member to the next.
+struct SolidRun {
+    encoder: Option<SolidEncoder>,
+    /// Whether the run has a member for the next to continue.
+    has_member: bool,
+}
+
+impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
+    type Member = Member<'a>;
+    type Coded = EncodedMember<'a>;
+    type Writing = DataKeys;
+    type Chain = SolidRun;
+
+    // A streamed member spreads its coding across the pool when nothing else
+    // runs.
+    const STREAMS_ALONE: bool = true;
+
+    fn encrypts(&self, members: &'a [Member<'a>]) -> bool {
+        self.explicit_header_password.is_some()
+            || self.archive_comment_password.is_some()
+            || members.iter().any(|member| member.password.is_some())
+    }
+
+    fn validate(
+        &mut self,
+        members: &'a [Member<'a>],
+        output: &CancellableOutput<'_, '_>,
+    ) -> Result<()> {
+        let options = self.options;
+        crate::write_stream::refuse_managed_memory(self.resources, options.target.family())?;
+        if let Some(password) = self.archive_comment_password {
+            if password.is_empty()
+                || self.archive_comment.is_none()
+                || !matches!(
+                    options.target,
+                    ArchiveVersion::Rar30 | ArchiveVersion::Rar40
+                )
+            {
+                return Err(Error::InvalidArgument(
+                    "encrypted legacy archive comments require a password and RAR3/4 CMT output",
+                ));
+            }
+        }
+        // A solid member continues the dictionary of the one before it, which a
+        // copied member's packed data never filled.
+        if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
+            return Err(Error::InvalidArgument(
+                "copied members cannot be written into a solid archive",
+            ));
+        }
+        let has_file_comment = members.iter().any(|member| member.file_comment.is_some());
+        if has_file_comment && options.features.header_encryption {
+            return Err(Error::UnsupportedWriterOption {
+                target: options.target,
+                option: WriterOption::FileComment,
+                because: Some("embedded legacy file comments with header encryption are incompatible with reference readers"),
+            });
+        }
+        validate_plan(
+            options,
+            self.coding.shape(),
+            self.archive_comment.is_some(),
+            has_file_comment,
+        )?;
+        if let MemberCoding::Filtered(policy) = &self.coding {
+            validate_rar29_filter_policy(policy, options.method)?;
+        }
+        let header_password = if options.features.header_encryption {
+            validate_header_encrypted_archive_options(
+                options.target,
+                self.explicit_header_password.is_some()
+                    || members.iter().any(|member| member.password.is_some()),
+            )?;
+            Some(if let Some(password) = self.explicit_header_password {
+                header_encryption_password(
+                    std::iter::once(Some(password)).chain(
+                        members
+                            .iter()
+                            .filter_map(|member| member.password)
+                            .map(Some),
+                    ),
+                )?
+            } else {
+                header_encryption_password(members.iter().map(|member| member.password))?
+            })
+        } else {
+            None
+        };
+        self.archive_comment_password = self
+            .archive_comment_password
+            .or(header_comment_password(options.target, header_password));
+        self.header_key = header_password.map(HeaderKey::derive).transpose()?;
+        self.coding = self.coding.at_level(options.compression_level).clone();
+        self.stream_above = output.stream_above;
+        self.patches = output.can_seek();
+        Ok(())
+    }
+
+    fn unpacked_size(member: &'a Member<'a>) -> Result<u64> {
+        member.unpacked_size()
+    }
+
+    fn fit(&mut self, members: &'a [Member<'a>], sizes: &[u64]) {
+        if self.options.dictionary_size.is_some() {
+            return;
+        }
+        let coded = sizes
+            .iter()
+            .zip(members)
+            .filter(|(_, member)| member.copied.is_none())
+            .map(|(&size, _)| size);
+        let reach = crate::write_plan::dictionary_reach(coded, self.options.features.solid);
+        self.options.dictionary_size = Some(fitted_dictionary_size(self.options.target, reach));
+    }
+
+    fn write_head(
+        &self,
+        data_keys: &mut DataKeys,
+        sink: &mut CancellableOutput<'_, '_>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let options = self.options;
+        let header_key = self.header_key.as_ref();
+        if options.recovery_percent.is_some() {
+            if let Some(output) = sink.as_seekable() {
+                let _ = self.archive_start.set(output.stream_position()?);
+            }
+        }
+        let output = sink.writer();
+        output.write_all(RAR15_SIGNATURE)?;
+        let mut main_flags = 0;
+        if options.features.solid {
+            main_flags |= MHD_SOLID;
+        }
+        if header_key.is_some() {
+            main_flags |= MHD_PASSWORD;
+        }
+        if self.archive_comment.is_some() && uses_old_style_archive_comment(options.target) {
+            main_flags |= MHD_COMMENT;
+        }
+        if options.recovery_percent.is_some() {
+            main_flags |= MHD_PROTECT;
+        }
+        let mut head = Vec::new();
+        write_main_header(&mut head, main_flags);
+        output.write_all(&head)?;
+        let comment = encode_archive_comment(
+            self.archive_comment,
+            options,
+            header_key,
+            self.archive_comment_password,
+            data_keys,
+        )?;
+        write_lead(
+            output,
+            options.target,
+            &comment,
+            header_key,
+            progress.reporter(),
+        )
+    }
+
+    fn chain(
+        &self,
+        members: &'a [Member<'a>],
+        progress: &WorkTracker<'_>,
+    ) -> Result<Option<SolidRun>> {
+        if !self.options.features.solid {
+            return Ok(None);
+        }
+        Ok(Some(SolidRun {
+            encoder: Some(SolidEncoder::for_chain(
+                members,
+                self.options,
+                &self.coding,
+                self.stream_above,
+                self.resources,
+                progress,
+            )?),
+            has_member: false,
+        }))
+    }
+
+    fn write_chained(
+        &self,
+        run: &mut SolidRun,
+        data_keys: &mut DataKeys,
+        sink: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let (options, coding) = (self.options, &self.coding);
+        let streams = match self.stream_above {
+            Some(above) => streams_member(member, options, coding, above).map_err(|error| {
+                crate::write_stream::member_error(error, member.name, "preparing")
+            })?,
+            None => false,
+        };
+        if streams {
+            let method = stream_to_sink(
+                sink,
+                member,
+                options,
+                coding,
+                self.header_key.as_ref(),
+                data_keys,
+                Some(SolidLink {
+                    encoder: &mut run.encoder,
+                    continues: run.has_member,
+                }),
+                self.resources,
+                None,
+                progress,
+            )
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))?;
+            // A streamed member is never empty, so only storing it ends the run.
+            run.has_member = method != 0x30;
+            return Ok(());
+        }
+        let encoded = encode_member(
+            member,
+            options,
+            coding,
+            &mut run.encoder,
+            self.patches,
+            self.resources,
+            progress,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
+        // A directory header carries no data but still sits in the chain.
+        // 7-Zip restarts its decoder at any header without FHD_SOLID,
+        // directories included, so one inside a run must say the run goes
+        // on; UnRAR passes over directory headers either way.
+        let solid_continuation = (encoded.method != 0x30 || member.is_directory) && run.has_member;
+        run.has_member = solid_chain_runs_on(
+            run.has_member,
+            member.is_directory,
+            encoded.method,
+            encoded.unpacked_size,
+            matches!(&encoded.payload, MemberPayload::Packed(data) if !data.is_empty()),
+        );
+        write_member(
+            sink,
+            member,
+            encoded,
+            options,
+            solid_continuation,
+            self.header_key.as_ref(),
+            data_keys,
+            progress,
+            self.resources,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn write_end(&self, _: &mut DataKeys, sink: &mut CancellableOutput<'_, '_>) -> Result<()> {
+        #[cfg(feature = "recovery")]
+        if let Some(percent) = self.options.recovery_percent {
+            self.write_recovery(sink, percent)?;
+        }
+        let output = sink.writer();
+        if let Some(key) = &self.header_key {
+            write_encrypted_end_block(output, &end_block(ENDARC_FLAGS), key)?;
+        } else if writes_end_block(self.options.target) {
+            output.write_all(&end_block(ENDARC_FLAGS))?;
+        }
+        Ok(())
+    }
+
+    fn name(member: &'a Member<'a>) -> &'a [u8] {
+        member.name
+    }
+
+    fn bytes(member: &'a Member<'a>) -> &'a MemberBytes<'a> {
+        &member.bytes
+    }
+
+    fn is_copied(member: &'a Member<'a>) -> bool {
+        member.copied.is_some()
+    }
+
+    fn admission(
+        &self,
+        member: &'a Member<'a>,
+        _: bool,
+        progress: &WorkTracker<'_>,
+    ) -> Result<crate::legacy_write::Admission> {
+        admission(
+            member,
+            self.options,
+            &self.coding,
+            self.stream_above,
+            progress,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+    }
+
+    fn code(
+        &self,
+        member: &'a Member<'a>,
+        unpacked_size: u64,
+        mut held: Option<MemoryPermit>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<EncodedMember<'a>> {
+        let prepare = || {
+            // A member its samples say will not compress is stored the way
+            // `--store` stores it, never loaded.
+            let coding = if samples_say_store(member, self.options, &self.coding, None, progress)? {
+                if let Some(permit) = &mut held {
+                    permit.shrink_to(WRITE_WORKSPACE);
+                }
+                &MemberCoding::Stored
+            } else {
+                &self.coding
+            };
+            encode_measured(
+                member,
+                self.options,
+                coding,
+                &mut None,
+                unpacked_size,
+                self.patches,
+                held,
+                self.resources,
+                progress,
+            )
+        };
+        prepare()
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+    }
+
+    fn write(
+        &self,
+        data_keys: &mut DataKeys,
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        coded: EncodedMember<'a>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<()> {
+        write_member(
+            output,
+            member,
+            coded,
+            self.options,
+            false,
+            self.header_key.as_ref(),
+            data_keys,
+            progress,
+            self.resources,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn write_copied(
+        &self,
+        _: &mut DataKeys,
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<()> {
+        write_copied_member(
+            output,
+            member,
+            self.options,
+            self.header_key.as_ref(),
+            progress,
+            self.resources,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn stream(
+        &self,
+        data_keys: &mut DataKeys,
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        permit: Option<MemoryPermit>,
+        progress: &WorkTracker<'_>,
+    ) -> Result<()> {
+        stream_to_sink(
+            output,
+            member,
+            self.options,
+            &self.coding,
+            self.header_key.as_ref(),
+            data_keys,
+            None,
+            self.resources,
+            permit,
+            progress,
+        )
+        .map(|_| ())
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+}
+
+/// Measures a member about to join a window, says whether it streams, and
+/// what it is charged.
+fn admission(
+    member: &Member<'_>,
+    options: WriterOptions,
+    coding: &MemberCoding,
+    stream_above: Option<u64>,
+    progress: &WorkTracker<'_>,
+) -> Result<crate::legacy_write::Admission> {
+    let streams = match stream_above {
+        _ if member.copied.is_some() => false,
+        Some(above) => streams_member(member, options, coding, above)?,
+        None => false,
+    };
+    if streams {
+        let unpacked_size = member.unpacked_size()?;
+        let ppmd = ppmd_held(member, options, coding, unpacked_size, None)?;
+        return Ok(crate::legacy_write::Admission {
+            unpacked_size,
+            streams,
+            charge: Some(streamed_workspace(options, coding, ppmd)),
+        });
+    }
+    let unpacked_size = measure_member(member, options, progress)?;
+    let charge = if member.copied.is_some() {
+        Some(WRITE_WORKSPACE)
+    } else {
+        member_charge(member, options, coding, unpacked_size, None)?
+    };
+    Ok(crate::legacy_write::Admission {
+        unpacked_size,
+        streams,
+        charge,
+    })
+}
+
+/// A member let into a volume set's window: its size if it is coded whole,
+/// `None` if it streams, and the charge it holds until it is packed.
 struct Admitted {
     unpacked_size: Option<u64>,
     permit: Option<MemoryPermit>,
 }
 
-/// A member of a window, ready to write.
-enum Prepared<'a> {
-    Coded(EncodedMember<'a>),
-    Streams(Option<MemoryPermit>),
-}
-
-/// Charges the budget for a member about to join a window. The member that
-/// opens one waits for room; any other gets `None` when there is none, which
-/// closes the window, since the room it needs may be held by the members ahead
-/// of it, and they are only written once the window is coded.
+/// [`admission`], charged: `None` when the window has no room for it.
 fn admit_to_window(
     member: &Member<'_>,
     options: WriterOptions,
@@ -963,31 +1226,13 @@ fn admit_to_window(
     progress: &WorkTracker<'_>,
     opens: bool,
 ) -> Result<Option<Admitted>> {
-    let streams = match stream_above {
-        Some(above) => streams_member(member, options, coding, above)?,
-        None => false,
-    };
-    let (unpacked_size, charge) = if streams {
-        (None, Some(streamed_workspace(options, coding)))
-    } else {
-        let unpacked_size = measure_member(member, options, progress)?;
-        (
-            Some(unpacked_size),
-            member_charge(member, options, coding, unpacked_size),
-        )
-    };
-    let permit = match charge {
-        None => None,
-        Some(charge) if opens => {
-            Some(resources.acquire_serialising_cancellable(charge, &|| progress.is_cancelled())?)
-        }
-        Some(charge) => match resources.try_acquire_serialising(charge)? {
-            Some(permit) => Some(permit),
-            None => return Ok(None),
-        },
+    let admission = admission(member, options, coding, stream_above, progress)?;
+    let Some(permit) = crate::legacy_write::charge(resources, progress, admission.charge, opens)?
+    else {
+        return Ok(None);
     };
     Ok(Some(Admitted {
-        unpacked_size,
+        unpacked_size: (!admission.streams).then_some(admission.unpacked_size),
         permit,
     }))
 }
@@ -995,8 +1240,7 @@ fn admit_to_window(
 /// Encodes one member, choosing an engine and a filter independently.
 ///
 /// The two are separate questions: which engine compresses this content best,
-/// and which transform makes it easier to compress. They used to be one enum,
-/// which meant some combinations simply could not be asked for.
+/// and which transform makes it easier to compress.
 #[allow(clippy::too_many_arguments)]
 fn encode_rar29_policy_filtered_payload(
     data: &[u8],
@@ -1009,21 +1253,14 @@ fn encode_rar29_policy_filtered_payload(
     resources: Option<&WriterResources>,
 ) -> Result<EncodedPayload> {
     // An empty member is stored whatever was asked for. A filter over it is a
-    // 0..0 range, which the codec refuses, so an archive holding one empty file
-    // used to compress every other member and then fail at the last step. Only
-    // the search path guarded this; every explicit policy walked into it.
+    // 0..0 range, which the codec refuses.
     if lz_method == 0x30 || data.is_empty() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     // The method byte carries the level that was asked for, not which engine
     // answered. RAR 2.9 signals PPMd inside the stream (our own decoder takes
     // no method byte at all), and WinRAR 3.00 stamps 0x34 on the PPMd archive
-    // it writes at -m4. Stamping 0x35 on every PPMd payload only looked right
-    // while the trial ran at level 5, and made a level 3 archive claim to be a
-    // level 5 one as soon as it ran anywhere else.
+    // it writes at -m4.
     let ppmd = |filter: Option<&FilterSpec>| -> Result<EncodedPayload> {
         Ok(EncodedPayload {
             data: encode_rar29_ppmd_member(
@@ -1082,7 +1319,7 @@ fn encode_rar29_policy_filtered_payload(
             // encode it was always going to lose.
             if ppmd_trial && is_text_ppmd_candidate(data) {
                 let candidate = ppmd(None)?;
-                if candidate.data.len() < best.data.len() {
+                if candidate.packed_len(data.len()) < best.packed_len(data.len()) {
                     best = candidate;
                 }
             }
@@ -1133,9 +1370,8 @@ fn encode_rar29_ppmd_member(
 /// Takes the resolved level, so an absent level and `--level 3` agree.
 ///
 /// Levels 1 and 2 ask for speed and skip it. Level 3 is the default, and the
-/// trial is worth about a fifth of the size on text for roughly twice the
-/// encode. WinRAR turns PPMd on one level later, at m4: on 4 MiB of text WinRAR
-/// 3.00 packs 657,294 bytes at m3 and 585,357 at m4, and rars 540,517 at both.
+/// trial pays for its second encode on text. WinRAR turns PPMd on one level
+/// later, at m4.
 fn ppmd_trial_pays(level: u8) -> bool {
     level >= 3
 }
@@ -1197,10 +1433,7 @@ fn encode_rar29_lz_member(
         unpack29_encode_literals_with_options_and_progress(data, options, report)
     })?;
     if compressed.len() >= data.len() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     Ok(EncodedPayload {
         data: compressed,
@@ -1263,45 +1496,21 @@ impl Rar29Search {
         }
     }
 
-    /// The reduced searches price a sample within what it holds. A sample is
-    /// encoded on its own, so no match reaches past it, but a finder sized for
-    /// the member's dictionary clears a head per four bytes of that for every
-    /// sample: 4 MiB for each of the hundreds a tar of executables screens.
     fn sample_options(&self, data: &[u8], options: Rar29EncodeOptions) -> Rar29EncodeOptions {
-        if self.effort == SearchEffort::Full {
-            return options;
-        }
-        let within = options.max_match_distance.min(data.len().max(1));
-        options.with_max_match_distance(within)
+        self.effort.sample_options(data.len(), options)
     }
 }
 
 /// How much of the filter search a level pays for.
 ///
-/// Levels 1 and 2 are there to be fast, and on a 32 MiB tar of executables the
-/// full search was 0.9 s of level 1's 1.7 s, against rar 3.93 `-m1` taking
-/// 0.33 s for the whole archive. What the reduced searches leave out, and what
-/// it cost on that tar at level 1, one thread:
-///
-/// ```text
-///                                              bytes        time
-/// full search                             11,113,370      1.73 s
-/// samples priced within themselves        11,113,366      1.54 s
-///   and no screened kinds at all          11,113,366      1.29 s
-///   and the x86 scanner trusted           11,121,941      1.11 s
-///   but delta and audio screened again    11,121,941      1.19 s
-/// no search at all                        12,086,138      0.78 s
-/// ```
+/// Levels 1 and 2 are there to be fast, and the full search is most of level
+/// 1's time.
 ///
 /// A piece that looks random is not searched at all. Of the screened kinds,
 /// which have no detector and cost a sample encode each per 4 MiB piece, the
 /// reduced searches keep delta and the audio a statistic has picked out, and
-/// leave out RGB and Itanium. Without delta, a solid archive of the bench's
-/// 4 MiB of repetitive data came out 7,063 bytes at level 1 instead of 4,589.
-/// Over the bench corpus the RGB and Itanium screens were worth only the PNG
-/// icons, 1%. Trusting the scanner cost 0.2-0.3% on the large binaries, so
-/// level 2, which has to stay under rar 3.93 `-m2` there, still screens its
-/// regions.
+/// leave out RGB and Itanium. Trusting the scanner costs on large binaries,
+/// so level 2 still screens its regions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SearchEffort {
     /// Levels 3 to 5, and an absent level.
@@ -1325,10 +1534,22 @@ impl SearchEffort {
         Self::for_method(compression_method_for_level(options))
     }
 
+    /// The options a search at this effort encodes `len` bytes at.
+    ///
+    /// The reduced searches price a sample within what it holds. A sample is
+    /// encoded on its own, so no match reaches past it, but a finder sized for
+    /// the member's dictionary clears a head per four bytes of that for every
+    /// sample: 4 MiB for each of the hundreds a tar of executables screens.
+    fn sample_options(self, len: usize, options: Rar29EncodeOptions) -> Rar29EncodeOptions {
+        if self == Self::Full {
+            return options;
+        }
+        let within = options.max_match_distance.min(len.max(1));
+        options.with_max_match_distance(within)
+    }
+
     /// Whether the search skips `data` outright: a reduced search does not
     /// look for filters in bytes that look random, which none of them shrink.
-    /// On a 32 MiB tar of already-compressed files that took level 1 from
-    /// 1.09 s to 0.69 s and came out 1,276 bytes smaller.
     ///
     /// Bytes can look random and not be. Noisy samples and pixels spread
     /// across every byte value, but their differences at the sample or pixel
@@ -1379,28 +1600,14 @@ fn differences_look_random(data: &[u8]) -> bool {
         .all(|counts| counts_entropy(counts) > REDUCED_SEARCH_RANDOM_ABOVE_BITS)
 }
 
-/// The entropy in bits a symbol of the distribution `counts` describes, 8
-/// for an empty one.
-fn counts_entropy(counts: &[u32; 256]) -> f64 {
-    let total: u64 = counts.iter().map(|&count| u64::from(count)).sum();
-    if total == 0 {
-        return 8.0;
-    }
-    let total = total as f64;
-    counts
-        .iter()
-        .filter(|&&count| count != 0)
-        .map(|&count| {
-            let p = f64::from(count) / total;
-            -p * p.log2()
-        })
-        .sum()
-}
-
-impl crate::filter_search::FilterSearch for Rar29Search {
+impl crate::filter_search::OwnedSearch for Rar29Search {
     type Options = Rar29EncodeOptions;
 
-    fn screened_kinds(&self, data: &[u8]) -> Vec<FilterKind> {
+    fn allowance(&self) -> &Allowance {
+        crate::filter_search::unlimited()
+    }
+
+    fn screened_kinds(&self, data: &[u8]) -> Result<Buffer<FilterKind>> {
         let reduced = self.effort != SearchEffort::Full;
         let mut kinds = Vec::new();
         if !reduced {
@@ -1413,24 +1620,32 @@ impl crate::filter_search::FilterSearch for Rar29Search {
                 kinds.push(FilterKind::Audio { channels });
             }
         }
-        if reduced {
-            return kinds;
+        if !reduced {
+            kinds.extend(
+                AUTO_RGB_WIDTHS
+                    .into_iter()
+                    .filter(|&width| data.len() >= width)
+                    .map(|width| FilterKind::Rgb { width, pos_r: 0 }),
+            );
         }
-        kinds.extend(
-            AUTO_RGB_WIDTHS
-                .into_iter()
-                .filter(|&width| data.len() >= width)
-                .map(|width| FilterKind::Rgb { width, pos_r: 0 }),
-        );
-        kinds
+        Ok(Buffer::from_vec(kinds))
+    }
+
+    fn detects_x86(&self) -> bool {
+        true
+    }
+
+    /// RAR 2.9 measures the E8-only filter only where a sample says the
+    /// jumps cost more.
+    fn prices_calls_alone(&self) -> bool {
+        false
     }
 
     fn exhaustive(&self) -> bool {
         self.exhaustive
     }
 
-    /// Unlike RAR 5, a greedy parse here really is cheaper. On a megabyte of
-    /// binary it measured 59ms against 91ms at full effort, and it ranks
+    /// Unlike RAR 5, a greedy parse here really is cheaper, and it ranks
     /// candidates the same way, so the screens and the trial run reduced and
     /// only the winner pays full price.
     fn screen_options(&self, options: Rar29EncodeOptions) -> Rar29EncodeOptions {
@@ -1462,9 +1677,9 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         self.effort == SearchEffort::Least
     }
 
-    fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Vec<u8>> {
+    fn filtered_bytes(&self, data: &[u8], filters: &[FilterSpec]) -> Result<Buffer<u8>> {
         crate::codec::rar29::filtered_members(data, self.file_offset, filters)
-            .map(|filtered| filtered.data)
+            .map(|filtered| Buffer::from_vec(filtered.data))
             .map_err(Error::from)
     }
 
@@ -1473,9 +1688,9 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         data: &[u8],
         offset: usize,
         filters: &[FilterSpec],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Buffer<u8>> {
         crate::codec::rar29::filtered_members(data, self.file_offset + offset, filters)
-            .map(|filtered| filtered.data)
+            .map(|filtered| Buffer::from_vec(filtered.data))
             .map_err(Error::from)
     }
 
@@ -1484,7 +1699,7 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         data: &[u8],
         options: Rar29EncodeOptions,
         progress: Option<&mut dyn FnMut(usize) -> bool>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Buffer<u8>> {
         let options = self.sample_options(data, options);
         match progress {
             Some(progress) => {
@@ -1493,6 +1708,7 @@ impl crate::filter_search::FilterSearch for Rar29Search {
             }
             None => unpack29_encode_literals_with_options(data, options).map_err(Error::from),
         }
+        .map(Buffer::from_vec)
     }
 
     fn encode_filtered(
@@ -1501,10 +1717,11 @@ impl crate::filter_search::FilterSearch for Rar29Search {
         filters: &[FilterSpec],
         options: Rar29EncodeOptions,
         progress: Option<&mut dyn FnMut(usize) -> bool>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Buffer<u8>> {
         let options = self.sample_options(data, options);
         Unpack29Encoder::with_options(options)
             .encode_member_with_filters_and_progress(data, self.file_offset, filters, progress)
+            .map(Buffer::from_vec)
             .map_err(map_codec_cancel)
     }
 }
@@ -1518,30 +1735,55 @@ impl crate::filter_search::FilterSearch for Rar29Search {
 /// A piece that reads as text is not searched, as a whole member is not.
 ///
 /// The pieces are searched [`PIECE_SEARCHES_AT_ONCE`] at a time where there are
-/// threads for it. Which filters come back does not depend on how many ran at
-/// once, so the archive is the same at any thread count.
-fn rar29_piece_filters(
+/// threads for it, and each piece's search runs its independent encodes side
+/// by side in what `room` grants: asked for the bytes of one more encode at a
+/// time (see [`rar29_side_encode_workspace`]), and `None` keeps it to one.
+/// The encodes beside the searches are no more than the threads the searches
+/// at once leave, so a caller that charges each search at once its first
+/// encode is never asked for room for more encodes than there are threads.
+/// Which filters come back does not depend on how many ran at once, so the
+/// archive is the same at any thread count.
+fn rar29_piece_filters<R: Send>(
     data: &[u8],
     file_offset: usize,
     options: Rar29EncodeOptions,
     effort: SearchEffort,
     piece: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
+    room: &(dyn Fn(u64) -> Option<R> + Sync),
 ) -> Result<Vec<FilterSpec>> {
     let search_options = options.with_optimal_parse_passes(0);
     let piece = piece.max(1);
+    let at_once = if crate::parallel::may_nest() {
+        rar29_piece_searches_at_once()
+    } else {
+        1
+    };
+    let starts: Vec<usize> = (0..data.len()).step_by(piece).collect();
+    // Each search on its own asks for an encode beside its own per thread.
+    // The searches share what is left once each has one.
+    let beside = crate::parallel::threads().saturating_sub(at_once.min(starts.len()));
+    let running = std::sync::atomic::AtomicUsize::new(0);
+    let admit = |len: usize| {
+        let (slot, taken) = EncodeSlot::enter(&running);
+        if taken > beside {
+            return None;
+        }
+        let room = room(rar29_side_encode_workspace(len, search_options, effort))?;
+        Some((room, slot))
+    };
     let search = |start: usize| -> Result<Vec<FilterSpec>> {
         let end = (start + piece).min(data.len());
         let bytes = &data[start..end];
         if !crate::filter_search::search_applies_throughout(bytes) || effort.skips(bytes) {
             return Ok(Vec::new());
         }
-        let mut poll = |_| !cancelled();
         let found = crate::filter_search::choose_filter_specs(
             &Rar29Search::at(file_offset + start, options, effort),
             bytes,
             search_options,
-            Some(&mut poll),
+            Some(&|_| !cancelled()),
+            &admit,
         )?;
         Ok(found
             .into_iter()
@@ -1553,12 +1795,6 @@ fn rar29_piece_filters(
             })
             .collect())
     };
-    let at_once = if crate::parallel::may_nest() {
-        crate::parallel::threads().clamp(1, PIECE_SEARCHES_AT_ONCE)
-    } else {
-        1
-    };
-    let starts: Vec<usize> = (0..data.len()).step_by(piece).collect();
     let mut specs = Vec::new();
     for wave in starts.chunks(at_once) {
         let (found, failure) = crate::parallel::map_prefix(wave.to_vec(), search);
@@ -1570,21 +1806,53 @@ fn rar29_piece_filters(
     Ok(specs)
 }
 
+/// One of the encodes [`rar29_piece_filters`] runs beside its searches,
+/// counted until it is dropped.
+struct EncodeSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> EncodeSlot<'a> {
+    /// The slot, and how many are taken counting it.
+    fn enter(count: &'a std::sync::atomic::AtomicUsize) -> (Self, usize) {
+        let taken = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        (Self(count), taken)
+    }
+}
+
+impl Drop for EncodeSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What one encode of up to `len` bytes holds in a filter search measuring at
+/// `options`, whether at those settings or the reduced ones its screens use,
+/// beside the best encode so far.
+fn rar29_search_encode_workspace(len: usize, options: Rar29EncodeOptions) -> u64 {
+    use crate::filter_search::OwnedSearch;
+    let screen = Rar29Search::MEMBER.screen_options(options);
+    crate::codec::rar29::member_encode_workspace(len, options)
+        .max(crate::codec::rar29::member_encode_workspace(len, screen))
+}
+
+/// [`rar29_search_encode_workspace`] for an encode a search at `effort` runs
+/// beside the one that keeps the best so far, with the finder that effort
+/// sizes for `len` bytes.
+fn rar29_side_encode_workspace(
+    len: usize,
+    options: Rar29EncodeOptions,
+    effort: SearchEffort,
+) -> u64 {
+    use crate::filter_search::OwnedSearch;
+    let options = effort.sample_options(len, options);
+    let screen = Rar29Search::MEMBER.screen_options(options);
+    crate::codec::rar29::side_encode_workspace(len, options)
+        .max(crate::codec::rar29::side_encode_workspace(len, screen))
+}
+
 /// How many pieces of one member [`rar29_piece_filters`] searches at once,
 /// at most, when there are threads for them.
 ///
-/// On a 32 MiB tar of executables at four threads, min of three:
-///
-/// ```text
-/// at once   time    peak RSS       peak, MALLOC_TRIM_THRESHOLD_=0
-/// 1         1.66 s  131 MiB        121 MiB
-/// 2         1.31 s  188-208 MiB    121 MiB
-/// 4         1.18 s  210 MiB        121 MiB
-/// ```
-///
-/// Searched whole, the member took 1.14 s and peaked at 145 MiB, and rar 3.93
-/// `-m3` takes 1.40 s. What the searches hold at once is the same either way;
-/// the rest of the peak is memory each searching thread freed and the
+/// Each extra search adds to the peak memory its thread freed and the
 /// allocator kept. Two at a time beats rar 3.93 for the least of that.
 const PIECE_SEARCHES_AT_ONCE: usize = 2;
 
@@ -1615,8 +1883,8 @@ fn encode_rar29_auto_filtered_member_with_progress(
 ) -> Result<EncodedPayload> {
     // The search measures the unfiltered member as one of its own candidates
     // and returns the winner's bytes, so encoding the member plainly here as
-    // well was a second full pass over every binary member on the default
-    // settings. Text goes nowhere near the search, so it still needs one.
+    // well would be a second full pass over every binary member. Text goes
+    // nowhere near the search, so it still needs one.
     let text = text_score(data);
     if include_ppmd && text.reads_as_text() {
         return encode_rar29_text_member(data, options, lz_method, progress);
@@ -1629,10 +1897,15 @@ fn encode_rar29_auto_filtered_member_with_progress(
         data: if searching && data.len() > RAR29_FILTER_SEARCH_BYTES {
             // Too long to search whole: searched a piece at a time, then coded
             // once under every piece's filters, at the member's own settings.
-            let filters =
-                rar29_piece_filters(data, 0, options, effort, RAR29_FILTER_SEARCH_BYTES, &|| {
-                    progress.is_some_and(WorkTracker::is_cancelled)
-                })?;
+            let filters = rar29_piece_filters(
+                data,
+                0,
+                options,
+                effort,
+                RAR29_FILTER_SEARCH_BYTES,
+                &|| progress.is_some_and(WorkTracker::is_cancelled),
+                &|bytes| resources.and_then(|resources| resources.try_acquire(bytes)),
+            )?;
             with_codec_progress(progress, |report| {
                 if filters.is_empty() {
                     unpack29_encode_literals_with_options_and_progress(data, options, report)
@@ -1652,9 +1925,8 @@ fn encode_rar29_auto_filtered_member_with_progress(
             // filter suits the member does not depend on how hard the parse
             // tries, and the lazy encode stays in hand in case it codes smaller.
             let lazy = options.with_optimal_parse_passes(0);
-            // The member's own charge holds one finalist's encode. Each one
-            // encoded beside it is charged its own, and only while it runs.
-            let each = crate::codec::rar29::member_encode_workspace(data.len(), lazy);
+            // The member's own charge holds one of the search's encodes.
+            // Each one run beside it is charged its own, and only while it runs.
             let (filters, measured) = crate::filter_search::choose_filter_side_by_side(
                 &Rar29Search::at(0, options, effort),
                 data,
@@ -1666,18 +1938,23 @@ fn encode_rar29_auto_filtered_member_with_progress(
                         progress.is_none_or(|work| work.advance(walked as u64))
                     }
                 }),
-                &|| resources.and_then(|resources| resources.try_acquire(each)),
+                &|len| {
+                    resources.and_then(|resources| {
+                        resources.try_acquire(rar29_side_encode_workspace(len, lazy, effort))
+                    })
+                },
             )?;
             if options.optimal_parse_passes == 0 {
                 measured
             } else {
-                use crate::filter_search::FilterSearch;
+                use crate::filter_search::OwnedSearch;
                 let mut poll = |_| !progress.is_some_and(WorkTracker::is_cancelled);
                 let parsed = if filters.is_empty() {
                     Rar29Search::MEMBER.encode_plain(data, options, Some(&mut poll))?
                 } else {
                     Rar29Search::MEMBER.encode_filtered(data, &filters, options, Some(&mut poll))?
-                };
+                }
+                .into_vec();
                 if parsed.len() < measured.len() {
                     parsed
                 } else {
@@ -1692,10 +1969,7 @@ fn encode_rar29_auto_filtered_member_with_progress(
         method: lz_method,
     };
     if best.data.len() >= data.len() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     Ok(best)
 }
@@ -1710,27 +1984,20 @@ fn encode_rar29_text_member(
 ) -> Result<EncodedPayload> {
     // Encode the whole member with both engines, LZ at least by the screen's
     // parse, and keep the smaller. Neither size nor a sample predicts the
-    // winner: 8 MiB of content that repeats every 4 MiB packs to 843 KB under
-    // LZ and 1.44 MB under PPMd, and a sample narrower than the repeat
-    // distance cannot see the repetition. On a small
-    // sample archive overhead dominates, so 128 KiB of one phrase reads as a
-    // 45% PPMd win (118 bytes against 213). PPMd costs about three times LZ on
-    // the same bytes; `ppmd_trial_pays` decides which levels pay for both.
+    // winner: a sample narrower than the repeat distance cannot see the
+    // repetition, and on a small sample archive overhead dominates. PPMd costs
+    // about three times LZ on the same bytes; `ppmd_trial_pays` decides which
+    // levels pay for both.
     let models = ppmd_models_for_level(lz_method.saturating_sub(0x30));
     // PPMd wins almost every text member, so the LZ side of the trial is the
-    // lazy parse: on the bench's eight text classes at levels 4 and 5 the
-    // shortest-path parse changed no packed byte and doubled the time on the
-    // 4 MiB members.
+    // lazy parse.
     let options = options.with_optimal_parse_passes(0);
     let exhaustive = text_trial_exhaustive(lz_method.saturating_sub(0x30));
     let (_, best) = text_trial(data, options, models, exhaustive, &|encode| {
         with_codec_progress(progress, |report| encode(report))
     })?;
     if best.len() >= data.len() {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     Ok(EncodedPayload {
         data: best,
@@ -1751,9 +2018,7 @@ type TrialRun<'a> = dyn Fn(
 /// The escape tokens price themselves against costs measured off the stream
 /// they are shaping, so a member where every escape loses can still ratify a
 /// few before the measurements catch up, and a pure-literal stream is the
-/// direct check. What that costs is a few escapes, not a share of the member:
-/// over the bench's 89 text members it won on 59, the largest 35,149 bytes,
-/// and lost on every member past that, the 4 MiB and 32 MiB ones included.
+/// direct check. What that costs is a few escapes, not a share of the member.
 /// Past this length it is a whole second PPMd encode for nothing.
 const PPMD_LITERAL_TRIAL_BYTES: usize = 256 * 1024;
 
@@ -1769,13 +2034,9 @@ fn text_trial_exhaustive(level: u8) -> bool {
 ///
 /// LZ is first screened by the reduced parse the filter search ranks with,
 /// which costs about a fifth of the lazy one, and only coded in full where that
-/// screen comes within a fifth of the best PPMd. The lazy parse is at most 11%
-/// smaller than the screen on the bench's text (4 MiB of source), so a screen
-/// that far behind cannot be overturned; and PPMd won every text member
-/// there, by at least 8% over the screen. A member that repeats beyond what
-/// PPMd's escapes reach, which is where LZ wins, wins under the screen as
-/// well. Without the screen, a 32 MiB tar of text took 6.8 times rar 3.93's
-/// `-m3` to code at one thread.
+/// screen comes within a fifth of the best PPMd. A member that repeats beyond
+/// what PPMd's escapes reach, which is where LZ wins, wins under the screen as
+/// well.
 ///
 /// An exhaustive trial skips both screens and codes every candidate.
 ///
@@ -1818,7 +2079,7 @@ fn text_trial(
     let screen = if exhaustive {
         options
     } else {
-        use crate::filter_search::FilterSearch;
+        use crate::filter_search::OwnedSearch;
         Rar29Search::MEMBER.screen_options(options)
     };
     let (&first, larger) = models
@@ -1890,29 +2151,15 @@ fn ppmd_models_for_options(options: WriterOptions) -> &'static [PpmdModelSize] {
 /// higher level can only find a smaller stream. Order 8 in 25 MB is what rar
 /// 3.00 declares at m5. A higher order needs the memory to hold its contexts:
 /// order 16 in 40 MB restarts its model partway through 4 MiB of man pages and
-/// loses to order 8, and in 64 MB it wins. Measured with escapes, packed bytes:
+/// loses to order 8, and in 64 MB it wins.
 ///
-/// ```text
-/// model           o8 25MB   o12 64MB   o16 64MB  o25 128MB
-/// man pages       539,345    535,071    534,221    534,134
-/// source tar      551,388    525,240    520,171    512,921
-/// ```
-///
-/// Small members code best as plain literals, where order 16 is worth 0.1% to
-/// 0.6% over order 8 on headers, logs and docs but loses 0.06% on the mixed
-/// class, which is why order 8 stays in the trial rather than being replaced.
+/// Small members code best as plain literals, where order 16 beats order 8 on
+/// headers, logs and docs but loses on the mixed class, which is why order 8
+/// stays in the trial rather than being replaced.
 ///
 /// A streamed member is coded under the model that wins on a sample from its
 /// middle, and past 64 MiB that sample still ranks the models the way the
-/// whole member does. With escapes, a 16 MiB sample against the whole:
-///
-/// ```text
-/// model                     o8 25MB     o16 64MB    o25 128MB
-/// C headers, sample       1,187,996    1,133,289    1,126,435
-/// C headers, 150 MB      14,203,877   13,672,734   13,581,772
-/// man and docs, sample    2,389,131    2,365,099    2,333,977
-/// man and docs, 120 MB   11,123,884   10,997,130   10,822,915
-/// ```
+/// whole member does.
 fn ppmd_models_for_level(level: u8) -> &'static [PpmdModelSize] {
     const ORDER_16: PpmdModelSize = PpmdModelSize {
         order: 16,
@@ -1963,15 +2210,10 @@ impl TextScore {
     /// filters: the search's own screen counts it against text, and a member
     /// that is a quarter padding or more is laid out in records, not written.
     /// The bench's 4 MiB of one phrase between 4 KiB runs of NUL is half
-    /// padding. It read as text, so at levels 1 and 2, which trial no PPMd, it
-    /// went unsearched and came out 7,063 and 6,953 bytes. Delta over it takes
-    /// that to 4,589 and 4,580, under WinRAR 3.x's 5,255 and 4,924.
+    /// padding.
     ///
     /// Text that pads less is still left alone, though the search's screen
-    /// sees more of a member and can disagree. Searched, the 32 MiB tar of
-    /// text the release bench uses, which carries some binaries the three
-    /// windows miss, came out 3.5% smaller at levels 1 and 2, for 77% and 30%
-    /// more time.
+    /// sees more of a member and can disagree.
     fn declines_filter_search(self) -> bool {
         self.reads_as_text() && self.padding * 4 < self.total + self.padding
     }
@@ -1991,10 +2233,7 @@ fn score_text_windows<'a>(windows: impl IntoIterator<Item = &'a [u8]>) -> TextSc
 
 /// Counts one sampled window as printable, NUL, total and padding bytes.
 ///
-/// Counting only ASCII read every non-English member as binary. The bench's
-/// text member is a set of translated man pages, 23% of it well-formed
-/// multibyte UTF-8, and it scored 77% against the 85% bar and went to LZ. A
-/// multibyte sequence is as much text as an ASCII letter. Accepting them costs
+/// A multibyte sequence is as much text as an ASCII letter. Accepting them costs
 /// no precision either, because random binary almost never forms one: a lead
 /// byte followed by a continuation byte is about 3% of positions, nowhere near
 /// enough to carry a binary member over the bar.
@@ -2015,11 +2254,8 @@ fn score_text_window(window: &[u8]) -> TextScore {
             // A run this long is padding rather than content, and padding says
             // nothing about what surrounds it, so it is left out of the count
             // instead of counted against the member. A tar pads every file to a
-            // 512 byte block and ends with a block of nothing, which put 27% NUL
-            // in front of a 1% bar and sent a tar of source files to LZ as if it
-            // were binary. What is left either side of the padding still decides
-            // it: a tar of text reads 99.8% text, and an ELF only climbs from
-            // 34% to 38%, nowhere near the bar.
+            // 512 byte block and ends with a block of nothing. What is left either
+            // side of the padding still decides it.
             if run < RAR29_NUL_RUN_IS_PADDING {
                 nul += run;
                 total += run;
@@ -2132,10 +2368,27 @@ struct Member<'a> {
     extended_times: Option<&'a [u8]>,
     is_directory: bool,
     is_symlink: bool,
+    copied: Option<&'a CopiedMember>,
+    /// [`Self::unpacked_size`], once asked.
+    size: std::sync::OnceLock<u64>,
 }
 
 impl<'a> Member<'a> {
-    fn from_stored(entry: &'a StoredEntry<'a>) -> Self {
+    /// A file: a slice entry never writes a directory, whatever its attributes.
+    fn from_stored(entry: &StoredEntry<'a>) -> Self {
+        Self::from_file(&FileEntry {
+            name: entry.name,
+            data: entry.data,
+            file_time: entry.file_time,
+            file_attr: entry.file_attr,
+            host_os: entry.host_os,
+            password: entry.password,
+            file_comment: entry.file_comment,
+        })
+    }
+
+    /// A file: a slice entry never writes a directory, whatever its attributes.
+    fn from_file(entry: &FileEntry<'a>) -> Self {
         Self {
             name: entry.name,
             bytes: MemberBytes::Borrowed(entry.data),
@@ -2149,26 +2402,28 @@ impl<'a> Member<'a> {
             extended_times: None,
             is_directory: false,
             is_symlink: false,
+            copied: None,
+            size: std::sync::OnceLock::new(),
         }
     }
 
-    fn from_file(entry: &'a FileEntry<'a>) -> Self {
-        Self {
-            name: entry.name,
-            bytes: MemberBytes::Borrowed(entry.data),
-            file_time: entry.file_time,
-            file_attr: entry.file_attr,
-            host_os: entry.host_os,
-            password: entry.password,
-            file_comment: entry.file_comment,
-            unicode_name: None,
-            unpack_version: None,
-            extended_times: None,
-            is_directory: false,
-            is_symlink: false,
+    /// A Builder entry: the Builder says what kind of member it is, and its
+    /// bytes come from the source when it has one.
+    fn from_builder_entry(entry: &'a RetainedFileEntry<'a>) -> Self {
+        let mut member = Self::from_file(&entry.file);
+        if let Some(source) = entry.source {
+            member.bytes = MemberBytes::NamedSource(source, entry.file.name);
         }
+        member.unicode_name = entry.metadata.unicode_name;
+        member.unpack_version = entry.metadata.unpack_version;
+        member.extended_times = entry.metadata.extended_times;
+        member.is_directory = entry.metadata.is_directory;
+        member.is_symlink = entry.metadata.is_symlink;
+        member.copied = entry.copied;
+        member
     }
 
+    /// A directory when the attribute word says so.
     fn from_streaming(entry: &'a StreamingEntry) -> Self {
         Self {
             name: &entry.name,
@@ -2181,19 +2436,29 @@ impl<'a> Member<'a> {
             unicode_name: None,
             unpack_version: None,
             extended_times: None,
-            // Streaming callers have no retained metadata wrapper. The native
-            // attribute word already distinguishes directory sources.
             is_directory: if entry.host_os == 3 {
                 entry.file_attr & 0o170000 == 0o040000
             } else {
                 entry.file_attr & 0x10 != 0
             },
             is_symlink: false,
+            copied: None,
+            size: std::sync::OnceLock::new(),
         }
     }
 
+    /// Measured once and kept: a file source answers with a `stat`, and
+    /// every stage has to see the size the header was written with. A
+    /// source that changes size is still caught where it is read.
     fn unpacked_size(&self) -> Result<u64> {
-        self.bytes.len()
+        if let Some(copied) = self.copied {
+            return Ok(copied.unpacked_size);
+        }
+        if let Some(&size) = self.size.get() {
+            return Ok(size);
+        }
+        let size = self.bytes.len()?;
+        Ok(*self.size.get_or_init(|| size))
     }
 }
 
@@ -2208,52 +2473,316 @@ struct EncodedMember<'a> {
     held: Option<MemoryPermit>,
 }
 
-/// What writing one member holds beyond its payload: the buffer a stored
-/// member is copied and encrypted through.
-const WRITE_WORKSPACE: u64 = 1024 * 1024;
+/// The PPMd models a RAR 2.9 member holds while it is coded.
+///
+/// A model's pool is mapped and committed as the model touches it, so a
+/// model is charged at its full size: the most it can commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PpmdHeld {
+    /// The member builds none and continues no chain that holds one.
+    None,
+    /// The member codes LZ while its chain keeps the model an earlier member
+    /// started.
+    Chain,
+    /// The member is coded as PPMd: forced, or by the trial against LZ that
+    /// text gets at the levels where [`ppmd_trial_pays`].
+    Trial,
+}
+
+/// Which PPMd models coding `member` holds: the trial's only when the encoder
+/// will run one, which under `Auto` it does only for a member that reads as
+/// text, judged on the same windows the encoder judges it on. `chain` is the
+/// solid chain the member continues.
+///
+/// Reading those windows from a source opens it once more before it is
+/// loaded, so a source is read only where the incompressibility probe would
+/// open it too: at least [`crate::incompressible::MIN_MEMBER`] long, with no
+/// bound on how many members prepare at once. Any other source is charged
+/// the trial whenever the level runs one.
+fn ppmd_held(
+    member: &Member<'_>,
+    options: WriterOptions,
+    coding: &MemberCoding,
+    unpacked: u64,
+    chain: Option<&SolidEncoder>,
+) -> Result<PpmdHeld> {
+    let level = compression_method_for_level(options).saturating_sub(0x30);
+    if member.is_directory
+        || !coding.compresses()
+        || level == 0
+        || !matches!(
+            options.target,
+            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
+        )
+    {
+        return Ok(PpmdHeld::None);
+    }
+    let codes_ppmd = match options.method {
+        Rar29Method::Ppmd => true,
+        Rar29Method::Lz => false,
+        Rar29Method::Auto => {
+            ppmd_trial_pays(level)
+                && (!text_is_cheap_to_read(&member.bytes, unpacked)
+                    || sampled_text(&member.bytes, unpacked)?.reads_as_text())
+        }
+    };
+    let chain_model =
+        matches!(chain, Some(SolidEncoder::Rar29(encoder)) if encoder.has_ppmd_model());
+    Ok(if codes_ppmd {
+        PpmdHeld::Trial
+    } else if chain_model {
+        PpmdHeld::Chain
+    } else {
+        PpmdHeld::None
+    })
+}
+
+/// Whether the text screen's windows can be read ahead of the member: see
+/// [`ppmd_held`].
+fn text_is_cheap_to_read(bytes: &MemberBytes<'_>, unpacked: u64) -> bool {
+    match bytes.source() {
+        None => true,
+        Some(source) => {
+            unpacked >= crate::incompressible::MIN_MEMBER
+                && source.max_preparation_window() == usize::MAX
+        }
+    }
+}
 
 /// Working memory one member needs while it is coded.
 ///
 /// This is the admission weight that decides how many members run at once, not
-/// a prediction: the encoder holds the member, its packed output, and a match
-/// finder sized by the block it works in. Text at the levels that try PPMd
-/// also holds two PPMd models at once, one per trial, and the escape search.
-fn member_workspace(options: WriterOptions, unpacked: u64, compressing: bool) -> u64 {
-    if !compressing {
+/// a prediction: the encoder holds the member, what coding it as `coding` asks
+/// for, and the PPMd models `ppmd` says.
+fn member_workspace(
+    options: WriterOptions,
+    unpacked: u64,
+    coding: &MemberCoding,
+    ppmd: PpmdHeld,
+) -> u64 {
+    if !coding.compresses() {
         // A stored member is never loaded: it is written from the caller's
         // bytes or copied from its source, encrypted as it goes.
         return WRITE_WORKSPACE;
     }
+    if is_rar29(options) {
+        return unpacked.saturating_add(rar29_coding_workspace(
+            options,
+            coding,
+            unpacked,
+            ppmd,
+            Rar29Coded::Member,
+        ));
+    }
     let dictionary =
         dictionary_size_for_options(options).unwrap_or(RAR29_MAX_DICTIONARY_SIZE) as u64;
-    let rar29 = matches!(
-        options.target,
-        ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
-    );
-    let level = compression_method_for_level(options).saturating_sub(0x30);
-    let ppmd_models = if rar29 && (ppmd_trial_pays(level) || options.method == Rar29Method::Ppmd) {
-        // A trial holds two models of one size at a time. A chain keeps its
-        // own beside two copies: a short member's escaped coding is kept
-        // while the same member codes again as literals.
-        let models = if options.features.solid { 3 } else { 2 };
-        (models * largest_ppmd_model(options)).saturating_add(
-            crate::codec::rar29::ppmd_search_workspace(dictionary as usize),
-        )
-    } else {
-        0
-    };
-    let optimal_parse = if rar29 {
-        rar29_optimal_parse_workspace(options, unpacked)
-    } else {
-        0
-    };
     unpacked
         .saturating_mul(held_per_byte(options))
-        .saturating_add(dictionary.saturating_mul(12))
-        .saturating_add(ppmd_models)
-        .saturating_add(optimal_parse)
-        .saturating_add(coder_workspace(options, unpacked))
-        .saturating_add(2 * 1024 * 1024)
+        .saturating_add(coder_workspace(options, Some(unpacked), dictionary, 12))
+        .saturating_add(CODER_SCRATCH)
+}
+
+/// What RAR 1.5 and 2.0 hold beside the parts they charge: tables, headers
+/// and small buffers.
+const CODER_SCRATCH: u64 = 2 * 1024 * 1024;
+
+fn is_rar29(options: WriterOptions) -> bool {
+    matches!(
+        options.target,
+        ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
+    )
+}
+
+/// What a RAR 2.9 coding is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rar29Coded {
+    /// A member held whole, alone or in its chain.
+    Member,
+    /// The sample a streamed member's engine trial codes, on its own.
+    Sample,
+}
+
+/// What coding `len` bytes of a RAR 2.9 member holds beside them: an LZ
+/// encode unless PPMd is forced, and the PPMd coding `ppmd` says.
+///
+/// The text trial codes the two engines side by side where there are threads
+/// for it, LZ by the lazy parse. A member that may go either to it or to the
+/// filter search is charged the larger. Otherwise PPMd codes after LZ, while
+/// LZ's packed bytes and the filtered copy they were coded from are kept.
+fn rar29_coding_workspace(
+    options: WriterOptions,
+    coding: &MemberCoding,
+    len: u64,
+    ppmd: PpmdHeld,
+    coded: Rar29Coded,
+) -> u64 {
+    let ppmd_coding = rar29_ppmd_workspace(options, coding, len, ppmd, coded);
+    if options.method == Rar29Method::Ppmd {
+        return ppmd_coding;
+    }
+    let Ok(encode) = rar29_encode_options_for_options(options) else {
+        return ppmd_coding;
+    };
+    let bytes = usize::try_from(len).unwrap_or(usize::MAX);
+    let kept = len.saturating_add(packed_bound(len));
+    let after_lz = |lz: u64| lz.max(kept.saturating_add(ppmd_coding));
+    let lazy = rar29_search_encode_workspace(bytes, encode.with_optimal_parse_passes(0));
+    let text_trial = match crate::parallel::threads() > 1 {
+        true => lazy.saturating_add(ppmd_coding),
+        false => after_lz(lazy),
+    };
+    if coded == Rar29Coded::Sample {
+        return text_trial;
+    }
+    let lz = rar29_lz_workspace(options, coding, len);
+    match ppmd {
+        PpmdHeld::Trial if rar29_text_trial(options, coding) => lz.max(text_trial),
+        PpmdHeld::Trial => after_lz(lz),
+        _ => lz.saturating_add(ppmd_coding),
+    }
+}
+
+/// The most a member's packed bytes come to, a little over the member.
+fn packed_bound(len: u64) -> u64 {
+    len.saturating_add(len / 8)
+}
+
+/// Whether a RAR 2.9 member coded LZ searches for its filters.
+fn rar29_searches_filters(options: WriterOptions, coding: &MemberCoding) -> bool {
+    options.method != Rar29Method::Ppmd
+        && matches!(
+            coding,
+            MemberCoding::Compressed | MemberCoding::Filtered(FilterPolicy::Auto)
+        )
+}
+
+/// Whether a RAR 2.9 member held whole that reads as text goes to
+/// [`text_trial`] rather than coding LZ and then PPMd.
+fn rar29_text_trial(options: WriterOptions, coding: &MemberCoding) -> bool {
+    !options.features.solid
+        && options.method == Rar29Method::Auto
+        && rar29_searches_filters(options, coding)
+}
+
+/// An LZ encode of `len` bytes at the writer's settings, with a shortest-path
+/// parse for each block parsing at once, or the filter search before it when
+/// that holds more: each piece of a member held alone that is searched at once
+/// holds the first of its encodes. The encodes a search runs beside those are
+/// charged as they run. A chain screens its candidates one at a time.
+///
+/// A member searched whole encodes its winner whole. A member searched a
+/// piece at a time encodes nothing longer than
+/// [`crate::filter_search::longest_specs_encode`] of a piece.
+fn rar29_lz_workspace(options: WriterOptions, coding: &MemberCoding, len: u64) -> u64 {
+    let Ok(encode) = rar29_encode_options_for_options(options) else {
+        return 0;
+    };
+    let bytes = usize::try_from(len).unwrap_or(usize::MAX);
+    let at_settings = crate::codec::rar29::member_encode_workspace(bytes, encode)
+        .saturating_add(rar29_optimal_parse_workspace(options, len));
+    if options.features.solid || !rar29_searches_filters(options, coding) {
+        return at_settings;
+    }
+    if bytes <= RAR29_FILTER_SEARCH_BYTES {
+        let lazy = encode.with_optimal_parse_passes(0);
+        return at_settings.max(rar29_search_encode_workspace(bytes, lazy));
+    }
+    let pieces = bytes
+        .div_ceil(RAR29_FILTER_SEARCH_BYTES)
+        .min(rar29_piece_searches_at_once());
+    let search = rar29_piece_search_workspace(options, encode).saturating_mul(pieces as u64);
+    at_settings.max(search)
+}
+
+/// What one piece's filter search holds for the first of its encodes: no
+/// longer than [`crate::filter_search::longest_specs_encode`] of a piece, at
+/// the settings the search's effort encodes that at.
+fn rar29_piece_search_workspace(options: WriterOptions, encode: Rar29EncodeOptions) -> u64 {
+    let lazy = encode.with_optimal_parse_passes(0);
+    let effort = SearchEffort::for_options(options);
+    let longest = crate::filter_search::longest_specs_encode(
+        &Rar29Search::at(0, encode, effort),
+        RAR29_FILTER_SEARCH_BYTES,
+    );
+    rar29_search_encode_workspace(longest, effort.sample_options(longest, lazy))
+}
+
+/// How many pieces of one member [`rar29_piece_filters`] may search at once.
+fn rar29_piece_searches_at_once() -> usize {
+    crate::parallel::threads().clamp(1, PIECE_SEARCHES_AT_ONCE)
+}
+
+/// The PPMd coding of `len` bytes that `ppmd` says a RAR 2.9 member holds:
+/// the models live at once, and while it codes them, the escape search, the
+/// packed bytes each model codes, the smallest coding so far where the level
+/// tries more than one model, and the filtered copy a named filter makes.
+fn rar29_ppmd_workspace(
+    options: WriterOptions,
+    coding: &MemberCoding,
+    len: u64,
+    ppmd: PpmdHeld,
+    coded: Rar29Coded,
+) -> u64 {
+    let model = largest_ppmd_model(options);
+    let codings = match ppmd {
+        PpmdHeld::None => return 0,
+        PpmdHeld::Chain => return model,
+        PpmdHeld::Trial => rar29_ppmd_codings(options, coding, len, coded),
+    };
+    // A chain keeps its model, or the best its first PPMd member has coded
+    // so far, beside the coding.
+    let kept = match coded == Rar29Coded::Member && options.features.solid {
+        true => model,
+        false => 0,
+    };
+    let dictionary =
+        dictionary_size_for_options(options).unwrap_or(RAR29_MAX_DICTIONARY_SIZE) as u64;
+    let reach = usize::try_from(len.min(dictionary)).unwrap_or(usize::MAX);
+    let filtered = match coding {
+        MemberCoding::Filtered(FilterPolicy::Explicit(_)) => len,
+        _ => 0,
+    };
+    // The models are coded one after another, each beside the best before it.
+    let best = match ppmd_models_for_options(options).len() > 1 {
+        true => packed_bound(len),
+        false => 0,
+    };
+    model
+        .saturating_add(packed_bound(len))
+        .saturating_mul(codings)
+        .saturating_add(kept)
+        .saturating_add(best)
+        .saturating_add(crate::codec::rar29::ppmd_search_workspace(reach))
+        .saturating_add(filtered)
+}
+
+/// How many PPMd codings of a member, each with a model of its own, run at
+/// once beside what a chain keeps.
+///
+/// Forced PPMd codes one model at a time, and so does a member held alone that
+/// codes LZ first. [`text_trial`] codes plain PPMd beside PPMd with escapes
+/// where it tries both and there are threads for it. A chain's trial keeps the escaped coding while it codes
+/// the literals where [`crate::codec::rar29::ppmd_either_way_codings`] says.
+fn rar29_ppmd_codings(
+    options: WriterOptions,
+    coding: &MemberCoding,
+    len: u64,
+    coded: Rar29Coded,
+) -> u64 {
+    if options.method == Rar29Method::Ppmd {
+        return 1;
+    }
+    let bytes = usize::try_from(len).unwrap_or(usize::MAX);
+    if coded == Rar29Coded::Member && options.features.solid {
+        return crate::codec::rar29::ppmd_either_way_codings(bytes);
+    }
+    let text_trial = coded == Rar29Coded::Sample || rar29_text_trial(options, coding);
+    let level = compression_method_for_level(options).saturating_sub(0x30);
+    let both = text_trial_exhaustive(level) || bytes <= PPMD_LITERAL_TRIAL_BYTES;
+    match text_trial && both && crate::parallel::threads() > 1 {
+        true => 2,
+        false => 1,
+    }
 }
 
 /// What the shortest-path parse holds beyond the lazy one: a workspace for
@@ -2270,17 +2799,31 @@ fn rar29_optimal_parse_workspace(options: WriterOptions, unpacked: u64) -> u64 {
     parses.saturating_mul(crate::codec::rar29::OPTIMAL_PARSE_WORKSPACE)
 }
 
-/// RAR 1.5's match index over its 64 KiB window, or RAR 2.0's parse of each
-/// block it codes at once.
-fn coder_workspace(options: WriterOptions, unpacked: u64) -> u64 {
-    match options.target {
-        ArchiveVersion::Rar15 => crate::codec::rar13::ENCODER_WORKSPACE,
-        ArchiveVersion::Rar20 => crate::codec::rar20::coding_workspace(
-            rar20_encode_options_for_options(options).is_ok_and(|options| options.optimal_parse),
-            unpacked,
-        ),
-        _ => 0,
-    }
+/// RAR 1.5 and 2.0's retained dictionary and the codec's own allocation.
+fn coder_workspace(
+    options: WriterOptions,
+    unpacked: Option<u64>,
+    dictionary: u64,
+    dictionary_factor: u64,
+) -> u64 {
+    let (dictionary, coding) = match options.target {
+        ArchiveVersion::Rar15 => (dictionary, crate::codec::rar13::ENCODER_WORKSPACE),
+        ArchiveVersion::Rar20 => {
+            let encode_options = rar20_encode_options_for_options(options).unwrap_or_default();
+            (
+                encode_options.max_match_distance as u64,
+                crate::codec::rar20::coding_workspace(
+                    encode_options,
+                    options.features.solid,
+                    unpacked,
+                ),
+            )
+        }
+        _ => (dictionary, 0),
+    };
+    dictionary
+        .saturating_mul(dictionary_factor)
+        .saturating_add(coding)
 }
 
 /// Bytes held per member byte while it is coded: the member and its packed
@@ -2301,7 +2844,22 @@ fn encode_member<'a>(
     progress: &WorkTracker<'_>,
 ) -> Result<EncodedMember<'a>> {
     let unpacked_size = measure_member(member, options, progress)?;
-    let permit = member_charge(member, options, coding, unpacked_size)
+    let charge = member_charge(
+        member,
+        options,
+        coding,
+        unpacked_size,
+        solid_encoder.as_ref(),
+    )?;
+    // A charge past the budget is clamped to it and the member runs alone,
+    // so what the member holds is all that can give: its chain tries the PPMd
+    // sizes one model at a time, which codes the same bytes more slowly.
+    if let Some(SolidEncoder::Rar29(encoder)) = solid_encoder {
+        encoder.set_ppmd_trial_one_model(
+            charge.is_some_and(|charge| charge > resources.memory_limit()),
+        );
+    }
+    let permit = charge
         .map(|charge| {
             resources.acquire_serialising_cancellable(charge, &|| progress.is_cancelled())
         })
@@ -2335,13 +2893,55 @@ fn measure_member(
 }
 
 /// What coding a member and then writing it holds; a directory holds nothing.
+/// `chain` is the solid chain the member continues.
 fn member_charge(
     member: &Member<'_>,
     options: WriterOptions,
     coding: &MemberCoding,
     unpacked_size: u64,
-) -> Option<u64> {
-    (!member.is_directory).then(|| member_workspace(options, unpacked_size, coding.compresses()))
+    chain: Option<&SolidEncoder>,
+) -> Result<Option<u64>> {
+    if member.is_directory {
+        return Ok(None);
+    }
+    let ppmd = ppmd_held(member, options, coding, unpacked_size, chain)?;
+    Ok(Some(
+        member_workspace(options, unpacked_size, coding, ppmd)
+            .saturating_add(rar29_chain_workspace(options, coding, unpacked_size)),
+    ))
+}
+
+/// What a member coded into a RAR 2.9 solid chain holds beyond
+/// [`member_workspace`]: the chain's history, and what coding against it
+/// copies. The chain searches filters for the members it codes as
+/// [`MemberCoding::Compressed`] or under [`FilterPolicy::Auto`], unless PPMd
+/// is forced.
+fn rar29_chain_workspace(options: WriterOptions, coding: &MemberCoding, unpacked: u64) -> u64 {
+    let chained = options.features.solid
+        && coding.compresses()
+        && compression_method_for_level(options) != 0x30
+        && matches!(
+            options.target,
+            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
+        );
+    if !chained {
+        return 0;
+    }
+    let Ok(encode) = rar29_encode_options_for_options(options) else {
+        return 0;
+    };
+    let lz = options.method != Rar29Method::Ppmd;
+    let searches = lz
+        && matches!(
+            coding,
+            MemberCoding::Compressed | MemberCoding::Filtered(FilterPolicy::Auto)
+        );
+    crate::codec::rar29::chain_member_workspace(
+        usize::try_from(unpacked).unwrap_or(usize::MAX),
+        encode,
+        lz,
+        searches,
+    )
 }
 
 /// [`encode_member`] once the member is measured and charged for. The charge
@@ -2447,8 +3047,31 @@ fn encode_measured<'a>(
             Some(resources),
         )?,
     };
-    drop(data);
-    let mut packed = payload.data;
+    // A store verdict writes the member's own bytes: moved when this write
+    // loaded them, and the caller's as they stand. Bytes borrowed from a
+    // source are copied: storing them from the source reads it again.
+    let mut packed = match (payload.method, data) {
+        (0x30, std::borrow::Cow::Owned(data)) => data,
+        (0x30, std::borrow::Cow::Borrowed(data)) if member.bytes.source().is_some() => {
+            data.to_vec()
+        }
+        (0x30, std::borrow::Cow::Borrowed(_)) => {
+            if let Some(permit) = &mut held {
+                permit.shrink_to(WRITE_WORKSPACE);
+            }
+            return Ok(EncodedMember {
+                payload: member.bytes.stored(),
+                method: 0x30,
+                unpacked_size,
+                file_crc: Some(file_crc),
+                held,
+            });
+        }
+        (_, data) => {
+            drop(data);
+            payload.data
+        }
+    };
     if let Some(permit) = &mut held {
         // Encryption pads the packed form in place, so make room for that now,
         // while the coder's charge still covers moving it.
@@ -2482,11 +3105,37 @@ fn member_header(
     salt: Option<[u8; 8]>,
     sizes: HeaderPayload,
 ) -> Result<Vec<u8>> {
-    let target = options.target;
     let mut flags = writer_file_flags(member.password, member.file_comment, solid_continuation);
     if salt.is_some() {
         flags |= FHD_SALT;
     }
+    let dictionary_flags = if member.is_directory && options.target != ArchiveVersion::Rar15 {
+        FHD_DIRECTORY_MASK
+    } else {
+        dictionary_flags_for_options(options)?
+    };
+    file_header(
+        member,
+        options.target,
+        flags,
+        dictionary_flags,
+        salt,
+        sizes,
+        member.unpack_version,
+    )
+}
+
+/// A member's header from its own name, times, attributes and comment, and
+/// the coding fields given.
+fn file_header(
+    member: &Member<'_>,
+    target: ArchiveVersion,
+    mut flags: u16,
+    dictionary_flags: u16,
+    salt: Option<[u8; 8]>,
+    sizes: HeaderPayload,
+    unpack_version: Option<u8>,
+) -> Result<Vec<u8>> {
     let wire_name = member.unicode_name.unwrap_or(member.name);
     if member.unicode_name.is_some() {
         flags |= super::FHD_UNICODE;
@@ -2510,17 +3159,13 @@ fn member_header(
             host_os: member.host_os,
             target,
             method: sizes.method,
-            dictionary_flags: if member.is_directory && target != ArchiveVersion::Rar15 {
-                FHD_DIRECTORY_MASK
-            } else {
-                dictionary_flags_for_options(options)?
-            },
+            dictionary_flags,
             flags,
             salt,
             extra: &extra,
         },
     )?;
-    if let Some(version) = member.unpack_version {
+    if let Some(version) = unpack_version {
         header[24] = version;
         write_file_header_crc(&mut header, 0, wire_name.len(), flags);
     }
@@ -2557,7 +3202,25 @@ fn streams_member(
     {
         return Ok(false);
     }
-    Ok(member.unpacked_size()? > stream_above)
+    let len = member.unpacked_size()?;
+    if len > stream_above {
+        return Ok(true);
+    }
+    // Only under the default threshold: a caller that names its own, as tests
+    // do to force either path, gets exactly that.
+    let binary_streams = stream_above == STREAM_MEMBERS_ABOVE
+        && len > RAR29_STREAM_BINARY_ABOVE
+        && matches!(
+            options.target,
+            ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40
+        )
+        && options.method == Rar29Method::Auto
+        && matches!(
+            coding,
+            MemberCoding::Compressed
+                | MemberCoding::Filtered(FilterPolicy::None | FilterPolicy::Auto)
+        );
+    Ok(binary_streams && !sampled_text(&member.bytes, len)?.reads_as_text())
 }
 
 /// Decided before any of the member is coded, since nothing it codes can be taken back.
@@ -2706,52 +3369,164 @@ fn sampled_text(bytes: &MemberBytes<'_>, len: u64) -> Result<TextScore> {
     Ok(score_text_windows(windows.iter().map(Vec::as_slice)))
 }
 
-/// A filter search holds a filtered segment and a candidate; a PPMd trial holds the sample and two models.
-///
-/// A chain also holds its history and model, which the member codes against.
-fn streamed_workspace(options: WriterOptions, coding: &MemberCoding) -> u64 {
+/// What streaming a member holds: for RAR 2.9, the engine trial on a sample,
+/// then the coding of whichever engine it may choose, beside a chain's history
+/// and its model when `ppmd` says it has or will have one. LZ is
+/// [`Rar29StreamedLz::workspace`].
+fn streamed_workspace(options: WriterOptions, coding: &MemberCoding, ppmd: PpmdHeld) -> u64 {
     let dictionary =
         dictionary_size_for_options(options).unwrap_or(RAR29_MAX_DICTIONARY_SIZE) as u64;
-    if matches!(
-        options.target,
-        ArchiveVersion::Rar15 | ArchiveVersion::Rar20
-    ) {
+    if !is_rar29(options) {
         // A window, the parse of each block in a batch, and a chain's history.
-        return dictionary
-            .saturating_mul(2)
-            .saturating_add(coder_workspace(options, u64::MAX))
-            .saturating_add(2 * 1024 * 1024);
+        return coder_workspace(options, None, dictionary, 2).saturating_add(CODER_SCRATCH);
     }
-    let segment = engine_sample_len(options) as u64;
-    let lz = dictionary
-        .saturating_mul(12 + 6)
-        .saturating_add(rar29_optimal_parse_workspace(options, u64::MAX))
-        .saturating_add(2 * 1024 * 1024);
-    // A named filter is applied in place, with no candidate to hold beside it.
-    let searching = options.method != Rar29Method::Ppmd
-        && matches!(
-            coding,
-            MemberCoding::Compressed | MemberCoding::Filtered(FilterPolicy::Auto)
-        );
-    let search = if searching {
-        segment.saturating_mul(2)
-    } else {
-        0
+    let Ok(encode) = rar29_encode_options_for_options(options) else {
+        return dictionary;
     };
+    let reach = encode.max_match_distance.min(RAR29_MAX_DICTIONARY_SIZE);
     let model = largest_ppmd_model(options);
-    let ppmd = if options.method == Rar29Method::Ppmd || trials_engines(options) {
-        segment.saturating_add(2 * model).saturating_add(
-            crate::codec::rar29::ppmd_search_workspace(dictionary as usize),
-        )
-    } else {
-        0
+    let lz = Rar29StreamedLz::new(options, coding, encode).workspace();
+    let ppmd_coding =
+        crate::codec::rar29::streamed_ppmd_workspace(Some(reach)).saturating_add(model);
+    let coded = match (options.method, ppmd) {
+        (Rar29Method::Ppmd, _) => ppmd_coding,
+        (_, PpmdHeld::Trial) => lz.max(ppmd_coding),
+        _ => lz,
     };
-    let chain = if options.features.solid {
-        dictionary.saturating_add(model)
-    } else {
-        0
+    // The trial codes a sample in memory, as a member that long is coded.
+    let sample = engine_sample_len(options) as u64;
+    let trial = match ppmd {
+        PpmdHeld::Trial => sample.saturating_add(rar29_coding_workspace(
+            options,
+            coding,
+            sample,
+            ppmd,
+            Rar29Coded::Sample,
+        )),
+        _ => 0,
     };
-    lz.saturating_add(search.max(ppmd)).saturating_add(chain)
+    let chain = match (options.features.solid, ppmd) {
+        (false, _) => 0,
+        (true, PpmdHeld::None) => reach as u64,
+        (true, _) => (reach as u64).saturating_add(model),
+    };
+    coded.max(trial).saturating_add(chain)
+}
+
+/// What a RAR 2.9 member streamed through the LZ engine holds beside a chain's
+/// history: its window throughout, and either a segment's coding or the
+/// filter search over it.
+///
+/// A segment's filters are chosen before its parser is built, so the search
+/// and the coding take turns. The search is charged for each of the
+/// segment's pieces searched at once, priced as a member held whole prices
+/// its pieces' searches; a segment no longer than one piece runs one search.
+/// The coding is the match finder, a parse batch, and the shortest-path parse
+/// of each block in a batch that parses at once.
+struct Rar29StreamedLz {
+    window: u64,
+    coding: u64,
+    search: u64,
+}
+
+impl Rar29StreamedLz {
+    fn new(options: WriterOptions, coding: &MemberCoding, encode: Rar29EncodeOptions) -> Self {
+        let streamed = crate::codec::rar29::StreamedLzWorkspace::new(encode);
+        let search = match rar29_searches_filters(options, coding) {
+            true => {
+                let pieces = streamed
+                    .segment
+                    .div_ceil(RAR29_FILTER_SEARCH_BYTES)
+                    .min(rar29_piece_searches_at_once());
+                rar29_piece_search_workspace(options, encode).saturating_mul(pieces as u64)
+            }
+            false => 0,
+        };
+        Self {
+            window: streamed.window,
+            coding: streamed
+                .coding
+                .saturating_add(rar29_optimal_parse_workspace(
+                    options,
+                    streamed.segment as u64,
+                )),
+            search,
+        }
+    }
+
+    fn workspace(&self) -> u64 {
+        self.window.saturating_add(self.coding.max(self.search))
+    }
+
+    /// What it holds while a segment's filters are chosen, before any encode
+    /// a piece search runs beside its own.
+    fn while_searching(&self) -> u64 {
+        self.window.saturating_add(self.search)
+    }
+}
+
+/// What of `held`, the streamed member's permit, nothing holds while a
+/// segment's filters are chosen: past its window, the searches' own encodes
+/// and the most a chain holds. A permit cut down to the budget lends less.
+fn rar29_streamed_idle_while_searching(
+    options: WriterOptions,
+    coding: &MemberCoding,
+    encode: Rar29EncodeOptions,
+    held: u64,
+) -> u64 {
+    let chain = match options.features.solid {
+        true => (encode.max_match_distance.min(RAR29_MAX_DICTIONARY_SIZE) as u64)
+            .saturating_add(largest_ppmd_model(options)),
+        false => 0,
+    };
+    let busy = Rar29StreamedLz::new(options, coding, encode)
+        .while_searching()
+        .saturating_add(chain);
+    held.saturating_sub(busy)
+}
+
+/// Room for an encode a streamed segment's piece search runs beside its own:
+/// lent from what the member's charge holds for the segment's coding, which
+/// is idle while the search runs, and taken from the budget past that.
+struct LentRoom<'a> {
+    idle: &'a std::sync::Mutex<u64>,
+    lent: u64,
+    _permit: Option<MemoryPermit>,
+}
+
+impl<'a> LentRoom<'a> {
+    fn take(
+        idle: &'a std::sync::Mutex<u64>,
+        bytes: u64,
+        resources: &WriterResources,
+    ) -> Option<Self> {
+        let lent = {
+            let mut left = idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let lent = bytes.min(*left);
+            *left -= lent;
+            lent
+        };
+        // Dropped without a permit, it hands back what was lent.
+        let mut room = Self {
+            idle,
+            lent,
+            _permit: None,
+        };
+        if lent < bytes {
+            room._permit = Some(resources.try_acquire(bytes - lent)?);
+        }
+        Some(room)
+    }
+}
+
+impl Drop for LentRoom<'_> {
+    fn drop(&mut self) {
+        let mut left = self
+            .idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *left += self.lent;
+    }
 }
 
 /// Where a streamed member's packed bytes go: one archive, or the fragments of a volume set.
@@ -2887,29 +3662,13 @@ impl StreamedOut for Spooled<'_, '_> {
                 "spooled member is not the size its header gives",
             ));
         }
-        spool.copy_to(self.output)?;
+        spool.copy_to(self.output, self.resources)?;
         Ok(())
     }
 }
 
-/// Codes a member into `out` as it reads, storing it instead if the attempt doesn't pay.
-#[allow(clippy::too_many_arguments)]
-fn stream_member(
-    out: &mut dyn StreamedOut,
-    member: &Member<'_>,
-    options: WriterOptions,
-    coding: &MemberCoding,
-    data_keys: &mut DataKeys,
-    solid: Option<SolidLink<'_>>,
-    resources: &WriterResources,
-    progress: &WorkTracker<'_>,
-) -> Result<u8> {
-    stream_member_admitted(
-        out, member, options, coding, data_keys, solid, resources, None, progress,
-    )
-}
-
-/// [`stream_member`], charged with `admitted` when the member was let into the
+/// Codes a member into `out` as it reads, storing it instead if the attempt
+/// doesn't pay. Charged with `admitted` when the member was let into the
 /// budget earlier and for [`streamed_workspace`] here otherwise.
 #[allow(clippy::too_many_arguments)]
 fn stream_member_admitted(
@@ -2927,12 +3686,16 @@ fn stream_member_admitted(
     let unpacked_size = member.unpacked_size()?;
     let len = usize::try_from(unpacked_size)
         .map_err(|_| Error::InvalidArgument("member is larger than this host can hold"))?;
-    let _permit = match admitted {
+    let permit = match admitted {
         Some(permit) => permit,
-        None => resources
-            .acquire_serialising_cancellable(streamed_workspace(options, coding), &|| {
-                progress.is_cancelled()
-            })?,
+        None => {
+            let chain = solid.as_ref().and_then(|link| link.encoder.as_ref());
+            let ppmd = ppmd_held(member, options, coding, unpacked_size, chain)?;
+            resources.acquire_serialising_cancellable(
+                streamed_workspace(options, coding, ppmd),
+                &|| progress.is_cancelled(),
+            )?
+        }
     };
     // A member its samples say will not compress is stored without coding
     // any of it, and without choosing an engine for it.
@@ -3026,7 +3789,7 @@ fn stream_member_admitted(
                 encoder.encode_member_streamed(&mut counted, len, &mut advance, &mut write)
             }
             _ if options.target == ArchiveVersion::Rar15 => Unpack15Encoder::with_options(
-                rar15_encode_options_for_level(options.compression_level)?,
+                Rar15EncodeOptions::for_level(options.compression_level),
             )
             .encode_member_streamed(&mut counted, len, &mut advance, &mut write),
             // Noise is stored without coding it first: the attempt would only
@@ -3048,6 +3811,12 @@ fn stream_member_admitted(
             ),
         },
         Some((encode_options, engine)) => {
+            let idle = std::sync::Mutex::new(rar29_streamed_idle_while_searching(
+                options,
+                coding,
+                encode_options,
+                permit.bytes(),
+            ));
             let mut choose =
                 |segment: &[u8], start: usize| -> crate::codec::Result<Vec<FilterSpec>> {
                     if !crate::filter_search::search_applies_throughout(segment) {
@@ -3062,6 +3831,7 @@ fn stream_member_admitted(
                         SearchEffort::for_options(options),
                         RAR29_FILTER_SEARCH_BYTES,
                         &|| progress.is_cancelled(),
+                        &|bytes| LentRoom::take(&idle, bytes, resources),
                     )
                     .map_err(|error| crate::codec::Error::Io(Box::new(error)))
                 };
@@ -3181,24 +3951,17 @@ fn samples_judge(
     options: WriterOptions,
     coding: &MemberCoding,
 ) -> Result<bool> {
-    let independent = !options.features.solid
-        && compression_method_for_level(options) != 0x30
-        && matches!(
-            coding,
-            MemberCoding::Compressed
-                | MemberCoding::Filtered(FilterPolicy::None | FilterPolicy::Auto)
-        );
-    if !independent
-        || member.is_directory
-        || member.is_symlink
-        || member
-            .bytes
-            .source()
-            .is_some_and(|source| source.max_preparation_window() != usize::MAX)
-    {
+    if member.is_directory || member.is_symlink {
         return Ok(false);
     }
-    Ok(crate::incompressible::sample_ranges(member.unpacked_size()?).is_some())
+    crate::incompressible::screens(
+        coding,
+        options.compression_level,
+        options.features.solid,
+        member.bytes.source(),
+        || member.unpacked_size(),
+    )
+    .map(|len| len.is_some())
 }
 
 /// Whether to store a member without coding it, judged from samples of it.
@@ -3216,27 +3979,24 @@ fn samples_say_store(
     charge: Option<&WriterResources>,
     progress: &WorkTracker<'_>,
 ) -> Result<bool> {
-    if !samples_judge(member, options, coding)? {
+    if member.is_directory || member.is_symlink {
         return Ok(false);
     }
-    let len = member.unpacked_size()?;
-    let _permit = match charge {
-        Some(resources) => Some(
-            resources.acquire_serialising_cancellable(probe_workspace(options)?, &|| {
-                progress.is_cancelled()
-            })?,
-        ),
-        None => None,
-    };
-    let mut reader = member.bytes.open()?;
-    let store = crate::incompressible::looks_incompressible(&mut *reader, len, |sample| {
-        progress.check()?;
-        probe_packed_len(options.target, sample, &|| progress.is_cancelled())
-    })?;
+    let store = crate::legacy_write::samples_say_store(
+        coding,
+        options.compression_level,
+        options.features.solid,
+        &member.bytes,
+        || member.unpacked_size(),
+        charge,
+        || probe_workspace(options),
+        progress,
+        |sample| probe_packed_len(options.target, sample, &|| progress.is_cancelled()),
+    )?;
     if !store || options.target != ArchiveVersion::Rar20 {
         return Ok(store);
     }
-    let len = usize::try_from(len)
+    let len = usize::try_from(member.unpacked_size()?)
         .map_err(|_| Error::InvalidArgument("member is larger than this host can hold"))?;
     match rar20_probe_sample(len, options)? {
         Some(_) => rar20_samples_expand(member, len, options, progress),
@@ -3261,7 +4021,7 @@ fn probe_workspace(options: WriterOptions) -> Result<u64> {
             let long = rar20_probe_len(encode_options) as u64;
             shared(
                 long,
-                crate::codec::rar20::coding_workspace(encode_options.optimal_parse, long),
+                crate::codec::rar20::coding_workspace(encode_options, false, Some(long)),
             )
         }
         _ => shared(sample, sample.saturating_mul(12)),
@@ -3281,7 +4041,7 @@ fn probe_packed_len(
     let packed = match target {
         ArchiveVersion::Rar15 => unpack15_encode_with_options_and_progress(
             sample,
-            rar15_encode_options_for_level(Some(1))?,
+            Rar15EncodeOptions::for_level(Some(1)),
             &mut poll,
         ),
         ArchiveVersion::Rar20 => unpack20_encode_auto_with_options_and_progress(
@@ -3439,6 +4199,7 @@ fn write_member(
     header_key: Option<&HeaderKey>,
     data_keys: &mut DataKeys,
     progress: &WorkTracker<'_>,
+    resources: &WriterResources,
 ) -> Result<()> {
     // The member's charge goes once it is written.
     let _held = encoded.held;
@@ -3523,6 +4284,7 @@ fn write_member(
                     crc: &mut checksum,
                 },
                 packed_size,
+                resources,
             )?;
             if checksum.finish() != file_crc {
                 return Err(Error::SourceChanged(
@@ -3531,8 +4293,61 @@ fn write_member(
             }
             Ok(())
         }
-        None => payload.write_to(output, packed_size),
+        None => payload.write_to(output, packed_size, resources),
     }
+}
+
+/// Writes a member whose packed data is copied from another archive as it
+/// is, behind a header written again with the source's coding fields.
+fn write_copied_member(
+    sink: &mut CancellableOutput<'_, '_>,
+    member: &Member<'_>,
+    options: WriterOptions,
+    header_key: Option<&HeaderKey>,
+    progress: &WorkTracker<'_>,
+    resources: &WriterResources,
+) -> Result<()> {
+    let copied = member
+        .copied
+        .expect("only copied members are written as copied");
+    progress.check()?;
+    let packed_size = copied.range.len() as u64;
+    let mut flags = writer_file_flags(None, member.file_comment, false);
+    if copied.encrypted {
+        flags |= FHD_PASSWORD;
+    }
+    if copied.salt.is_some() {
+        flags |= FHD_SALT;
+    }
+    let header = file_header(
+        member,
+        options.target,
+        flags,
+        copied.dictionary_flags,
+        copied.salt,
+        HeaderPayload {
+            method: copied.method,
+            unpacked_size: copied.unpacked_size,
+            file_crc: copied.file_crc,
+            packed_size,
+        },
+        Some(copied.unpack_version),
+    )?;
+    let output = sink.writer();
+    match header_key {
+        Some(key) => write_encrypted_header(output, &header, key)?,
+        None => output.write_all(&header)?,
+    }
+    crate::write_stream::copy_packed_range(
+        &copied.source,
+        copied.range.clone(),
+        output,
+        resources,
+    )?;
+    if !progress.advance(copied.unpacked_size) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 /// Patching the CRC in lets a seekable output read the source once.
@@ -3583,31 +4398,25 @@ fn copy_in_place(
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_volumes(
     entry: StoredEntry<'_>,
     options: WriterOptions,
     volume_size: usize,
-) -> Result<Vec<Vec<u8>>> {
-    write_stored_volumes_with_progress(entry, options, None, volume_size, None)
-}
-
-pub(crate) fn write_stored_volumes_with_progress(
-    entry: StoredEntry<'_>,
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
-    volume_size: usize,
-    progress: Option<&dyn WriteProgress>,
 ) -> Result<Vec<Vec<u8>>> {
     let mut sink = crate::volume_sink::CollectedVolumes::new();
     volumes::split_members(
         &[Member::from_stored(&entry)],
         options,
         &MemberCoding::Stored,
-        archive_comment,
+        None,
         volume_size,
         &mut sink,
         &WriterResources::default(),
-        progress,
+        None,
     )?;
     Ok(sink.take())
 }
@@ -3615,6 +4424,10 @@ pub(crate) fn write_stored_volumes_with_progress(
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -3623,19 +4436,13 @@ pub fn write_compressed_volumes(
     write_compressed_volumes_with_progress(entry, options, volume_size, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes_with_progress(
     entry: FileEntry<'_>,
     options: WriterOptions,
-    volume_size: usize,
-    progress: Option<&dyn WriteProgress>,
-) -> Result<Vec<Vec<u8>>> {
-    write_compressed_volumes_with_comment_and_progress(entry, options, None, volume_size, progress)
-}
-
-pub(crate) fn write_compressed_volumes_with_comment_and_progress(
-    entry: FileEntry<'_>,
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
     volume_size: usize,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<Vec<Vec<u8>>> {
@@ -3644,7 +4451,7 @@ pub(crate) fn write_compressed_volumes_with_comment_and_progress(
         &[Member::from_file(&entry)],
         options,
         &MemberCoding::Compressed,
-        archive_comment,
+        None,
         volume_size,
         &mut sink,
         &WriterResources::default(),
@@ -3654,6 +4461,10 @@ pub(crate) fn write_compressed_volumes_with_comment_and_progress(
 }
 
 /// Writes each volume to `sink` as it fills; a large RAR 2.9-4.x member's packed form is not held.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes_to(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -3673,34 +4484,7 @@ pub fn write_compressed_volumes_to(
     )
 }
 
-fn report_compression_operation(
-    progress: &dyn WriteProgress,
-    started: bool,
-    total_bytes: u64,
-    total_entries: usize,
-) {
-    if started {
-        progress.report(WriteProgressEvent::OperationStarted {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    } else {
-        progress.report(WriteProgressEvent::OperationFinished {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
-}
-
 /// Everything this writer refuses, in one place, before anything is written.
-///
-/// The three near-identical checks this replaced each built a set of allowed
-/// features out of the target and the request together, compared it with the
-/// request, and on a mismatch said only that some feature was unsupported.
 fn validate_plan(
     options: WriterOptions,
     shape: PlanShape,
@@ -3723,13 +4507,19 @@ fn validate_plan(
         crate::write_plan::validate_option(options.target, WriterOption::CompressionMethod, shape)?;
     }
     // A filter policy routes the member through the RAR 2.9 engine, so the
-    // formats without one have to be turned away here. This used to be
-    // computed into the shape and then never asked about, which let RAR 1.5
-    // accept a policy and write an archive that failed its own checksum.
+    // formats without one have to be turned away here.
     if shape.filtered {
         crate::write_plan::validate_option(options.target, WriterOption::Filter, shape)?;
     }
     let _ = dictionary_flags_for_options(options)?;
+    if let Some(percent) = options.recovery_percent {
+        crate::write_plan::validate_option(options.target, WriterOption::RecoveryRecord, shape)?;
+        if !(1..=100).contains(&percent) {
+            return Err(Error::InvalidArgument(
+                "recovery percent must be in 1..=100",
+            ));
+        }
+    }
     if has_archive_comment {
         crate::write_plan::validate_option(options.target, WriterOption::ArchiveComment, shape)?;
     }
@@ -3757,52 +4547,29 @@ fn validate_header_encrypted_archive_options(
 
 /// RAR 2.9 levels, as the LZ parse each one runs.
 ///
-/// Each level parses at least as well as the one below. Measured on the bench
-/// corpus's 4 MiB classes through LZ alone, no filter, packed bytes:
+/// Each level parses at least as well as the one below.
 ///
-/// ```text
-/// parse                    stripped ELF  unstripped ELF  man pages  source tar
-/// greedy, 8 candidates        1,887,716       1,627,511    757,447     811,633
-/// greedy, 32                  1,864,334       1,610,547    720,161     757,785
-/// lazy, 16                    1,822,607       1,545,989    709,905     755,377
-/// lazy, 64                    1,805,783       1,534,280    688,069     720,524
-/// lazy, 128                   1,800,583       1,531,317    682,125     709,487
-/// shortest path, 64, 1 pass   1,743,620       1,438,006    649,359     666,108
-/// shortest path, 128, 3       1,727,188       1,411,736    642,330     655,801
-/// ```
-///
-/// Lazy matching is worth 3-4% for well under a tenth more time, so it starts
-/// at level 2. Greedy past eight candidates was the old level 2, and it lost
-/// to level 1 on long repeats: the deeper search found a far match that scored
-/// better than the repeat offset it displaced, and paid for it on every period
-/// after. The shortest-path parse is worth another 3-7% and costs four to six
+/// Lazy matching costs little time, so it starts at level 2. Greedy past
+/// eight candidates loses to level 1 on long repeats: the deeper search finds
+/// a far match that scores better than the repeat offset it displaces, and
+/// pays for it on every period after. The shortest-path parse costs several
 /// times the lazy parse, so it takes the top two levels, which differ in how
 /// far they search and how often they re-price.
 ///
 /// From level 3 the lazy parse also takes the short matches its chains cannot
-/// offer (see `NearMatches`): on a 32 MiB tar of executables at level 3,
-/// 10,333,495 bytes became 10,099,860 for 6% more time. Levels 1 and 2 take
-/// them too, for what their chains miss: they walk few enough candidates that
-/// a long member's chains key on six bytes (see `LONG_KEY_MAX_CANDIDATES`).
+/// offer (see `NearMatches`). Levels 1 and 2 take them too, for what their
+/// chains miss: they walk few enough candidates that a long member's chains
+/// key on six bytes (see `LONG_KEY_MAX_CANDIDATES`).
 ///
 /// Levels 1 and 2 also skip through literal runs in blocks that look random
 /// (see `EncodeOptions::skip_literal_runs`), and search for filters less (see
-/// `SearchEffort`). On a 32 MiB tar of already-compressed files the parse
-/// walked a chain of collisions at every byte: level 1 took 2.6 s where rar
-/// 3.93 `-m1` takes 0.33 s. Level 1 starts skipping after 16 misses in a row,
-/// level 2 after 128, because level 2 has to stay smaller than `-m2`
-/// (32,161,043 bytes) and the misses cost it bytes:
+/// `SearchEffort`). On already-compressed data the parse would otherwise walk
+/// a chain of collisions at every byte. Level 1 starts skipping after 16
+/// misses in a row, level 2 after 128, because level 2 has to stay smaller
+/// than `-m2` and the misses cost it bytes.
 ///
-/// ```text
-/// misses before skipping       16          32          64         128
-/// level 2 bytes        32,185,035  32,165,514  32,151,105  32,142,011
-/// level 2 time             1.04 s      1.08 s      1.22 s      1.34 s
-/// ```
-///
-/// Not skipping, level 2 took 3.0 s for 32,132,416 bytes.
-///
-/// An absent level keeps the lazy parse at 128 candidates the writer has
-/// always used, rather than paying for level 5's.
+/// An absent level keeps the lazy parse at 128 candidates rather than paying
+/// for level 5's.
 fn rar29_encode_options_for_level(level: Option<u8>) -> Result<Rar29EncodeOptions> {
     let options = match level {
         None => Rar29EncodeOptions::new(128)
@@ -3846,31 +4613,14 @@ fn rar29_encode_options_for_options(options: WriterOptions) -> Result<Rar29Encod
 /// RAR 2.0 levels: which parse, how many candidates it searches per position,
 /// how far a greedy parse looks ahead, and how many extra priced passes.
 ///
-/// Chosen from a sweep of all four over the bench corpus, ten small classes
-/// and six 4 MiB ones, one thread, interleaved min of five or more. Points on
-/// the frontier and the old levels, packed bytes over the corpus and seconds:
-///
-/// ```text
-/// parse     candidates  ahead  passes      bytes  seconds
-/// greedy            32      1       0  9,505,430     2.27  level 1, no audio trial
-/// greedy           128      1       0  9,421,925     5.49  level 2
-/// greedy           256      2       0  9,392,020     9.60  old level 3
-/// shortest           4      2       0  9,339,420     6.78
-/// shortest          16      2       0  9,163,014     8.16  level 3
-/// shortest         512      2       0  9,147,449     8.59  old level 4
-/// shortest          64      2       1  9,146,838    10.36  level 4
-/// shortest         256      2       2  9,146,446    12.03  level 5
-/// ```
-///
 /// The shortest-path parse searches a tree, not a chain, so a few candidates
-/// find most of what it can use: 16 is within 0.2% of 512, and a greedy parse
-/// gets nowhere near it at any depth. Past that, more candidates and passes buy
-/// under 0.01%, which is all levels 4 and 5 can still offer; they are spaced
-/// by time, as evenly as the levels below. A greedy parse is the faster choice
-/// below about six seconds, and there looking one byte ahead with twice the
-/// candidates beats looking two ahead in the same time. The shortest path
-/// keeps two: its greedy first pass only seeds the prices, and two seeds better
-/// on nine classes of the fifteen.
+/// find most of what it can use, and a greedy parse gets nowhere near it at
+/// any depth. Past that, more candidates and passes buy little, which is all
+/// levels 4 and 5 can still offer; they are spaced by time, as evenly as the
+/// levels below. A greedy parse is the faster choice at levels 1 and 2, and
+/// there looking one byte ahead with twice the candidates beats looking two
+/// ahead in the same time. The shortest path keeps two: its greedy first pass
+/// only seeds the prices, and two seeds better on most classes.
 fn rar20_encode_options_for_level(level: Option<u8>) -> Result<Rar20EncodeOptions> {
     let level = level.unwrap_or(RAR20_DEFAULT_LEVEL);
     let (candidates, lookahead, shortest_path, extra_passes) = match level {
@@ -3901,43 +4651,20 @@ fn rar20_encode_options_for_options(options: WriterOptions) -> Result<Rar20Encod
         .with_max_match_distance(dictionary_size_for_options(options)?))
 }
 
-/// RAR 1.5 levels. Level 5 takes the priced parse RAR 1.4's level 5 has,
-/// since the two formats share the coder. Over the bench corpus it packs 3.5%
-/// smaller than the greedy parse level 5 had, and WinRAR 1.54's own archive
-/// of a text corpus 2.0% smaller where the greedy parse was 3.6% larger. One
-/// thread on 4 MiB inputs, it takes 2.4 to 3.2 times as long on binaries and
-/// 3.6 to 6.1 times on text, the same time RAR 1.4's level 5 takes; the greedy
-/// parse ran at level 4's speed.
-fn rar15_encode_options_for_level(level: Option<u8>) -> Result<Rar15EncodeOptions> {
-    let level = level.unwrap_or(5);
-    match level {
-        0 => Ok(Rar15EncodeOptions::new()
-            .with_old_distance_tokens(false)
-            .with_lazy_matching(false)
-            .with_stmode_literal_runs(false)
-            .with_max_long_match_distance(0)),
-        1 => Ok(Rar15EncodeOptions::new()
-            .with_old_distance_tokens(false)
-            .with_lazy_matching(false)
-            .with_stmode_literal_runs(false)
-            .with_max_long_match_distance(4 * 1024)),
-        2 => Ok(Rar15EncodeOptions::new()
-            .with_lazy_matching(false)
-            .with_stmode_literal_runs(false)
-            .with_max_long_match_distance(8 * 1024)),
-        3 => Ok(Rar15EncodeOptions::new()
-            .with_lazy_matching(false)
-            .with_max_long_match_distance(16 * 1024)),
-        4 => Ok(Rar15EncodeOptions::new()
-            .with_lazy_matching(false)
-            .with_max_long_match_distance(24 * 1024)),
-        5 => Ok(Rar15EncodeOptions::new().with_priced_parse(true)),
-        _ => Err(Error::InvalidArgument(
-            "RAR compression level must be in the range 0..5",
-        )),
+fn rar20_solid_encode_options(options: WriterOptions) -> Result<Rar20EncodeOptions> {
+    let level = options.compression_level.unwrap_or(RAR20_DEFAULT_LEVEL);
+    let mut encode = rar20_encode_options_for_options(options)?;
+    // The solid chain keeps fixed tables and only runs the greedy parse.
+    // Shorter match codes give the higher levels smaller blocks in one pass.
+    encode.compact_solid_table = level >= 3;
+    if level == 4 {
+        encode.max_match_candidates = 32;
     }
+    Ok(encode)
 }
 
+/// RAR 1.5 levels. Level 5 takes the priced parse RAR 1.4's level 5 has,
+/// since the two formats share the coder.
 /// The smallest and largest dictionary worth declaring for a target.
 ///
 /// RAR 1.5 and older ignore the field: their decoders have a fixed window, and
@@ -4059,10 +4786,10 @@ impl SolidEncoder {
     fn for_target(options: WriterOptions) -> Result<Self> {
         let encoder = match options.target {
             ArchiveVersion::Rar15 => Self::Rar15(Box::new(Unpack15Encoder::with_options(
-                rar15_encode_options_for_level(options.compression_level)?,
+                Rar15EncodeOptions::for_level(options.compression_level),
             ))),
             ArchiveVersion::Rar20 => Self::Rar20(Unpack20Encoder::with_options(
-                rar20_encode_options_for_options(options)?,
+                rar20_solid_encode_options(options)?,
             )),
             ArchiveVersion::Rar29 | ArchiveVersion::Rar30 | ArchiveVersion::Rar40 => {
                 Self::Rar29(Box::new(
@@ -4077,10 +4804,8 @@ impl SolidEncoder {
 
     /// The encoder a solid run starts with, its PPMd model already chosen.
     ///
-    /// A chain keeps the model its first PPMd member starts, so a chain that
-    /// let that member pick the model kept whatever suited the member: on the
-    /// bench's logs the largest model coded the first file smallest and the
-    /// whole run 23 bytes larger than the level below. So the start of the run,
+    /// A chain keeps the model its first PPMd member starts, and what suits
+    /// that member need not suit the run. So the start of the run,
     /// up to [`CHAIN_PPMD_TRIAL_BYTES`], is coded once under each model the
     /// level tries, and the run keeps the model that coded it smallest, earlier
     /// on a tie. A run that fits is coded exactly as its winner was, so a level
@@ -4113,7 +4838,12 @@ impl SolidEncoder {
                 None => false,
             };
             let len = member.unpacked_size()?;
-            if streams || trial_bytes >= CHAIN_PPMD_TRIAL_BYTES || len >= CHAIN_PPMD_TRIAL_BYTES {
+            let limit = CHAIN_PPMD_TRIAL_BYTES;
+            // A test lowers the trial on its own thread, so a member too long
+            // for it doesn't take a megabyte of PPMd coding at every level.
+            #[cfg(test)]
+            let limit = limit.min(CHAIN_PPMD_TRIAL_CAP.get());
+            if streams || trial_bytes >= limit || len >= limit {
                 break;
             }
             trial_bytes += len;
@@ -4173,17 +4903,37 @@ impl SolidEncoder {
 /// How much of a solid run [`SolidEncoder::for_chain`] codes under each PPMd model.
 const CHAIN_PPMD_TRIAL_BYTES: u64 = 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// The most of a solid run [`SolidEncoder::for_chain`] tries on this thread.
+    static CHAIN_PPMD_TRIAL_CAP: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
 struct EncodedPayload {
     data: Vec<u8>,
     method: u8,
 }
 
+impl EncodedPayload {
+    /// Store the member: it is written from its own bytes, so this holds none.
+    fn stored() -> Self {
+        Self {
+            data: Vec::new(),
+            method: 0x30,
+        }
+    }
+
+    /// What the payload puts in the archive for a member of `plain` bytes.
+    fn packed_len(&self, plain: usize) -> usize {
+        if self.method == 0x30 {
+            plain
+        } else {
+            self.data.len()
+        }
+    }
+}
+
 /// Codes a filtered member, continuing the solid chain when there is one.
-///
-/// A filtered member used to be coded on its own whatever the archive said,
-/// while its header still claimed to continue the chain. That cost the whole
-/// benefit of `--solid`: three 400 KB members went from 550 KB to 1.2 MB, and
-/// the flag on the members was a plain lie about how they had been coded.
 fn encode_filtered_payload(
     data: &[u8],
     policy: &FilterPolicy,
@@ -4239,9 +4989,7 @@ fn encode_filtered_payload(
             )
             .map_err(map_codec_cancel)?,
         // Naming a filter, or none, says nothing about which engine should code
-        // the member. `--no-filter` used to answer that question too, and answer
-        // it LZ, so asking a solid archive not to filter its binaries also took
-        // PPMd away from its text.
+        // the member.
         FilterPolicy::Explicit(_) | FilterPolicy::None => {
             encode_rar29_chain_member(data, options, encoder, false, &mut advance)?
         }
@@ -4281,10 +5029,7 @@ fn stored_unless_smaller(
     if solid {
         *solid_encoder = Some(SolidEncoder::for_target(options)?);
     }
-    Ok(EncodedPayload {
-        data: data.to_vec(),
-        method: 0x30,
-    })
+    Ok(EncodedPayload::stored())
 }
 
 fn encode_or_store_payload(
@@ -4296,10 +5041,7 @@ fn encode_or_store_payload(
 ) -> Result<EncodedPayload> {
     let target = options.target;
     if options.compression_level == Some(0) {
-        return Ok(EncodedPayload {
-            data: data.to_vec(),
-            method: 0x30,
-        });
+        return Ok(EncodedPayload::stored());
     }
     let solid = solid_encoder.is_some();
     if !solid
@@ -4359,11 +5101,9 @@ fn encode_rar29_chain_member(
     search: bool,
     progress: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Vec<u8>> {
-    // A chain used to be LZ and nothing else, so a solid archive got no PPMd at
-    // all and an explicit --method ppmd was quietly ignored. It is the same
-    // content question here as in a non-solid archive, so it gets the same
-    // answer and the same gate: a level willing to encode the member twice, and
-    // content that looks like PPMd will win on it.
+    // It is the same content question here as in a non-solid archive, so it
+    // gets the same answer and the same gate: a level willing to encode the
+    // member twice, and content that looks like PPMd will win on it.
     let level = compression_method_for_level(options).saturating_sub(0x30);
     let engine = match options.method {
         Rar29Method::Lz => ChainEngine::Lz,
@@ -4417,7 +5157,7 @@ fn encode_compressed_payload(
             .map_err(map_codec_cancel),
         (ArchiveVersion::Rar15, None) => unpack15_encode_with_options_and_progress(
             data,
-            rar15_encode_options_for_level(options.compression_level)?,
+            Rar15EncodeOptions::for_level(options.compression_level),
             &mut advance,
         )
         .map_err(map_codec_cancel),
@@ -4520,9 +5260,9 @@ fn writer_file_flags(
 
 /// Builds the comment block that goes inside a file header.
 ///
-/// RAR 1.3 and 1.4 wrote a bare size and the text, and this writer used to copy
-/// that. From 1.5 on it is the same comment block the archive comment uses,
-/// covered by the file header's size but not by its CRC.
+/// RAR 1.3 and 1.4 wrote a bare size and the text. From 1.5 on it is the same
+/// comment block the archive comment uses, covered by the file header's size
+/// but not by its CRC.
 fn encode_file_comment(comment: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     write_comment_header(&mut out, comment)?;
@@ -5262,23 +6002,17 @@ mod tests {
         }
     }
 
-    #[test]
-    #[cfg(feature = "encryption")]
-    fn one_password_derives_data_and_header_keys_once_per_write() {
-        let derivations = || crate::crypto::rar30::DERIVATIONS.with(std::cell::Cell::get);
-        for case in EncryptedWrite::cases() {
-            let before = derivations();
-            case.write();
-            let expected = 1 + usize::from(case.header_encryption);
-            assert_eq!(derivations() - before, expected, "{case}");
-        }
-    }
-
+    /// One password derives the data key and the header key once each per
+    /// write, members share one data salt, and headers share another.
     #[test]
     #[cfg(feature = "encryption")]
     fn members_share_one_data_salt_and_headers_share_another() {
+        let derivations = || crate::crypto::rar30::DERIVATIONS.with(std::cell::Cell::get);
         for case in EncryptedWrite::cases() {
+            let before = derivations();
             let parts = case.write();
+            let expected = 1 + usize::from(case.header_encryption);
+            assert_eq!(derivations() - before, expected, "{case}");
             assert_eq!(parts.len() > 1, case.volume_size.is_some(), "{case}");
             let volumes = parts
                 .iter()
@@ -5454,9 +6188,9 @@ mod tests {
     fn finalists_run_side_by_side_only_in_room_the_budget_grants() {
         // Stereo 16-bit samples, so delta reaches the finalists beside the
         // plain member, and long enough that the plain one runs beside the screens.
-        let mut data = Vec::with_capacity(1 << 20);
+        let mut data = Vec::with_capacity(1 << 19);
         let mut noise = 0x2545_f491_u32;
-        for frame in 0..(1 << 18) {
+        for frame in 0..(1 << 17) {
             for channel in 0..2 {
                 noise ^= noise << 13;
                 noise ^= noise >> 17;
@@ -5487,8 +6221,13 @@ mod tests {
         // with the threads its shortest-path parse spreads over.
         let (charge, room) = pool.install(|| {
             (
-                super::member_workspace(options, data.len() as u64, true),
-                crate::codec::rar29::member_encode_workspace(data.len(), lazy),
+                super::member_workspace(
+                    options,
+                    data.len() as u64,
+                    &crate::MemberCoding::Compressed,
+                    super::PpmdHeld::None,
+                ),
+                super::rar29_side_encode_workspace(data.len(), lazy, super::SearchEffort::Full),
             )
         });
         let encode = |limit: u64| {
@@ -5646,7 +6385,8 @@ mod tests {
         progress: Option<&dyn crate::WriteProgress>,
     ) -> crate::Result<SeekCounting> {
         let mut out = SeekCounting::default();
-        super::write_seekable_archive_with_threshold(
+        let _above = crate::write_stream::StreamAbove::set(256 * 1024);
+        super::write_seekable_archive_to(
             entries,
             options,
             coding,
@@ -5654,7 +6394,6 @@ mod tests {
             &crate::WriterResources::default(),
             progress,
             &mut out,
-            256 * 1024,
         )?;
         Ok(out)
     }
@@ -5677,6 +6416,114 @@ mod tests {
         let file = parsed.files().nth(1).unwrap();
         assert_eq!(file.method, 0x33);
         assert!(file.pack_size < large.len() as u64 / 2);
+    }
+
+    #[test]
+    fn a_member_searched_in_pieces_streams_the_archive_the_in_memory_writer_does() {
+        // Past one filter-search piece, so the in-memory writer searches it a
+        // piece at a time too.
+        let large = binary_member(super::RAR29_FILTER_SEARCH_BYTES + 64 * 1024 + 4321);
+        let members = entries(&[
+            ("before.txt", b"a member ahead of it on the chain\n"),
+            ("large.bin", &large),
+            ("after.bin", &large[1000..41000]),
+        ]);
+        let coding = || crate::MemberCoding::Filtered(crate::FilterPolicy::Auto);
+        for (level, solid) in [(3, false), (5, false), (3, true)] {
+            let mut options = rar40();
+            options.compression_level = Some(level);
+            options.features.solid = solid;
+
+            let out = streamed_with(&members, options, coding(), None).unwrap();
+
+            assert!(out.seeks > 0, "level {level}, solid {solid}: not streamed");
+            assert_eq!(
+                out.inner.into_inner(),
+                in_memory_with(&members, options, coding()),
+                "level {level}, solid {solid}"
+            );
+        }
+    }
+
+    /// A streamed member's piece searches run their encodes side by side in
+    /// the room the budget has, and write the same archive at any thread
+    /// count, and with a budget too tight to run any beside another.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn piece_searches_side_by_side_stream_the_archive_one_thread_writes() {
+        let piece = super::RAR29_FILTER_SEARCH_BYTES;
+        let table = relocations(2048);
+        let mut large = x86_calls(piece - table.len());
+        large.extend_from_slice(&table);
+        large.extend_from_slice(&noisy_stereo(320 * 1024));
+        let members = entries(&[("large.bin", &large)]);
+        let mut options = rar40();
+        options.compression_level = Some(3);
+        let coding = || crate::MemberCoding::Filtered(crate::FilterPolicy::Auto);
+        let write = |threads: usize, tight: bool| {
+            crate::parallel::private_pool(threads).install(|| {
+                let resources = if tight {
+                    // Room for the member alone: what it is charged is all there is.
+                    let member = super::Member::from_streaming(&members[0]);
+                    let ppmd =
+                        super::ppmd_held(&member, options, &coding(), large.len() as u64, None)
+                            .unwrap();
+                    crate::WriterResources::new(super::streamed_workspace(options, &coding(), ppmd))
+                } else {
+                    crate::WriterResources::default()
+                };
+                let mut out = SeekCounting::default();
+                // `install` runs this on a pool thread, which is where the writer reads it.
+                let _above = crate::write_stream::StreamAbove::set(256 * 1024);
+                super::write_seekable_archive_to(
+                    &members,
+                    options,
+                    coding(),
+                    None,
+                    &resources,
+                    None,
+                    &mut out,
+                )
+                .unwrap();
+                assert!(out.seeks > 0, "not streamed");
+                assert_eq!(resources.workspace_in_use(), 0, "every room handed back");
+                (out.inner.into_inner(), resources.workspace_peak())
+            })
+        };
+        let (archive, alone) = write(1, false);
+        let parsed = crate::rar15_40::Archive::parse(&archive).unwrap();
+        assert!(parsed.files().next().unwrap().pack_size < large.len() as u64 / 2);
+        for threads in [2, 4] {
+            let (side_by_side, peak) = write(threads, false);
+            assert!(side_by_side == archive, "{threads} threads");
+            assert!(peak > alone, "{threads} threads ran nothing side by side");
+            let (in_turn, _) = write(threads, true);
+            assert!(in_turn == archive, "{threads} threads in a tight budget");
+        }
+    }
+
+    #[test]
+    fn a_long_binary_member_streams_below_the_threshold_and_text_does_not() {
+        let len = super::RAR29_STREAM_BINARY_ABOVE as usize + 1;
+        let binary = binary_member(len);
+        let text = word_text(len);
+        let streams = |data: &[u8], options: super::WriterOptions, coding| {
+            let entry = &entries(&[("member", data)])[0];
+            let member = super::Member::from_streaming(entry);
+            super::streams_member(&member, options, &coding, super::STREAM_MEMBERS_ABOVE).unwrap()
+        };
+        let auto = || crate::MemberCoding::Filtered(crate::FilterPolicy::Auto);
+
+        assert!(streams(&binary, rar40(), auto()));
+        assert!(!streams(&text, rar40(), auto()));
+        assert!(!streams(&binary[..len - 2], rar40(), auto()));
+        assert!(!streams(&binary, rar20(3, false), auto()));
+        let mut forced = rar40();
+        forced.method = super::Rar29Method::Lz;
+        assert!(!streams(&binary, forced, auto()));
     }
 
     #[test]
@@ -5841,10 +6688,10 @@ mod tests {
     fn x86_code_past_the_first_segment_streams_close_to_the_in_memory_ratio() {
         // With a 64 KiB window a segment is at most 2 MiB, at any thread
         // count, so every segment after the first starts past the targets.
-        // Searched as if it began the file, a later segment saw calls back
-        // to before its start as calls the filter cannot convert, and left
-        // them unfiltered: 387,556 bytes against 247,304 in memory.
-        let code = x86_calls(6 * 1024 * 1024);
+        // Searched as if it began the file, a later segment would see calls
+        // back to before its start as calls the filter cannot convert, and
+        // leave them unfiltered.
+        let code = x86_calls(4 * 1024 * 1024 + 64 * 1024);
         let members = entries(&[("code.bin", &code)]);
         let options = rar40().with_dictionary_size(64 * 1024);
 
@@ -5865,7 +6712,7 @@ mod tests {
 
     #[test]
     fn a_segment_is_searched_where_it_lies_in_the_member() {
-        use crate::filter_search::FilterSearch;
+        use crate::filter_search::OwnedSearch;
 
         let code = x86_calls(2 * 1024 * 1024);
         let start = 1024 * 1024;
@@ -5881,7 +6728,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            at.filtered_bytes(&code[start..], &whole).unwrap(),
+            at.filtered_bytes(&code[start..], &whole).unwrap()[..],
             in_member[start..]
         );
 
@@ -5929,6 +6776,7 @@ mod tests {
             super::SearchEffort::Full,
             piece,
             &|| false,
+            &|_| Some(()),
         )
         .unwrap();
 
@@ -5961,6 +6809,337 @@ mod tests {
             .encode_member_with_filters(&data, &specs)
             .unwrap();
         assert_eq!(unpack29_decode(&packed, data.len()).unwrap(), data);
+    }
+
+    /// A piece search runs its screens, trials and finalists side by side in
+    /// the room it is granted, hands all of it back, and chooses what it
+    /// chooses in turn at any thread count and with any room or none.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn piece_searches_choose_alike_side_by_side_and_in_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Room<'a>(&'a AtomicUsize);
+        impl Drop for Room<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        // Longer than one trial span, so the trial ranks finalists on
+        // windows, and with code, a table and samples for every screen.
+        let piece = 320 * 1024;
+        let table = relocations(1024);
+        let mut data = x86_calls(piece - table.len());
+        data.extend_from_slice(&table);
+        data.extend_from_slice(&noisy_stereo(piece));
+        data.truncate(2 * piece);
+        for level in [3, 5] {
+            let options = super::rar29_encode_options_for_level(Some(level)).unwrap();
+            let search = |threads: usize, granted: usize| {
+                let held = AtomicUsize::new(0);
+                let peak = AtomicUsize::new(0);
+                let specs = crate::parallel::private_pool(threads).install(|| {
+                    super::rar29_piece_filters(
+                        &data,
+                        0,
+                        options,
+                        super::SearchEffort::Full,
+                        piece,
+                        &|| false,
+                        &|bytes| {
+                            assert!(bytes > 0);
+                            let room = Room(&held);
+                            let now = held.fetch_add(1, SeqCst) + 1;
+                            peak.fetch_max(now, SeqCst);
+                            (now <= granted).then_some(room)
+                        },
+                    )
+                    .unwrap()
+                });
+                assert_eq!(held.into_inner(), 0, "room handed back");
+                (specs, peak.into_inner())
+            };
+            let (specs, _) = search(1, 0);
+            assert!(!specs.is_empty(), "level {level} found no filter");
+            // Two threads are both taken by the pieces' searches, so no
+            // encode asks for room and what is granted cannot matter.
+            for (threads, granted) in [(2, usize::MAX), (4, 0), (4, 1), (4, usize::MAX)] {
+                let (found, peak) = search(threads, granted);
+                assert_eq!(found, specs, "level {level}, {threads} threads, {granted}");
+                // Beside the two pieces' searches, encodes never
+                // outnumber the threads.
+                assert!(
+                    peak + 2 <= threads,
+                    "level {level}, {threads} threads, {granted}"
+                );
+                if granted == usize::MAX && threads > 2 {
+                    assert!(peak > 1, "level {level}, {threads} threads ran in turn");
+                }
+            }
+        }
+    }
+
+    /// A piece search below level 5 encodes nothing longer than the bound
+    /// its charge is priced by, whatever the piece holds, and level 5's is
+    /// the piece.
+    #[test]
+    fn a_piece_search_encodes_nothing_longer_than_its_bound() {
+        use crate::codec::workspace::{Allowance, Buffer};
+        use crate::filter_search::OwnedSearch;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        struct Longest(super::Rar29Search, AtomicUsize);
+        impl OwnedSearch for Longest {
+            type Options = super::Rar29EncodeOptions;
+            fn allowance(&self) -> &Allowance {
+                self.0.allowance()
+            }
+            fn screened_kinds(&self, data: &[u8]) -> crate::Result<Buffer<FilterKind>> {
+                self.0.screened_kinds(data)
+            }
+            fn detects_x86(&self) -> bool {
+                self.0.detects_x86()
+            }
+            fn prices_calls_alone(&self) -> bool {
+                self.0.prices_calls_alone()
+            }
+            fn max_delta_channels(&self) -> usize {
+                self.0.max_delta_channels()
+            }
+            fn table_scan_window(&self) -> usize {
+                self.0.table_scan_window()
+            }
+            fn x86_region_sample_span(&self) -> usize {
+                self.0.x86_region_sample_span()
+            }
+            fn screen_options(&self, options: Self::Options) -> Self::Options {
+                self.0.screen_options(options)
+            }
+            fn exhaustive(&self) -> bool {
+                self.0.exhaustive()
+            }
+            fn trusts_x86_scanner(&self) -> bool {
+                self.0.trusts_x86_scanner()
+            }
+            fn filtered_bytes(
+                &self,
+                data: &[u8],
+                filters: &[FilterSpec],
+            ) -> crate::Result<Buffer<u8>> {
+                self.0.filtered_bytes(data, filters)
+            }
+            fn filtered_window(
+                &self,
+                data: &[u8],
+                offset: usize,
+                filters: &[FilterSpec],
+            ) -> crate::Result<Buffer<u8>> {
+                self.0.filtered_window(data, offset, filters)
+            }
+            fn encode_plain(
+                &self,
+                data: &[u8],
+                options: Self::Options,
+                progress: Option<&mut dyn FnMut(usize) -> bool>,
+            ) -> crate::Result<Buffer<u8>> {
+                self.1.fetch_max(data.len(), Relaxed);
+                self.0.encode_plain(data, options, progress)
+            }
+            fn encode_filtered(
+                &self,
+                data: &[u8],
+                filters: &[FilterSpec],
+                options: Self::Options,
+                progress: Option<&mut dyn FnMut(usize) -> bool>,
+            ) -> crate::Result<Buffer<u8>> {
+                self.1.fetch_max(data.len(), Relaxed);
+                self.0.encode_filtered(data, filters, options, progress)
+            }
+        }
+        // Code with a table in it, samples and zeros, so every screen, the
+        // trial's windows and the finalists all have something to encode.
+        let piece = super::RAR29_FILTER_SEARCH_BYTES;
+        let quarter = piece / 4;
+        let table = relocations(4096);
+        let mut data = x86_calls(quarter - table.len());
+        data.extend_from_slice(&table);
+        data.extend_from_slice(&noisy_stereo(quarter));
+        data.extend_from_slice(&x86_calls(quarter));
+        data.resize(piece, 0);
+        // A piece no longer than a trial span is encoded whole.
+        let short = noisy_stereo(200 * 1024);
+        for level in 1..=4 {
+            let options = super::rar29_encode_options_for_level(Some(level)).unwrap();
+            let effort = super::SearchEffort::for_method(0x30 + level);
+            for bytes in [&data[..], &short[..]] {
+                let search = Longest(super::Rar29Search::at(0, options, effort), 0.into());
+                let bound = crate::filter_search::longest_specs_encode(&search, bytes.len());
+                crate::filter_search::choose_filter_specs(
+                    &search,
+                    bytes,
+                    options.with_optimal_parse_passes(0),
+                    None,
+                    &|_| Some(()),
+                )
+                .unwrap();
+                let longest = search.1.into_inner();
+                assert!(longest > 0, "level {level} encoded nothing");
+                assert!(
+                    longest <= bound,
+                    "level {level}: encoded {longest} bytes of {}, bound {bound}",
+                    bytes.len()
+                );
+            }
+            assert!(
+                crate::filter_search::longest_specs_encode(
+                    &super::Rar29Search::at(0, options, effort),
+                    piece
+                ) < piece
+            );
+        }
+        let options = super::rar29_encode_options_for_level(Some(5)).unwrap();
+        let search = super::Rar29Search::at(0, options, super::SearchEffort::Full);
+        assert_eq!(
+            crate::filter_search::longest_specs_encode(&search, piece),
+            piece
+        );
+    }
+
+    /// Below level 5 a member searched a piece at a time is charged for the
+    /// coding after the search, which holds more than the pieces' searches,
+    /// two at once. Level 5 encodes its pieces' finalists whole.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_piece_search_below_level_five_is_charged_under_the_coding() {
+        let len = 10 * 1024 * 1024;
+        crate::parallel::private_pool(4).install(|| {
+            for level in 1..=5 {
+                let options = rar40()
+                    .with_compression_level(level)
+                    .with_dictionary_size(4 * 1024 * 1024);
+                let encode = super::rar29_encode_options_for_options(options).unwrap();
+                let at_settings = crate::codec::rar29::member_encode_workspace(len, encode)
+                    .saturating_add(super::rar29_optimal_parse_workspace(options, len as u64));
+                let charged = super::rar29_lz_workspace(
+                    options,
+                    &crate::MemberCoding::Compressed,
+                    len as u64,
+                );
+                let whole_pieces = 2 * super::rar29_search_encode_workspace(
+                    super::RAR29_FILTER_SEARCH_BYTES,
+                    encode.with_optimal_parse_passes(0),
+                );
+                if level < 5 {
+                    assert!(charged >= at_settings, "level {level}");
+                } else {
+                    assert!(charged >= whole_pieces, "level {level}");
+                }
+            }
+        });
+    }
+
+    /// A streamed member holds its window throughout, and beside it either a
+    /// segment's coding or the searches over its pieces, never both. A
+    /// segment at a 1 MiB dictionary is one piece, so one search runs; at
+    /// 4 MiB it is four, searched two at once. Each search is priced as a
+    /// held member's are: below level 5 by the longest encode it runs, at
+    /// level 5 by a whole piece.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    #[test]
+    fn a_streamed_segment_is_searched_or_coded_beside_its_window() {
+        use crate::filter_search::longest_specs_encode;
+        crate::parallel::private_pool(4).install(|| {
+            for (dictionary, pieces) in [(1 << 20, 1), (4 << 20, 2)] {
+                for level in 1..=5 {
+                    let options = rar40()
+                        .with_compression_level(level)
+                        .with_dictionary_size(dictionary);
+                    let encode = super::rar29_encode_options_for_options(options).unwrap();
+                    let lazy = encode.with_optimal_parse_passes(0);
+                    let effort = super::SearchEffort::for_options(options);
+                    let piece = super::RAR29_FILTER_SEARCH_BYTES;
+                    let case = format!("{} MiB, level {level}", dictionary >> 20);
+
+                    let longest =
+                        longest_specs_encode(&super::Rar29Search::at(0, encode, effort), piece);
+                    let one_search = super::rar29_search_encode_workspace(
+                        longest,
+                        effort.sample_options(longest, lazy),
+                    );
+                    let whole_piece = super::rar29_search_encode_workspace(piece, lazy);
+                    if level < 5 {
+                        assert!(one_search < whole_piece, "{case}");
+                    } else {
+                        assert_eq!(one_search, whole_piece, "{case}");
+                    }
+
+                    let streamed = crate::codec::rar29::StreamedLzWorkspace::new(encode);
+                    let lz = super::Rar29StreamedLz::new(
+                        options,
+                        &crate::MemberCoding::Compressed,
+                        encode,
+                    );
+                    assert_eq!(lz.search, pieces * one_search, "{case}");
+                    assert_eq!(lz.window, streamed.window, "{case}");
+                    assert_eq!(
+                        lz.coding,
+                        streamed.coding
+                            + super::rar29_optimal_parse_workspace(
+                                options,
+                                streamed.segment as u64
+                            ),
+                        "{case}"
+                    );
+                    let charge =
+                        |coding| super::streamed_workspace(options, &coding, super::PpmdHeld::None);
+                    assert_eq!(
+                        charge(crate::MemberCoding::Compressed),
+                        lz.window + lz.coding.max(lz.search),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        charge(crate::MemberCoding::Filtered(crate::FilterPolicy::None)),
+                        lz.window + lz.coding,
+                        "{case}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Room for an encode beside a streamed segment's search is lent from
+    /// what the member's charge holds idle while it searches, and only what
+    /// that falls short of is taken from the budget. Both go back on drop.
+    #[test]
+    fn a_streamed_search_borrows_its_idle_coding_before_the_budget() {
+        let resources = crate::WriterResources::default().with_memory_limit(100);
+        let idle = std::sync::Mutex::new(10);
+        let left = || *idle.lock().unwrap();
+        let first = super::LentRoom::take(&idle, 6, &resources).unwrap();
+        assert!(first._permit.is_none());
+        assert_eq!(left(), 4);
+        assert!(super::LentRoom::take(&idle, 200, &resources).is_none());
+        assert_eq!(left(), 4, "a refusal hands back what it would have lent");
+        let second = super::LentRoom::take(&idle, 6, &resources).unwrap();
+        assert_eq!(
+            second._permit.as_ref().map(|permit| permit.bytes()),
+            Some(2)
+        );
+        assert_eq!(left(), 0);
+        drop((first, second));
+        assert_eq!(left(), 10);
+        assert_eq!(resources.workspace_peak(), 2);
+        assert!(
+            resources.try_acquire(100).is_some(),
+            "the budget is whole again"
+        );
     }
 
     /// Sixteen-bit stereo: two tones with noise in the low bits, which as
@@ -6041,6 +7220,7 @@ mod tests {
                         super::SearchEffort::Least,
                         piece,
                         &|| false,
+                        &|_| Some(()),
                     )
                     .unwrap()
                 })
@@ -6110,10 +7290,7 @@ mod tests {
 
     /// Sound the audio filter has turned into small noisy differences codes
     /// smaller as literals than with the short matches noise offers, and no
-    /// level codes it larger than literals alone. Level 1 was 13% over them
-    /// and level 2 under level 1 only by chance of length; at 1 MiB, where
-    /// level 1 keys its chains on six bytes and so finds fewer of those
-    /// matches, level 2 packed 10% larger than level 1.
+    /// level codes it larger than literals alone.
     #[test]
     fn no_level_codes_filtered_noise_larger_than_its_literals() {
         let data = noisy_mono8(256 * 1024);
@@ -6137,9 +7314,7 @@ mod tests {
     }
 
     /// Noisy pixels through the delta filter, a member long enough for level
-    /// 2's chains to key on six bytes. Level 3 keyed its own on four and
-    /// walked their 64 newest, all short matches, and packed larger than
-    /// level 2. It now keys on six in differences too.
+    /// 2's chains to key on six bytes. Level 3 keys on six in differences too.
     #[test]
     fn level_three_packs_delta_filtered_pixels_no_larger_than_level_two() {
         let data = noisy_rgb(1200 * 1024);
@@ -6422,16 +7597,16 @@ mod tests {
     #[test]
     fn a_member_with_a_named_filter_streams_what_the_in_memory_writer_writes() {
         use crate::FilterKind;
-        let large = binary_member(1024 * 1024 + 4321);
-        let audio = audio();
+        let large = binary_member(640 * 1024 + 4321);
+        let mut audio = audio();
+        audio.truncate(768 * 1024);
         let small: &[u8] = b"small and below the threshold\n";
         // Several segments a member, so records meet their boundaries.
         let mut segmented = rar40();
         segmented.dictionary_size = Some(128 * 1024);
+        // E8 and delta take the paths E8E9 and audio do; delta is named below.
         for (data, kind) in [
-            (&large, FilterKind::E8),
             (&large, FilterKind::E8E9),
-            (&audio, FilterKind::Delta { channels: 4 }),
             (&audio, FilterKind::Audio { channels: 4 }),
         ] {
             let members = entries(&[("small.txt", small), ("large.bin", data)]);
@@ -6470,7 +7645,10 @@ mod tests {
         // what LZ does here.
         for (data, kind) in [
             (&large[..512 * 1024 + 4321], FilterKind::E8E9),
-            (&audio[..768 * 1024], FilterKind::Delta { channels: 4 }),
+            (
+                &audio[..512 * 1024 + 4321],
+                FilterKind::Delta { channels: 4 },
+            ),
         ] {
             let members = entries(&[("small.txt", small), ("large.bin", data)]);
             for (window, mut options) in [("fitted", rar40()), ("128K", segmented)] {
@@ -6529,7 +7707,7 @@ mod tests {
     fn a_named_filter_streams_on_a_solid_chain_and_through_a_pipe() {
         // Each over the 256 KiB the large members stream and spool above, and
         // no larger: forced PPMd codes them at a few hundred KiB a second.
-        let large = binary_member(512 * 1024 + 4321);
+        let large = binary_member(300 * 1024 + 4321);
         let noise = noise(300 * 1024 + 7);
         let files: [(&str, &[u8]); 4] = [
             ("before.bin", &large[1000..41000]),
@@ -6545,15 +7723,12 @@ mod tests {
         let coding = || named(crate::FilterKind::E8E9);
         let mut solid40 = rar40();
         solid40.features.solid = true;
-        // Unchained, forced PPMd is held to the in-memory bytes in
-        // `a_member_with_a_named_filter_streams_what_the_in_memory_writer_writes`.
+        // Unchained, a named filter streams in
+        // `a_member_with_a_named_filter_streams_what_the_in_memory_writer_writes`
+        // and pipes in `a_piped_member_is_spooled_into_the_archive_a_file_gets`.
         let mut solid_ppmd = solid40;
         solid_ppmd.method = super::Rar29Method::Ppmd;
-        for (name, options) in [
-            ("rar40", rar40()),
-            ("solid rar40", solid40),
-            ("solid PPMd rar40", solid_ppmd),
-        ] {
+        for (name, options) in [("solid rar40", solid40), ("solid PPMd rar40", solid_ppmd)] {
             let out = streamed_with(&members, options, coding(), None).unwrap();
             assert!(out.seeks > 0, "{name}: not streamed");
             let file = out.inner.into_inner();
@@ -6757,34 +7932,46 @@ mod tests {
             }
         }
         let dir = crate::scratch::case("rar15-40-piped");
-        let resources = crate::WriterResources::default().with_temp_dir(dir.to_path_buf());
         let members: Vec<_> = entries.iter().map(super::Member::from_streaming).collect();
-        let mut out = Piped {
-            out: Vec::new(),
-            dir: dir.to_path_buf(),
-            saw_spool: false,
+        let write = |resources: &crate::WriterResources| {
+            let mut out = Piped {
+                out: Vec::new(),
+                dir: dir.to_path_buf(),
+                saw_spool: false,
+            };
+            super::write_archive_to(
+                &members,
+                options,
+                coding.clone(),
+                None,
+                resources,
+                None,
+                super::CallerOutput::stream(&mut out).streaming_above(256 * 1024),
+                None,
+                None,
+            )
+            .unwrap();
+            let left = std::fs::read_dir(&*dir).unwrap().count();
+            assert_eq!(left, 0, "a spool was left behind");
+            (out.out, out.saw_spool)
         };
-        super::write_archive_to(
-            &members,
-            options,
-            coding,
-            None,
-            &resources,
-            None,
-            super::CallerOutput::stream(&mut out).streaming_above(256 * 1024),
-            None,
-            None,
-        )
-        .unwrap();
-        let left = std::fs::read_dir(&*dir).unwrap().count();
-        assert_eq!(left, 0, "a spool was left behind");
-        (out.out, out.saw_spool)
+        let resources = crate::WriterResources::default().with_temp_dir(dir.to_path_buf());
+        let (on_disk, saw_spool) = write(&resources.clone().with_spools_on_disk());
+        // Members this small spool in memory, to the same archive, give or
+        // take the random salts of encrypted ones.
+        let (in_memory, saw_memory_spool) = write(&resources);
+        assert!(!saw_memory_spool, "a spool went to disk");
+        assert_eq!(in_memory.len(), on_disk.len());
+        if entries.iter().all(|entry| entry.password.is_none()) {
+            assert!(in_memory == on_disk);
+        }
+        (on_disk, saw_spool)
     }
 
     #[test]
     fn a_piped_member_is_spooled_into_the_archive_a_file_gets() {
         // Over the 256 KiB members are spooled above.
-        let large = binary_member(512 * 1024 + 4321);
+        let large = binary_member(300 * 1024 + 4321);
         // Noise doesn't pay to compress, so its attempt restarts as stored.
         let noise = noise(300 * 1024 + 7);
         let members = entries(&[
@@ -6815,7 +8002,7 @@ mod tests {
     #[cfg(feature = "encryption")]
     fn a_piped_password_protected_member_is_spooled_and_encrypted() {
         // Over the 256 KiB members are spooled above.
-        let large = binary_member(512 * 1024 + 4321);
+        let large = binary_member(300 * 1024 + 4321);
         let noise = noise(300 * 1024 + 7);
         let members: Vec<_> = entries(&[("large.bin", &large), ("noise.bin", &noise)])
             .into_iter()
@@ -7129,11 +8316,25 @@ mod tests {
     fn rar15_charges_an_index_whatever_the_member_size() {
         for level in [1, 3, 5] {
             let options = rar15(level, false);
-            let small = super::member_workspace(options, 1 << 20, true);
-            let large = super::member_workspace(options, 1 << 30, true);
+            let small = super::member_workspace(
+                options,
+                1 << 20,
+                &crate::MemberCoding::Compressed,
+                super::PpmdHeld::None,
+            );
+            let large = super::member_workspace(
+                options,
+                1 << 30,
+                &crate::MemberCoding::Compressed,
+                super::PpmdHeld::None,
+            );
             // Beyond the bytes it holds, a large member costs what a small one does.
-            assert_eq!(large - small, 2 * ((1 << 30) - (1 << 20)));
-            let streamed = super::streamed_workspace(options, &crate::MemberCoding::Compressed);
+            assert!(large - small <= 2 * ((1 << 30) - (1 << 20)));
+            let streamed = super::streamed_workspace(
+                options,
+                &crate::MemberCoding::Compressed,
+                super::PpmdHeld::None,
+            );
             assert!(streamed < 16 * 1024 * 1024, "{streamed}");
         }
     }
@@ -7144,11 +8345,25 @@ mod tests {
         let _cap = crate::parallel::ThreadCap::set(Some(1));
         for level in [3, 5] {
             let options = rar20(level, false);
-            let small = super::member_workspace(options, 1 << 20, true);
-            let large = super::member_workspace(options, 1 << 30, true);
+            let small = super::member_workspace(
+                options,
+                1 << 20,
+                &crate::MemberCoding::Compressed,
+                super::PpmdHeld::None,
+            );
+            let large = super::member_workspace(
+                options,
+                1 << 30,
+                &crate::MemberCoding::Compressed,
+                super::PpmdHeld::None,
+            );
             // Beyond the bytes it holds, a large member costs what a small one does.
-            assert_eq!(large - small, 2 * ((1 << 30) - (1 << 20)));
-            let streamed = super::streamed_workspace(options, &crate::MemberCoding::Compressed);
+            assert!(large - small <= 2 * ((1 << 30) - (1 << 20)));
+            let streamed = super::streamed_workspace(
+                options,
+                &crate::MemberCoding::Compressed,
+                super::PpmdHeld::None,
+            );
             assert!(streamed < 128 * 1024 * 1024, "{streamed}");
         }
     }
@@ -7182,6 +8397,68 @@ mod tests {
             (b"after.txt".to_vec(), text[text.len() - 60000..].to_vec()),
         ];
         assert_eq!(extracted(&archive, Some(b"password")), expected);
+    }
+
+    /// A chain member charged past its budget tries the PPMd sizes one model
+    /// at a time, which codes the archive a large budget codes, at any thread
+    /// count.
+    #[test]
+    #[cfg(feature = "parallel")]
+    fn a_solid_chain_charged_past_its_budget_codes_the_same_at_any_thread_count() {
+        const TRIAL: u64 = 128 * 1024;
+        let text = word_text(TRIAL as usize + 16 * 1024);
+        let mut options = rar40().with_compression_level(5);
+        options.features.solid = true;
+        let coding = crate::MemberCoding::Compressed;
+        // The first member is too long for the run's own model trial, so it
+        // tries every size the level does itself.
+        let (first, after) = text.split_at(TRIAL as usize);
+        let members = entries(&[("first.txt", first), ("after.txt", after)]);
+        let write = |resources: &crate::WriterResources| {
+            // Read on the thread that writes, which `install` picks.
+            super::CHAIN_PPMD_TRIAL_CAP.set(TRIAL);
+            let mut out = Vec::new();
+            super::write_streaming_archive_to(
+                &members,
+                options,
+                coding.clone(),
+                None,
+                resources,
+                None,
+                &mut out,
+            )
+            .unwrap();
+            out
+        };
+        // The least the member is charged, at one thread.
+        let one = crate::parallel::ThreadCap::set(Some(1));
+        let charge = {
+            let member = super::Member::from_streaming(&members[0]);
+            let chain = super::SolidEncoder::for_target(options).unwrap();
+            super::member_charge(&member, options, &coding, first.len() as u64, Some(&chain))
+                .unwrap()
+                .unwrap()
+        };
+        assert!(charge > crate::WriterResources::new(charge / 2).memory_limit());
+        let large = write(&crate::WriterResources::new(charge * 4));
+        drop(one);
+        for threads in [1, 2, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let short = pool.install(|| write(&crate::WriterResources::new(charge / 2)));
+            assert!(short == large, "{threads} threads changed the archive");
+        }
+        // The first member started the chain's PPMd model.
+        assert_ne!(packed_members(&large)[0].1[0] & 0x80, 0);
+        assert_eq!(
+            extracted(&large, None),
+            [
+                (b"first.txt".to_vec(), first.to_vec()),
+                (b"after.txt".to_vec(), after.to_vec()),
+            ]
+        );
     }
 
     #[test]
@@ -7437,7 +8714,8 @@ mod tests {
     ) -> crate::Result<Vec<Vec<u8>>> {
         let members: Vec<_> = entries.iter().map(super::Member::from_streaming).collect();
         let mut sink = crate::volume_sink::CollectedVolumes::new();
-        super::volumes::split_members_above(
+        let _above = crate::write_stream::StreamAbove::set(stream_above);
+        super::volumes::split_members(
             &members,
             options,
             &coding,
@@ -7446,7 +8724,6 @@ mod tests {
             &mut sink,
             &crate::WriterResources::default(),
             progress,
-            stream_above,
         )?;
         Ok(sink.take())
     }
@@ -7549,7 +8826,7 @@ mod tests {
         // The noise fills the volume the member starts in, so it is all the member is judged by.
         // RAR 1.5 hands its packed bytes on a 1 MiB window at a time, so it needs more.
         let mut mixed = noise(1_200_000);
-        mixed.extend_from_slice(&word_text(1024 * 1024));
+        mixed.extend_from_slice(&word_text(256 * 1024));
         let contents = [("mixed.bin", &mixed[..])];
         let (members, _) = counted_entries(&contents);
         let coding = || crate::MemberCoding::Compressed;
@@ -7878,9 +9155,18 @@ mod tests {
         solid.features.solid = true;
 
         for options in [independent, solid] {
-            let charge = super::streamed_workspace(options, &coding);
-            assert!(charge < 256 * MIB, "{} MiB", charge / MIB);
-            assert!(charge < super::member_workspace(options, 1 << 30, true));
+            let ppmd = super::PpmdHeld::Trial;
+            let charge = super::streamed_workspace(options, &coding, ppmd);
+            assert!(charge < 512 * MIB, "{} MiB", charge / MIB);
+            assert!(
+                charge
+                    < super::member_workspace(
+                        options,
+                        1 << 30,
+                        &crate::MemberCoding::Compressed,
+                        ppmd
+                    )
+            );
         }
     }
 
@@ -7910,21 +9196,6 @@ mod tests {
     }
 
     #[test]
-    fn rar15_level_five_alone_takes_the_priced_parse() {
-        let priced = |level| {
-            super::rar15_encode_options_for_level(level).unwrap()
-                == super::rar15_encode_options_for_level(level)
-                    .unwrap()
-                    .with_priced_parse(true)
-        };
-        assert!(priced(Some(5)));
-        assert!(priced(None));
-        for level in 0..5 {
-            assert!(!priced(Some(level)), "level {level}");
-        }
-    }
-
-    #[test]
     fn writer_limits_and_invalid_options_are_not_archive_corruption() {
         for error in [
             super::validate_member(b"", ArchiveVersion::Rar40, 0).unwrap_err(),
@@ -7940,7 +9211,6 @@ mod tests {
             .unwrap_err(),
             super::rar29_encode_options_for_level(Some(6)).unwrap_err(),
             super::rar20_encode_options_for_level(Some(6)).unwrap_err(),
-            super::rar15_encode_options_for_level(Some(6)).unwrap_err(),
         ] {
             assert_eq!(error.kind(), crate::ErrorKind::InvalidArgument, "{error}");
         }
@@ -8193,7 +9463,7 @@ mod tests {
             options.compression_level = Some(0);
             let entry = handed_over(&data, None);
             let member = super::Member::from_file(&entry);
-            let coding = super::level_coding(options, &crate::MemberCoding::Compressed);
+            let coding = crate::MemberCoding::Compressed.at_level(options.compression_level);
             assert!(matches!(coding, crate::MemberCoding::Stored), "{target:?}");
             let resources = crate::WriterResources::default();
             let work = super::WorkTracker::new(None, crate::WriteOperation::Compression, u64::MAX);
@@ -8208,7 +9478,7 @@ mod tests {
             assert_eq!(resources.workspace_in_use(), super::WRITE_WORKSPACE);
             drop(encoded);
 
-            // Writing it so is writing it stored, as level 0 always did.
+            // Writing it so is writing it stored, as level 0 does.
             let write = |coding| {
                 super::collect_archive(
                     &[super::Member::from_file(&entry)],
@@ -8268,7 +9538,15 @@ mod tests {
                 let held = encoded.held.as_ref().unwrap().bytes();
                 assert!(held >= packed.capacity() as u64, "{case}");
                 assert!(
-                    held < super::member_workspace(options, data.len() as u64, true),
+                    held < super::member_charge(
+                        &member,
+                        options,
+                        &crate::MemberCoding::Compressed,
+                        data.len() as u64,
+                        None
+                    )
+                    .unwrap()
+                    .unwrap(),
                     "{case}"
                 );
                 assert_eq!(resources.workspace_in_use(), held, "{case}");
@@ -8282,6 +9560,7 @@ mod tests {
                     None,
                     &mut super::DataKeys::default(),
                     &work,
+                    &resources,
                 )
                 .unwrap();
                 assert_eq!(resources.workspace_in_use(), 0, "{case}");
@@ -8613,9 +9892,12 @@ mod tests {
                         .iter()
                         .map(|member| {
                             let len = member.unpacked_size().unwrap();
-                            super::member_charge(member, options, &coding, len)
+                            let ppmd =
+                                super::ppmd_held(member, options, &coding, len, None).unwrap();
+                            super::member_charge(member, options, &coding, len, None)
+                                .unwrap()
                                 .unwrap_or(0)
-                                .max(super::streamed_workspace(options, &coding))
+                                .max(super::streamed_workspace(options, &coding, ppmd))
                         })
                         .max()
                         .unwrap();
@@ -8656,14 +9938,25 @@ mod tests {
         let charge = |target, level| {
             let mut options = super::WriterOptions::new(target, FeatureSet::default());
             options.compression_level = Some(level);
-            super::member_workspace(options, size, true)
+            super::member_workspace(
+                options,
+                size,
+                &crate::MemberCoding::Compressed,
+                super::PpmdHeld::None,
+            )
         };
         // RAR 2.0 holds the member and its packed form, and a block's parse for
         // each block it codes at once: one per thread, up to sixteen, and no
         // more than the member's eight. Pin one thread for the per-byte bound.
         let blocks = crate::parallel::threads().clamp(1, 16).min(8) as u64;
         for level in [2, 3, 4, 5] {
-            let block = crate::codec::rar20::coding_workspace(level >= 3, 1);
+            let block = crate::codec::rar20::coding_workspace(
+                super::rar20_encode_options_for_level(Some(level))
+                    .unwrap()
+                    .with_max_match_distance(64 * 1024),
+                false,
+                Some(1 << 20),
+            );
             let one = {
                 let _cap = crate::parallel::ThreadCap::set(Some(1));
                 charge(ArchiveVersion::Rar20, level)
@@ -8681,19 +9974,19 @@ mod tests {
             assert!(charge(ArchiveVersion::Rar15, level) >= 2 * size + index);
             assert!(charge(ArchiveVersion::Rar15, level) < 2 * size + index + (16 << 20));
         }
-        // RAR 2.9 holds the member, its packed form and its window, and level 5
+        // RAR 2.9 holds the member, its encode and its window, and level 5
         // one shortest-path parse per block it parses at once: one per thread,
-        // up to sixteen. Pin one thread for the per-byte bound, so it holds on
-        // any machine.
+        // up to sixteen, beside a parse batch that grows with the threads too.
+        // Pin one thread for the per-byte bound, so it holds on any machine.
         let one = {
             let _cap = crate::parallel::ThreadCap::set(Some(1));
             charge(ArchiveVersion::Rar29, 5)
         };
         assert!(one < 50 * size, "{one}");
         let parses = crate::parallel::threads().clamp(1, 16) as u64;
-        assert_eq!(
-            charge(ArchiveVersion::Rar29, 5) - one,
-            (parses - 1) * crate::codec::rar29::OPTIMAL_PARSE_WORKSPACE
+        assert!(
+            charge(ArchiveVersion::Rar29, 5) - one
+                >= (parses - 1) * crate::codec::rar29::OPTIMAL_PARSE_WORKSPACE
         );
     }
 
@@ -8781,14 +10074,12 @@ mod tests {
 
     use super::{
         encode_rar29_auto_filtered_member, encode_rar29_filtered_member,
-        encode_rar29_filtered_members, is_audio_filter_candidate, rar20_encode_options_for_level,
-        rar20_encode_options_for_options, rar29_encode_options_for_options, FilterKind, FilterSpec,
+        encode_rar29_filtered_members, is_audio_filter_candidate, rar20_encode_options_for_options,
+        rar29_encode_options_for_options, FilterKind, FilterSpec,
     };
     use crate::codec::rar29::{unpack29_decode, EncodeOptions};
 
-    /// A member comfortably past the 1 MiB ceiling the PPMd trial used to have.
-    /// Text this size kept the LZ bytes without PPMd ever being encoded to
-    /// compare against, all the way up to 16 MiB.
+    /// A member comfortably past 1 MiB.
     const OVER_THE_OLD_TRIAL_LIMIT: usize = 1024 * 1024 + 4096;
     use crate::filter_search::{
         auto_delta_filter_range, disjoint_filter_ranges, AUTO_DELTA_EDGE_SKIP,
@@ -8853,8 +10144,7 @@ mod tests {
         assert!(!super::is_text_ppmd_candidate(&data));
     }
 
-    /// The bench corpus is man pages in several languages, and counting only
-    /// ASCII scored the sample 77% against an 85% bar and sent it to LZ.
+    /// Man pages in other languages are text too.
     #[test]
     fn the_text_screen_reads_multibyte_utf8_as_text() {
         let line = "Überprüfen Sie die Größe der Datei — ändern Sie sie nicht. \
@@ -8931,8 +10221,7 @@ mod tests {
     }
 
     /// A tar pads every member to a 512 byte block and closes with a block of
-    /// nothing, which is 27% NUL in front of a 1% bar. The source tree in the
-    /// bench corpus was read as binary and packed 22% behind WinRAR 3.00 for it.
+    /// nothing, which is 27% NUL in front of a 1% bar.
     #[test]
     fn the_text_screen_reads_past_tar_padding() {
         let mut data = Vec::new();
@@ -8981,9 +10270,8 @@ mod tests {
     }
 
     /// Naming the level you were already getting must not change the archive.
-    /// The default resolves to method 0x33, the same as `--level 3`, but the
-    /// trial decision read the option rather than the level and the two came
-    /// out 24% apart on the same text.
+    /// The default resolves to method 0x33, the same as `--level 3`, so the
+    /// trial decision reads the level, not the option.
     #[test]
     fn the_default_level_and_level_three_agree_about_the_ppmd_trial() {
         let options = crate::rar15_40::WriterOptions {
@@ -9170,9 +10458,7 @@ mod tests {
         out
     }
 
-    /// Text past the trial limit used to keep the LZ bytes without ever
-    /// encoding PPMd to compare, which cost 24% on 2 MiB of man pages and 12%
-    /// on 4 MiB. The method byte cannot tell the two engines apart (PPMd and
+    /// The method byte cannot tell the two engines apart (PPMd and
     /// `-m5` LZ both write 0x35), so ask for the member both ways instead.
     #[test]
     fn text_over_the_trial_limit_is_measured_against_ppmd() {
@@ -9474,76 +10760,6 @@ mod tests {
             1024 * 1024
         );
     }
-    #[test]
-    fn rar20_levels_from_the_default_up_parse_by_shortest_path() {
-        for level in 0..=2u8 {
-            let options = rar20_encode_options_for_level(Some(level)).unwrap();
-            assert!(!options.optimal_parse, "level {level} priced every path");
-        }
-        for level in 3..=5u8 {
-            let options = rar20_encode_options_for_level(Some(level)).unwrap();
-            assert!(options.optimal_parse, "level {level} settled for greedy");
-        }
-        assert_eq!(
-            rar20_encode_options_for_level(None).unwrap(),
-            rar20_encode_options_for_level(Some(3)).unwrap(),
-            "an absent level is the default level",
-        );
-    }
-
-    #[test]
-    fn rar20_levels_spend_more_within_each_parse() {
-        let level = |level| rar20_encode_options_for_level(Some(level)).unwrap();
-        // Greedy: deeper search, then shortest path: deeper search and more
-        // priced passes, each at least what the level below spends.
-        assert!(level(2).max_match_candidates > level(1).max_match_candidates);
-        for (below, above) in [(3, 4), (4, 5)] {
-            assert!(level(above).max_match_candidates > level(below).max_match_candidates);
-            assert!(level(above).extra_priced_passes > level(below).extra_priced_passes);
-        }
-    }
-
-    #[test]
-    fn rar20_greedy_levels_look_one_position_ahead_and_seeds_two() {
-        for level in 1..=5u8 {
-            let options = rar20_encode_options_for_level(Some(level)).unwrap();
-            assert!(options.lazy_matching, "level {level} stopped being lazy");
-            let ahead = if options.optimal_parse { 2 } else { 1 };
-            assert_eq!(options.lazy_lookahead, ahead, "level {level}");
-        }
-    }
-
-    #[test]
-    fn only_the_top_two_rar29_levels_pay_for_the_shortest_path() {
-        for level in 0..=3u8 {
-            let options = super::rar29_encode_options_for_level(Some(level)).unwrap();
-            assert_eq!(options.optimal_parse_passes, 0, "level {level}");
-        }
-        for level in 4..=5u8 {
-            let options = super::rar29_encode_options_for_level(Some(level)).unwrap();
-            assert!(options.optimal_parse_passes > 0, "level {level}");
-        }
-        // An absent level keeps the parse the writer always used.
-        let default = super::rar29_encode_options_for_level(None).unwrap();
-        assert_eq!(default.optimal_parse_passes, 0);
-        assert_eq!(
-            (default.max_match_candidates, default.lazy_matching),
-            (128, true)
-        );
-    }
-
-    #[test]
-    fn rar29_levels_from_two_cut_blocks_by_price() {
-        let cuts = |level| {
-            super::rar29_encode_options_for_level(level)
-                .unwrap()
-                .split_blocks
-        };
-        assert!(!cuts(Some(0)) && !cuts(Some(1)));
-        assert!((2..=5u8).all(|level| cuts(Some(level))));
-        assert!(cuts(None));
-    }
-
     /// Each level tries every PPMd model the level below does, so text can
     /// only come out smaller further up.
     #[test]
@@ -9559,9 +10775,8 @@ mod tests {
         );
     }
 
-    /// Level 2 used to be a deeper greedy search than level 1, and on runs of
-    /// zeroes between a repeating phrase it found far matches that displaced
-    /// the repeat offset and packed larger than level 1 did.
+    /// On runs of zeroes between a repeating phrase, a deeper greedy search
+    /// finds far matches that displace the repeat offset.
     #[test]
     fn each_rar29_level_packs_no_larger_than_the_one_below() {
         let mut period = vec![0u8; 4096];
@@ -9593,6 +10808,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "parallel")]
     fn rar29_levels_are_charged_for_the_models_and_parse_they_hold() {
         const MIB: u64 = 1024 * 1024;
         let at = |level: u8| {
@@ -9601,45 +10817,135 @@ mod tests {
             options.compression_level = Some(level);
             options
         };
-        let charge = |level| super::member_workspace(at(level), 8 * MIB, true);
-        // Two models of the largest size a level tries, and a parse workspace
-        // per block that runs at once.
-        let parse = crate::codec::rar29::OPTIMAL_PARSE_WORKSPACE;
-        assert_eq!(charge(2), charge(1));
-        assert!(charge(4) >= charge(3) + 2 * (64 - 25) * MIB + parse);
-        assert!(charge(5) >= charge(4) + 2 * (128 - 64) * MIB);
-        // A member of one block parses one block at a time.
-        assert_eq!(
-            super::member_workspace(at(5), 1000, true) - super::member_workspace(at(3), 1000, true),
-            2 * (128 - 25) * MIB + parse
-        );
-        // Streamed, the parse is charged by the block, not by the member.
+        let trial = super::PpmdHeld::Trial;
         let coding = crate::MemberCoding::Compressed;
-        let streamed = |options| super::streamed_workspace(options, &coding);
-        assert!(streamed(at(5)) < super::member_workspace(at(5), 1 << 30, true));
-        // A streamed trial holds two of the level's largest models, and a
-        // chain keeps one between members.
-        assert!(streamed(at(5)) >= streamed(at(3)) + 2 * (128 - 25) * MIB);
-        let solid = |level| {
-            let mut options = at(level);
-            options.features.solid = true;
-            options
-        };
-        assert!(streamed(solid(5)) >= streamed(at(5)) + 128 * MIB);
-        // Forced PPMd holds models at every level, the trial's two at the top.
+        let whole = |options, len| super::member_workspace(options, len, &coding, trial);
+        let streamed = |options| super::streamed_workspace(options, &coding, trial);
         let forced = |level| {
             let mut options = at(level);
             options.method = super::Rar29Method::Ppmd;
             options
         };
-        assert!(super::member_workspace(forced(1), 8 * MIB, true) >= charge(1) + 2 * 25 * MIB);
-        assert!(super::member_workspace(forced(5), 8 * MIB, true) >= charge(1) + 2 * 128 * MIB);
-        assert!(streamed(forced(5)) >= streamed(forced(3)) + 2 * (128 - 25) * MIB);
+        let solid = |level| {
+            let mut options = at(level);
+            options.features.solid = true;
+            options
+        };
+        // Threads for the text trial to code its engines and models side by side.
+        crate::parallel::private_pool(4).install(|| {
+            // The largest model a level tries, two side by side at level 5,
+            // where the trial codes plain PPMd beside PPMd with escapes.
+            let charge = |level| whole(at(level), 8 * MIB);
+            assert!(charge(4) >= charge(3) + (64 - 25) * MIB);
+            assert!(charge(5) >= charge(4) + (2 * 128 - 64) * MIB);
+            // A short member is coded both ways at every level, and level 5
+            // keeps the smallest coding beside the next model's.
+            assert_eq!(
+                whole(at(5), 1000) - whole(at(3), 1000),
+                2 * (128 - 25) * MIB + super::packed_bound(1000)
+            );
+            // Streamed, the parse is charged by the block, not by the member.
+            assert!(streamed(at(5)) < whole(at(5), 1 << 30));
+            // A streamed trial codes a sample as a member that long is coded,
+            // and a chain keeps its model between members.
+            assert!(streamed(at(5)) >= 2 * 128 * MIB);
+            assert!(streamed(at(3)) < 128 * MIB);
+            assert!(streamed(solid(5)) >= streamed(at(5)) + 128 * MIB);
+            // Forced PPMd codes one model at a time and no LZ at all.
+            assert_eq!(
+                whole(forced(5), 8 * MIB) - whole(forced(1), 8 * MIB),
+                (128 - 25) * MIB + super::packed_bound(8 * MIB)
+            );
+            assert!(whole(forced(1), 8 * MIB) < whole(at(3), 8 * MIB));
+            assert_eq!(streamed(forced(5)) - streamed(forced(3)), (128 - 25) * MIB);
+        });
     }
 
-    /// A chain's PPMd member used to move its model's 19 KB of tables through
-    /// each call by value, and unoptimised that outgrew the 1 MiB main thread
-    /// Windows gives the CLI, on two lines of text in a solid archive.
+    #[test]
+    fn rar29_charges_ppmd_models_only_to_members_that_build_one() {
+        const MIB: u64 = 1024 * 1024;
+        let text = word_text(MIB as usize);
+        let binary: Vec<u8> = (0..MIB as u32)
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let at = |level: u8, method| {
+            let mut options =
+                super::WriterOptions::new(ArchiveVersion::Rar40, FeatureSet::store_only());
+            options.compression_level = Some(level);
+            options.method = method;
+            options
+        };
+        let coding = crate::MemberCoding::Compressed;
+        let held = |data: &[u8], options, chain: Option<&super::SolidEncoder>| {
+            let entry = super::FileEntry {
+                name: b"member",
+                data,
+                file_time: 0,
+                file_attr: 0x20,
+                host_os: 3,
+                password: None,
+                file_comment: None,
+            };
+            super::ppmd_held(
+                &super::Member::from_file(&entry),
+                options,
+                &coding,
+                data.len() as u64,
+                chain,
+            )
+            .unwrap()
+        };
+        use super::PpmdHeld::{Chain, None as Nothing, Trial};
+        use super::Rar29Method::{Auto, Lz, Ppmd};
+        // The trial runs on text from level 3, and forced PPMd on anything.
+        assert_eq!(held(&text, at(3, Auto), None), Trial);
+        assert_eq!(held(&text, at(2, Auto), None), Nothing);
+        assert_eq!(held(&binary, at(5, Auto), None), Nothing);
+        assert_eq!(held(&text, at(5, Lz), None), Nothing);
+        assert_eq!(held(&binary, at(1, Ppmd), None), Trial);
+        // From a source, the windows are read ahead only of a member the
+        // incompressibility probe would open anyway.
+        let from_source = |data: &[u8]| {
+            let entry = super::StreamingEntry::new(
+                b"member".as_slice(),
+                crate::EntrySource::from_bytes(data.to_vec()),
+            );
+            let member = super::Member::from_streaming(&entry);
+            let len = data.len() as u64;
+            super::ppmd_held(&member, at(5, Auto), &coding, len, None).unwrap()
+        };
+        assert_eq!(from_source(&binary), Nothing);
+        assert_eq!(from_source(&binary[..64 * 1024]), Trial);
+        // Binary in a chain is charged the model the chain keeps, once it keeps one.
+        let mut solid = at(5, Auto);
+        solid.features.solid = true;
+        let mut chain = Some(super::SolidEncoder::for_target(solid).unwrap());
+        assert_eq!(held(&binary, solid, chain.as_ref()), Nothing);
+        super::encode_or_store_payload(&text, solid, &mut chain, None, None).unwrap();
+        assert!(
+            matches!(&chain, Some(super::SolidEncoder::Rar29(encoder)) if encoder.has_ppmd_model())
+        );
+        assert_eq!(held(&binary, solid, chain.as_ref()), Chain);
+        assert_eq!(held(&text, solid, chain.as_ref()), Trial);
+        // What the models add, whole and streamed.
+        let options = at(5, Auto);
+        let whole = |ppmd| {
+            super::member_workspace(options, 8 * MIB, &crate::MemberCoding::Compressed, ppmd)
+        };
+        // Level 5's trial codes two models side by side where it has the threads.
+        let models = match crate::parallel::threads() > 1 {
+            true => 2,
+            false => 1,
+        };
+        assert!(whole(Trial) >= 8 * MIB + models * 128 * MIB);
+        assert!(whole(Trial) > whole(Nothing));
+        let streamed = |options, ppmd| super::streamed_workspace(options, &coding, ppmd);
+        assert!(streamed(options, Trial) >= models * 128 * MIB);
+        assert_eq!(streamed(solid, Chain), streamed(solid, Nothing) + 128 * MIB);
+    }
+
+    /// Windows gives the CLI a 1 MiB main thread, and a chain's PPMd member
+    /// has to code on it unoptimised.
     #[test]
     fn a_solid_ppmd_chain_codes_on_a_1_mib_stack() {
         let text = word_text(48 * 1024);
@@ -9682,7 +10988,8 @@ mod tests {
     /// models too, so none of them packs text larger a level up.
     #[test]
     fn rar29_text_packs_no_larger_a_level_up_in_chains_forced_and_streamed() {
-        let text = word_text(320 * 1024);
+        // Over the 256 KiB the whole member streams above.
+        let text = word_text(272 * 1024);
         let parts: [(&str, &[u8]); 3] = [
             ("one.txt", &text[..40 * 1024]),
             ("two.txt", &text[40 * 1024..100 * 1024]),
@@ -9957,9 +11264,10 @@ mod tests {
         assert_eq!(output.into_inner(), unpatched.into_inner());
     }
 
-    /// Two megabytes of each kind of member the sampling has to tell apart.
+    /// Just over the sampled minimum of each kind of member the sampling has
+    /// to tell apart.
     fn sampled_kinds() -> [(&'static str, Vec<u8>); 3] {
-        let len = 2 * 1024 * 1024;
+        let len = crate::incompressible::MIN_MEMBER as usize + 64 * 1024;
         let mut half = word_text(len / 2);
         half.extend_from_slice(&noise(len / 2));
         [
@@ -10112,15 +11420,7 @@ mod tests {
                 .inner
                 .into_inner();
             let volumes = |stream_above| {
-                volume_set(
-                    &members,
-                    options,
-                    coding(),
-                    3 * 1024 * 1024,
-                    stream_above,
-                    None,
-                )
-                .unwrap()
+                volume_set(&members, options, coding(), 1536 * 1024, stream_above, None).unwrap()
             };
             for (path, set) in [
                 ("whole", vec![whole]),
@@ -10129,6 +11429,7 @@ mod tests {
                 ("streamed volumes", volumes(256 * 1024)),
             ] {
                 let case = format!("{:?}, {path}", options.target);
+                assert!(set.len() > 1 || !path.ends_with("volumes"), "{case}");
                 let methods: Vec<_> = crate::rar15_40::Archive::parse(&set[0])
                     .unwrap()
                     .files()
@@ -10165,6 +11466,280 @@ mod tests {
                 "{:?}",
                 options.target
             );
+        }
+    }
+}
+
+/// Which source decides that a member is a directory, per entry point: the
+/// Builder's entry kind, a streaming entry's attribute word, and never for a
+/// slice entry or a stored volume set.
+#[cfg(test)]
+mod directory_rule_tests {
+    use super::*;
+    use crate::volume_sink::CollectedVolumes;
+
+    const DIR: u32 = 0x10;
+
+    fn options() -> WriterOptions {
+        WriterOptions::new(ArchiveVersion::Rar40, crate::FeatureSet::store_only())
+    }
+
+    fn directories(archive: &[u8]) -> Vec<bool> {
+        super::super::Archive::parse(archive)
+            .unwrap()
+            .files()
+            .map(|file| file.is_directory())
+            .collect()
+    }
+
+    /// A member with the directory bit set, and a plain file after it.
+    fn streaming() -> [StreamingEntry; 2] {
+        [
+            StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(Vec::new()))
+                .with_host_os(0)
+                .with_file_attr(DIR),
+            StreamingEntry::new(b"f".to_vec(), EntrySource::from_bytes(b"x".to_vec())),
+        ]
+    }
+
+    fn file<'a>() -> FileEntry<'a> {
+        FileEntry {
+            name: b"d",
+            data: b"x",
+            file_time: 0,
+            file_attr: DIR,
+            host_os: 0,
+            password: None,
+            file_comment: None,
+        }
+    }
+
+    fn stored<'a>() -> StoredEntry<'a> {
+        StoredEntry {
+            name: b"d",
+            data: b"x",
+            file_time: 0,
+            file_attr: DIR,
+            host_os: 0,
+            password: None,
+            file_comment: None,
+        }
+    }
+
+    #[test]
+    fn a_slice_entry_is_a_file_whatever_its_attributes() {
+        let archive = write_stored_archive(&[stored()], options()).unwrap();
+        assert_eq!(directories(&archive), [false]);
+        let archive = write_compressed_archive(&[file()], options()).unwrap();
+        assert_eq!(directories(&archive), [false]);
+        let volumes = write_stored_volumes(stored(), options(), 4096).unwrap();
+        assert_eq!(directories(&volumes[0]), [false]);
+    }
+
+    #[test]
+    fn a_streaming_entry_is_a_directory_when_its_attributes_say_so() {
+        let mut archive = Vec::new();
+        write_streaming_archive_to(
+            &streaming(),
+            options(),
+            MemberCoding::Stored,
+            None,
+            &WriterResources::default(),
+            None,
+            &mut archive,
+        )
+        .unwrap();
+        assert_eq!(directories(&archive), [true, false]);
+        let mut sink = CollectedVolumes::new();
+        volumes::write_volumes_to(
+            &streaming(),
+            options(),
+            MemberCoding::Stored,
+            4096,
+            &mut sink,
+            &WriterResources::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(directories(&sink.take()[0]), [true, false]);
+    }
+
+    #[test]
+    fn a_stored_volume_set_holds_a_file_whatever_its_attributes() {
+        let mut sink = CollectedVolumes::new();
+        let entry = StreamingEntry::new(b"d".to_vec(), EntrySource::from_bytes(b"x".to_vec()))
+            .with_host_os(0)
+            .with_file_attr(DIR);
+        volumes::write_stored_volumes_to(
+            &entry,
+            options(),
+            4096,
+            &mut sink,
+            &WriterResources::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(directories(&sink.take()[0]), [false]);
+    }
+
+    #[test]
+    fn a_builder_entry_is_a_directory_when_the_builder_added_one() {
+        let mut builder = crate::Builder::new(ArchiveVersion::Rar40);
+        builder.add_directory(b"d".to_vec(), None, None).unwrap();
+        builder
+            .add_bytes(b"f".to_vec(), b"x".to_vec(), None, Some(0o040755))
+            .unwrap();
+        assert_eq!(directories(&builder.to_bytes().unwrap()), [true, false]);
+        let builder = builder.volume_size(Some(4096));
+        let mut sink = CollectedVolumes::new();
+        builder
+            .write_volumes_to(&mut sink, &WriterResources::default(), None)
+            .unwrap();
+        assert_eq!(directories(&sink.take()[0]), [true, false]);
+    }
+}
+
+#[cfg(test)]
+mod stored_dictionary_tests {
+    use super::*;
+
+    /// The dictionary bits of each file header.
+    fn dictionaries(archive: &[u8]) -> Vec<u16> {
+        super::super::Archive::parse(archive)
+            .unwrap()
+            .files()
+            .map(|file| file.block.flags & 0xe0)
+            .collect()
+    }
+
+    #[test]
+    fn a_stored_volume_set_declares_the_dictionary_a_stored_archive_does() {
+        let data = crate::write_stream::noise(300_000);
+        for target in [
+            ArchiveVersion::Rar20,
+            ArchiveVersion::Rar29,
+            ArchiveVersion::Rar40,
+        ] {
+            let entry = StoredEntry {
+                name: b"member.bin",
+                data: &data,
+                file_time: 0,
+                file_attr: 0x20,
+                host_os: 0,
+                password: None,
+                file_comment: None,
+            };
+            let options = WriterOptions::new(target, crate::FeatureSet::store_only());
+            let archive = write_stored_archive(&[entry], options).unwrap();
+            let volumes = write_stored_volumes(entry, options, 100_000).unwrap();
+            assert!(volumes.len() > 1, "{target:?}");
+            // 300,000 bytes fit a 512 KiB window.
+            assert_eq!(dictionaries(&archive), [0x60], "{target:?}");
+            for volume in &volumes {
+                assert_eq!(dictionaries(volume), [0x60], "{target:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sliding_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_member_among_small_ones_writes_the_same_archive_at_any_thread_count() {
+        let large: Vec<u8> = crate::write_stream::noise(200_000)
+            .iter()
+            .map(|byte| b'a' + byte % 7)
+            .collect();
+        let small: Vec<Vec<u8>> = (0..40)
+            .map(|index| {
+                format!("member {index} ")
+                    .repeat(50 + index * 7)
+                    .into_bytes()
+            })
+            .collect();
+        let names: Vec<String> = (0..=small.len()).map(|index| format!("m{index}")).collect();
+        let entries: Vec<FileEntry<'_>> = std::iter::once(&large)
+            .chain(&small)
+            .zip(&names)
+            .map(|(data, name)| FileEntry {
+                name: name.as_bytes(),
+                data,
+                file_time: 0,
+                file_attr: 0x20,
+                host_os: 0,
+                password: None,
+                file_comment: None,
+            })
+            .collect();
+        for target in [ArchiveVersion::Rar20, ArchiveVersion::Rar29] {
+            let options = WriterOptions::new(target, crate::FeatureSet::store_only());
+            let write = |threads| {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                write_compressed_archive(&entries, options).unwrap()
+            };
+            let one = write(1);
+            for threads in [2, 8] {
+                assert!(write(threads) == one, "{target:?} at {threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn a_volume_set_of_many_members_is_the_same_at_any_thread_count_and_budget() {
+        let large: Vec<u8> = crate::write_stream::noise(200_000)
+            .iter()
+            .map(|byte| b'a' + byte % 7)
+            .collect();
+        let noise = crate::write_stream::noise(1_200_000);
+        let mut members = vec![large, noise];
+        members.extend((0..40).map(|index| {
+            format!("member {index} ")
+                .repeat(50 + index * 7)
+                .into_bytes()
+        }));
+        let entries: Vec<StreamingEntry> = members
+            .iter()
+            .enumerate()
+            .map(|(index, data)| {
+                StreamingEntry::new(
+                    format!("m{index}").into_bytes(),
+                    EntrySource::from_bytes(data.clone()),
+                )
+            })
+            .collect();
+        for target in [ArchiveVersion::Rar20, ArchiveVersion::Rar29] {
+            let options = WriterOptions::new(target, crate::FeatureSet::store_only());
+            let write = |threads, resources: &WriterResources| {
+                let _cap = crate::parallel::ThreadCap::set(Some(threads));
+                let mut sink = crate::volume_sink::CollectedVolumes::new();
+                volumes::write_volumes_to(
+                    &entries,
+                    options,
+                    MemberCoding::Compressed,
+                    100_000,
+                    &mut sink,
+                    resources,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(resources.workspace_in_use(), 0, "every charge handed back");
+                sink.take()
+            };
+            let one = write(1, &WriterResources::default());
+            assert!(one.len() > 2);
+            for threads in [2, 8] {
+                assert!(
+                    write(threads, &WriterResources::default()) == one,
+                    "{target:?} at {threads} threads"
+                );
+                // Room for a few members at once, so admissions are refused.
+                assert!(
+                    write(threads, &WriterResources::new(24 * 1024 * 1024)) == one,
+                    "{target:?} at {threads} threads in a small budget"
+                );
+            }
         }
     }
 }

@@ -45,9 +45,27 @@ pub(crate) enum Command {
     Extract(ExtractArgs),
     /// Repair a damaged archive using its recovery record
     Repair(RepairArgs),
-    /// Create a new archive
+    /// Create an archive, or add to one that exists
+    ///
+    /// An existing archive keeps its members and its settings, apart from
+    /// any --solid, --comment, --quick-open or --recovery-percent asked for;
+    /// an added member replaces one of the same name. The updated archive is
+    /// written beside it and moved into place, so a failure leaves the
+    /// original as it was.
+    /// Volume sets, and archives whose contents rars cannot carry over
+    /// unchanged, are refused.
     #[command(visible_alias = "a")]
     Add(AddArgs),
+    /// Delete members from an archive
+    ///
+    /// A directory goes with everything inside it. The updated archive is
+    /// written beside it and moved into place, so a failure leaves the
+    /// original as it was; deleting every member deletes the archive. A solid
+    /// archive's remaining members are compressed again.
+    /// Volume sets, and archives whose contents rars cannot carry over
+    /// unchanged, are refused.
+    #[command(visible_alias = "d")]
+    Delete(DeleteArgs),
 }
 
 #[derive(Args)]
@@ -62,18 +80,28 @@ pub(crate) struct PasswordArgs {
 
 #[derive(Args, Default)]
 pub(crate) struct ReadOptionsArgs {
-    /// Source encoding for legacy names without Unicode (e.g. cp850)
+    /// Source encoding for legacy names without Unicode (e.g. cp850 or detect)
     #[arg(long, value_name = "ENCODING")]
     pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
     /// Maximum RAR 5 member size to decode in memory; larger ones stream (default 16m)
-    #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
-    pub rar50_buffered_decode_limit: Option<usize>,
-    /// Threads decoding one streamed RAR5/7 member's blocks; 0 decodes serially (default: up to 8)
+    #[arg(
+        long,
+        alias = "rar50-buffered-decode-limit",
+        value_name = "SIZE",
+        value_parser = crate::parse_size_string
+    )]
+    pub max_rar50_buffered_member_bytes: Option<usize>,
+    /// Threads decoding RAR5/7 blocks ahead of the output; 0 decodes serially (default: up to 8)
     #[arg(long, value_name = "N")]
     pub rar50_decode_workers: Option<usize>,
     /// Maximum declared RAR5/7 dictionary size (not total memory)
-    #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
-    pub rar50_dictionary_size_limit: Option<usize>,
+    #[arg(
+        long,
+        alias = "rar50-dictionary-size-limit",
+        value_name = "SIZE",
+        value_parser = crate::parse_size_string
+    )]
+    pub max_rar50_dictionary_bytes: Option<usize>,
     /// Maximum decoded output per logical member or archive comment
     #[arg(long, value_name = "SIZE", value_parser = crate::parse_size_string)]
     pub max_member_output_bytes: Option<usize>,
@@ -135,9 +163,10 @@ impl ReadOptionsArgs {
         options.max_reader_workspace_bytes =
             self.max_reader_workspace_bytes.map(|value| value as u64);
         options.rar50_dictionary_size_limit =
-            self.rar50_dictionary_size_limit.map(|value| value as u64);
-        options.rar50_buffered_decode_limit =
-            self.rar50_buffered_decode_limit.map(|value| value as u64);
+            self.max_rar50_dictionary_bytes.map(|value| value as u64);
+        options.rar50_buffered_decode_limit = self
+            .max_rar50_buffered_member_bytes
+            .map(|value| value as u64);
         options.rar50_decode_workers = self.rar50_decode_workers;
         options.rar50_scratch = scratch;
         options.allow_rar3_vm_programs = self.allow_rar3_vm;
@@ -201,6 +230,15 @@ pub(crate) struct ExtractArgs {
     /// Write every file straight into the output directory under its base name, creating no directories
     #[arg(long)]
     pub flatten: bool,
+    /// Set no file or directory modes, like unrar -ai: files are created 0666 and directories 0777, less the umask; times are still restored
+    #[arg(long)]
+    pub ignore_attributes: bool,
+    /// Which symbolic links and junctions to make, like unrar -ol, -ola and -ol-; hard links and file copies are always made
+    #[arg(long, value_enum, default_value_t = SymlinksCli::Inside)]
+    pub symlinks: SymlinksCli,
+    /// What of the archive's Mark of the Web extracted files carry, like unrar -om and -om1; on macOS, zone and everything carry its quarantine
+    #[arg(long, value_enum, default_value_t = MarkOfTheWebCli::Off)]
+    pub mark_of_the_web: MarkOfTheWebCli,
     /// Archive (and optional sibling parts) followed by an output directory
     #[arg(value_name = "PATH", required = true, num_args = 2..)]
     pub paths: Vec<std::path::PathBuf>,
@@ -220,8 +258,10 @@ pub(crate) struct AddArgs {
     #[command(flatten)]
     pub password: PasswordArgs,
     /// Target archive format (default: rar50, the modern widely-compatible format)
-    #[arg(long, value_enum, default_value_t = TargetFormat::Rar50)]
-    pub format: TargetFormat,
+    ///
+    /// An existing archive keeps its own format.
+    #[arg(long, value_enum)]
+    pub format: Option<TargetFormat>,
     /// Store files without compression (equivalent to --level 0)
     #[arg(long)]
     pub store: bool,
@@ -238,8 +278,8 @@ pub(crate) struct AddArgs {
     pub dict_size: Option<usize>,
     /// Maximum total compression working memory (default: 256m, plus 160m per thread past the first, up to a quarter of RAM or the cgroup limit on Linux)
     ///
-    /// Raising it lets more work run at once and never changes the archive.
-    /// Below 256m it also plans smaller jobs, which can.
+    /// At 256m or above, the budget only affects how much work runs at once.
+    /// Below 256m it can also change the archive by planning smaller jobs.
     ///
     /// Left unset rather than defaulted here, so a volume set below RAR 5, which
     /// is still built in memory, can tell an explicit request from a default and
@@ -273,7 +313,7 @@ pub(crate) struct AddArgs {
     /// Per-file comment (not RAR 3.x/4.x)
     #[arg(long = "file-comment", value_name = "TEXT")]
     pub file_comment: Option<String>,
-    /// Add a recovery record at the given percentage (1..100; RAR 5+)
+    /// Add a recovery record at the given percentage (1..100; RAR 2.0+, not RAR 2.0-4.x volumes)
     #[arg(long = "recovery-percent", value_name = "PERCENT")]
     pub recovery_percent: Option<u64>,
     /// Split archive into volumes of this size
@@ -313,11 +353,30 @@ pub(crate) struct AddArgs {
     /// candidates through LZ, which forcing PPMd leaves nothing to measure.
     #[arg(long)]
     pub ppmd: bool,
-    /// Output archive path
+    /// Read inputs from this directory and store names relative to it
+    #[arg(short = 'C', long = "base-dir", value_name = "DIR")]
+    pub base_dir: Option<std::path::PathBuf>,
+    /// Read more inputs from this file, one per line, like FILE arguments ("-" for stdin)
+    ///
+    /// Blank lines are skipped and a trailing carriage return is dropped, so
+    /// lists written on Windows read the same.
+    #[arg(short = 'T', long = "files-from", value_name = "PATH")]
+    pub files_from: Option<std::path::PathBuf>,
+    /// Store every input under this directory in the archive, like rar -ap
+    #[arg(long = "archive-prefix", value_name = "DIR")]
+    pub archive_prefix: Option<std::path::PathBuf>,
+    /// Code page of the existing archive's legacy names without Unicode (e.g. cp437 or detect)
+    ///
+    /// An added file replaces a member whose name reads the same in it, as
+    /// rar for Windows does with the system's OEM code page. Left unset, such
+    /// names are compared as stored bytes, as rar for Linux does.
+    #[arg(long, value_name = "ENCODING")]
+    pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
+    /// Archive to create, or to add to if it exists
     #[arg(value_name = "ARCHIVE")]
     pub archive: std::path::PathBuf,
     /// Files (and directories) to add to the archive
-    #[arg(value_name = "FILE", required = true)]
+    #[arg(value_name = "FILE", required_unless_present = "files_from")]
     pub files: Vec<std::path::PathBuf>,
 }
 
@@ -360,6 +419,46 @@ impl TargetFormat {
             ArchiveVersion::Rar50 => Some(Self::Rar50),
             ArchiveVersion::Rar70 => Some(Self::Rar70),
             _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+pub(crate) enum SymlinksCli {
+    /// Only those whose target stays inside the output directory; the rest are skipped and reported
+    Inside,
+    /// Every one as stored, wherever it leads; nothing is ever written through one
+    All,
+    /// None
+    Skip,
+}
+
+impl From<SymlinksCli> for rars::SymlinkPolicy {
+    fn from(value: SymlinksCli) -> Self {
+        match value {
+            SymlinksCli::Inside => Self::Inside,
+            SymlinksCli::All => Self::All,
+            SymlinksCli::Skip => Self::Skip,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+pub(crate) enum MarkOfTheWebCli {
+    /// None
+    Off,
+    /// The security zone alone, leaving out the download URLs
+    Zone,
+    /// The whole Zone.Identifier stream, download URLs included
+    Everything,
+}
+
+impl From<MarkOfTheWebCli> for rars::MarkOfTheWeb {
+    fn from(value: MarkOfTheWebCli) -> Self {
+        match value {
+            MarkOfTheWebCli::Off => Self::Off,
+            MarkOfTheWebCli::Zone => Self::Zone,
+            MarkOfTheWebCli::Everything => Self::Everything,
         }
     }
 }
@@ -423,7 +522,7 @@ mod tests {
             let Command::Add(args) = cli.command else {
                 panic!("expected add command")
             };
-            assert_eq!(args.format.archive_version(), version);
+            assert_eq!(args.format.unwrap().archive_version(), version);
             assert_eq!(
                 TargetFormat::from_archive_version(version)
                     .unwrap()
@@ -440,9 +539,9 @@ mod tests {
     #[test]
     fn reader_policy_forwards_all_limits_and_optional_password_without_loss() {
         let args = ReadOptionsArgs {
-            rar50_buffered_decode_limit: Some(0),
+            max_rar50_buffered_member_bytes: Some(0),
             rar50_decode_workers: Some(3),
-            rar50_dictionary_size_limit: Some(11),
+            max_rar50_dictionary_bytes: Some(11),
             max_member_output_bytes: Some(12),
             max_total_output_bytes: Some(13),
             max_reader_workspace_bytes: Some(14),
@@ -512,4 +611,31 @@ mod tests {
             crate::output::OverwritePolicy::Always
         ));
     }
+}
+
+#[derive(Args)]
+pub(crate) struct DeleteArgs {
+    #[command(flatten)]
+    pub password: PasswordArgs,
+    /// Directory for temporary compressed payloads (RAR 5+)
+    #[arg(long, value_name = "PATH")]
+    pub temp_dir: Option<std::path::PathBuf>,
+    /// Read more names from this file, one per line, like NAME arguments ("-" for stdin)
+    ///
+    /// Blank lines are skipped and a trailing carriage return is dropped, so
+    /// lists written on Windows read the same.
+    #[arg(short = 'T', long = "files-from", value_name = "PATH")]
+    pub files_from: Option<std::path::PathBuf>,
+    /// Code page of the archive's legacy names without Unicode (e.g. cp437 or detect)
+    ///
+    /// A name then also matches a member whose name reads the same in it.
+    /// Left unset, such names are compared as stored bytes.
+    #[arg(long, value_name = "ENCODING")]
+    pub legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
+    /// Archive to delete from
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: std::path::PathBuf,
+    /// Members to delete, as named in the archive
+    #[arg(value_name = "NAME", required_unless_present = "files_from")]
+    pub names: Vec<std::path::PathBuf>,
 }

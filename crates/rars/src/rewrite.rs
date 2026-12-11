@@ -330,7 +330,8 @@ impl Archive {
                             .new_subs()
                             .find(|sub| sub.kind == crate::rar15_40::NewSubKind::ArchiveComment)
                             .map(|sub| (sub.file.file_time, sub.file.host_os)),
-                    ))
+                    )
+                    .recovery_percent(archive.rewrite_recovery_percent()))
             }
             Archive::Rar50Plus(archive) => {
                 let version = if archive
@@ -373,7 +374,16 @@ impl Archive {
                 for block in &archive.blocks {
                     if let crate::rar50::Block::Service(service) = block {
                         if service.name == b"QO" || service.name == b"RR" {
-                            service.write_to(archive, password.as_deref(), &mut std::io::sink())?;
+                            // An encrypted quick-open record is written anew
+                            // and not read: RAR 7 can give it a password check
+                            // value that does not match the password.
+                            if !(service.name == b"QO" && service.encrypted) {
+                                service.write_to(
+                                    archive,
+                                    password.as_deref(),
+                                    &mut std::io::sink(),
+                                )?;
+                            }
                             quick_open |= service.name == b"QO";
                             if service.name == b"RR" {
                                 recovery_percent =
@@ -392,7 +402,7 @@ impl Archive {
                 let blake2sp = archive.files().any(|file| file.hash.is_some());
                 crate::Builder::new(version)
                     .compression_level(Some(3))
-                    .rar50_dictionary_size(rar7_dictionary_size)
+                    .dictionary_size(rar7_dictionary_size)
                     .solid(archive.main.is_solid())
                     .blake2sp(blake2sp)
                     .password(password.clone())
@@ -497,9 +507,14 @@ impl Archive {
                     issues.push("volume layout".into());
                 }
 
+                use crate::rar50::HFL_SKIP_IF_UNKNOWN;
+                // Service headers are written again with the writer's host,
+                // so the source's Windows or Unix host is not metadata to keep.
+                let known_host = |host: u64| matches!(host, 0 | 1);
+
                 if !main.rewrite_metadata_complete
                     || main.archive_flags & !0x1f != 0
-                    || main.block.flags & !1 != 0
+                    || main.block.flags & !(1 | HFL_SKIP_IF_UNKNOWN) != 0
                     || main.block.data_size.unwrap_or(0) != 0
                 {
                     issues.push("main header metadata, extra records or unknown flags".into());
@@ -520,9 +535,15 @@ impl Archive {
                 let mut index = 0;
                 let mut comment_seen = false;
                 let mut producer_seen = false;
+                // Behind encrypted headers with a quick-open record the
+                // producer block follows the files.
+                let mut producer_after_files = false;
                 for block in &archive.blocks {
                     match block {
                         Block::File(file) => {
+                            if producer_after_files {
+                                issues.push("unsupported producer service".into());
+                            }
                             comment_seen = false;
                             if !file.rewrite_metadata_complete
                                 || file.file_flags & !7 != 0
@@ -544,7 +565,7 @@ impl Archive {
                                     "member {index}: source format requires an unsupported compression algorithm"
                                 ));
                             }
-                            if file.compression_info & 0x40 != 0 && !main.is_solid() {
+                            if file.is_solid() && !main.is_solid() {
                                 issues.push(format!(
                                     "member {index}: solid dependency without a solid archive"
                                 ));
@@ -554,24 +575,28 @@ impl Archive {
                         Block::Service(service) => {
                             if service.name == crate::rar50::producer::NAME {
                                 if producer_seen
-                                    || index != 0
                                     || !crate::rar50::producer::is_replaceable(service, archive)
                                 {
                                     issues.push("unsupported producer service".into());
                                 }
                                 producer_seen = true;
+                                producer_after_files = index != 0;
                                 continue;
                             }
                             if service.name == b"QO" || service.name == b"RR" {
+                                // With encrypted headers RAR encrypts the
+                                // quick-open data under the header key.
+                                let encryption_allowed =
+                                    service.name == b"QO" && main.encrypted_headers;
                                 if !derived_services.insert(service.name.clone())
                                     || !service.rewrite_metadata_complete
-                                    || service.encrypted
+                                    || service.encrypted && !encryption_allowed
                                     || service.modification_time().is_some()
                                     || service.file_times.is_some()
                                     || service.file_flags & !4 != 0
-                                    || service.block.flags & !3 != 0
+                                    || service.block.flags & !(3 | HFL_SKIP_IF_UNKNOWN) != 0
                                     || service.attributes != 0
-                                    || service.host_os != 0
+                                    || !known_host(service.host_os)
                                     || service.compression_info != 0
                                     || (service.name == b"RR"
                                         && !service.recovery_record().ok().flatten().is_some_and(
@@ -593,9 +618,9 @@ impl Archive {
                                 || service.modification_time().is_some()
                                 || service.file_times.is_some()
                                 || service.file_flags & !4 != 0
-                                || service.block.flags & !3 != 0
+                                || service.block.flags & !(3 | HFL_SKIP_IF_UNKNOWN) != 0
                                 || service.attributes != 0
-                                || service.host_os != 0
+                                || !known_host(service.host_os)
                                 || service.compression_info & !0x7fff != 0
                                 || service.compression_info & 0x7f != 0
                             {
@@ -610,7 +635,9 @@ impl Archive {
                             // Canonical end headers contain only type, block flags
                             // and end flags. Reject extra fields instead of silently
                             // certifying metadata this reader does not expose.
-                            if end.flags != 0 || end.block.flags != 0 || end.block.header_size != 3
+                            if end.flags != 0
+                                || end.block.flags & !HFL_SKIP_IF_UNKNOWN != 0
+                                || end.block.header_size != 3
                             {
                                 issues.push(
                                     "end header flags, volume continuation or extra metadata"
@@ -623,9 +650,6 @@ impl Archive {
                 }
                 if main.has_recovery_record() != derived_services.contains(b"RR".as_slice()) {
                     issues.push("recovery flag and service disagree".into());
-                }
-                if main.encrypted_headers && derived_services.contains(b"QO".as_slice()) {
-                    issues.push("quick-open index with encrypted headers".into());
                 }
                 for extra in &main.extras {
                     if let crate::rar50::MainExtraRecord::Locator(locator) = extra {

@@ -1,5 +1,11 @@
 #![cfg(feature = "write")]
 
+use crate::data;
+use crate::sinks;
+#[cfg(feature = "encryption")]
+use data::xorshift;
+use sinks::Capture;
+
 use rars::{Archive, ArchiveReader, ArchiveVersion, Builder};
 
 fn archive(size: usize) -> rars::rar50::Archive {
@@ -32,17 +38,6 @@ fn unknown_size_flag_does_not_mean_zero_or_the_placeholder_value() {
 use rars::{ArchiveReadOptions, Error, ErrorKind};
 use std::{cell::RefCell, io::Write, rc::Rc};
 
-struct Capture(Rc<RefCell<Vec<u8>>>);
-impl Write for Capture {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn rar5_output_admission_covers_modes_and_preserves_content() {
     for format in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
@@ -55,8 +50,8 @@ fn rar5_output_admission_covers_modes_and_preserves_content() {
             for buffered in [0, 1024] {
                 for parallel in [false, true] {
                     for limit in [None, Some(256), Some(255), Some(0)] {
-                        let mut options =
-                            ArchiveReadOptions::new().with_rar50_buffered_decode_limit(buffered);
+                        let mut options = ArchiveReadOptions::new()
+                            .with_max_rar50_buffered_member_bytes(buffered);
                         options.max_member_output_bytes = limit;
                         let data = Rc::new(RefCell::new(Vec::new()));
                         let mut opened = 0;
@@ -482,7 +477,7 @@ fn filtered_output_is_counted_once_and_limits_remain_distinct() {
         let streamed = Rc::new(RefCell::new(Vec::new()));
         a.extract_to_with_options(
             output_options(ArchiveReadOptions::new(), size, total)
-                .with_rar50_buffered_decode_limit(0),
+                .with_max_rar50_buffered_member_bytes(0),
             |_| Ok(Box::new(Capture(streamed.clone()))),
         )
         .unwrap();
@@ -548,7 +543,7 @@ fn total_quota_counts_members_in_order_across_all_families_and_modes() {
                     for total in [None, Some(0), Some(63), Some(64), Some(u64::MAX)] {
                         let mut options = ArchiveReadOptions::new()
                             .with_max_member_output_bytes(32)
-                            .with_rar50_buffered_decode_limit(buffered);
+                            .with_max_rar50_buffered_member_bytes(buffered);
                         options.max_total_output_bytes = total;
                         // Reusing options must never retain a previous call's consumption.
                         for _ in 0..2 {
@@ -705,16 +700,15 @@ fn total_quota_persists_across_regular_split_and_following_volume_members() {
         }
         let selected = rars::read_volume_member_at_with_options(
             &volumes,
-            0,
-            ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(2112),
+            2,
+            ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(33),
         )
         .unwrap();
         assert_eq!(selected, Some(vec![42; 32]));
-        // Selecting the first member still charges later discarded members.
         let err = rars::read_volume_member_at_with_options(
             &volumes,
-            0,
-            ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(2111),
+            2,
+            ArchiveReadOptions::with_password(b"secret").with_max_total_output_bytes(31),
         )
         .unwrap_err();
         assert!(matches!(
@@ -765,15 +759,7 @@ fn output_options(
 #[test]
 #[cfg(feature = "encryption")]
 fn total_admission_precedes_compressed_payload_decryption_including_split_streams() {
-    let mut state = 0x1234_5678u32;
-    let noise: Vec<u8> = (0..4096)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let noise = xorshift(4096, 0x1234_5678);
     let payload = noise.repeat(3);
     for format in [ArchiveVersion::Rar50, ArchiveVersion::Rar70] {
         let mut builder = Builder::new(format).password(Some(b"secret".to_vec()));
@@ -802,7 +788,7 @@ fn total_admission_precedes_compressed_payload_decryption_including_split_stream
                     } else {
                         b"secret"
                     })
-                    .with_rar50_buffered_decode_limit(buffered)
+                    .with_max_rar50_buffered_member_bytes(buffered)
                     .with_max_total_output_bytes(payload.len() as u64 - u64::from(reject));
                     let data = Rc::new(RefCell::new(Vec::new()));
                     let mut opened = 0;

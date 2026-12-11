@@ -49,6 +49,69 @@ impl ErrorKind {
     }
 }
 
+/// Which configured limit refused an operation; see [`Error::limit_detail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LimitKind {
+    MemberOutput,
+    SolidSkipBudget,
+    /// Counted in headers, not bytes.
+    HeaderCount,
+    HeaderBytes,
+    TotalOutput,
+    Rar50Dictionary,
+    Rar50BufferedDecode,
+    Rar50Scratch,
+    RewriteStaging,
+    Rar50FilterMemory,
+    WriterSpool,
+    WriterSpoolMemory,
+    WriterPreparedHeader,
+    WriterPreparation,
+    Memory,
+    CodecWorkspace,
+    RecoveryWorkspace,
+}
+
+impl LimitKind {
+    /// Stable snake_case name for bindings, independent of diagnostic wording.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::MemberOutput => "member_output",
+            Self::SolidSkipBudget => "solid_skip_budget",
+            Self::HeaderCount => "header_count",
+            Self::HeaderBytes => "header_bytes",
+            Self::TotalOutput => "total_output",
+            Self::Rar50Dictionary => "rar50_dictionary",
+            Self::Rar50BufferedDecode => "rar50_buffered_decode",
+            Self::Rar50Scratch => "rar50_scratch",
+            Self::RewriteStaging => "rewrite_staging",
+            Self::Rar50FilterMemory => "rar50_filter_memory",
+            Self::WriterSpool => "writer_spool",
+            Self::WriterSpoolMemory => "writer_spool_memory",
+            Self::WriterPreparedHeader => "writer_prepared_header",
+            Self::WriterPreparation => "writer_preparation",
+            Self::Memory => "memory",
+            Self::CodecWorkspace => "codec_workspace",
+            Self::RecoveryWorkspace => "recovery_workspace",
+        }
+    }
+}
+
+/// The numbers a limit error carries, from [`Error::limit_detail`]. Bytes,
+/// except for [`LimitKind::HeaderCount`], which counts headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LimitDetail {
+    pub kind: LimitKind,
+    pub limit: u64,
+    pub required: u64,
+    /// What was already in use when the limit refused more, where the limit tracks it.
+    pub used: Option<u64>,
+    /// The dictionary a [`LimitKind::Memory`] refusal was sized for.
+    pub dictionary_size: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct IoError {
     pub kind: std::io::ErrorKind,
@@ -83,6 +146,13 @@ pub enum Error {
     UnsafePath(&'static str),
     SourceChanged(&'static str),
     WriterFailure(&'static str),
+    /// A recovery repair whose archive didn't parse, and whose fallback, a
+    /// repair from the RAR 5 inline recovery record in its raw bytes, failed
+    /// too. Classified as the repair error is.
+    RepairFallbackFailed {
+        parse: Box<Error>,
+        repair: Box<Error>,
+    },
     AtArchiveOffset {
         offset: usize,
         source: Box<Error>,
@@ -288,6 +358,7 @@ impl std::fmt::Display for Error {
             Self::DuplicateEntry => f.write_str("duplicate archive entry name"),
             Self::InputSymlink => f.write_str("input is a symlink; refusing to follow it"),
             Self::UnsafePath(msg) | Self::SourceChanged(msg) | Self::WriterFailure(msg) => f.write_str(msg),
+            Self::RepairFallbackFailed { parse, repair } => write!(f, "failed to parse archive: {parse}; raw inline recovery repair also failed: {repair}"),
             Self::AtArchiveOffset { offset, source } => {
                 write!(f, "at archive offset {offset:#x}: {source}")
             }
@@ -371,7 +442,7 @@ impl std::fmt::Display for Error {
                 "compression needs at least {required} bytes of working memory for a {dictionary_size}-byte dictionary, above the configured limit of {limit} bytes"
             ),
             Self::UnsupportedFamilyFeature { family, feature } => {
-                write!(f, "feature {feature} is not supported by {family:?}")
+                write!(f, "feature {feature} is not supported by {family}")
             }
             Self::UnsupportedCompression {
                 family,
@@ -475,29 +546,42 @@ impl Error {
     /// The original error still owns and displays every context wrapper.
     pub fn root_cause(&self) -> &Self {
         let mut error = self;
-        while let Self::AtArchiveOffset { source, .. }
-        | Self::AtEntry { source, .. }
-        | Self::InVolume { source, .. } = error
-        {
+        while let Some(source) = error.context_source() {
             error = source;
         }
         error
     }
 
+    /// The archive offset, member and volume wrappers around the root cause,
+    /// outermost first. Each yielded error is one of
+    /// [`Error::AtArchiveOffset`], [`Error::AtEntry`] or [`Error::InVolume`].
+    pub fn contexts(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |error| error.context_source())
+            .take_while(|error| error.context_source().is_some())
+    }
+
+    fn context_source(&self) -> Option<&Self> {
+        match self {
+            Self::AtArchiveOffset { source, .. }
+            | Self::AtEntry { source, .. }
+            | Self::InVolume { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+
     /// Names the volume a member failed in, counting the first as 0, unless
     /// the error names a volume already or no member.
     pub(crate) fn in_member_volume(self, index: usize) -> Self {
-        let mut error = &self;
-        loop {
-            match error {
-                Self::InVolume { .. } => return self,
-                Self::AtArchiveOffset { source, .. } | Self::AtEntry { source, .. } => {
-                    error = source
-                }
-                _ => break,
-            }
-        }
         if self.entry_context().is_none() {
+            return self;
+        }
+        self.in_volume(index)
+    }
+
+    /// Names the volume the error came from, counting the first as 0, unless
+    /// it names one already.
+    pub(crate) fn in_volume(self, index: usize) -> Self {
+        if self.volume_index().is_some() || matches!(self, Self::Cancelled) {
             return self;
         }
         Self::InVolume {
@@ -508,17 +592,118 @@ impl Error {
 
     /// The outermost member context, if this error identifies a member.
     pub fn entry_context(&self) -> Option<(&[u8], &'static str)> {
-        let mut error = self;
-        loop {
-            match error {
-                Self::AtEntry {
-                    name, operation, ..
-                } => return Some((name, operation)),
-                Self::AtArchiveOffset { source, .. } | Self::InVolume { source, .. } => {
-                    error = source
-                }
-                _ => return None,
+        self.contexts().find_map(|error| match error {
+            Self::AtEntry {
+                name, operation, ..
+            } => Some((name.as_slice(), *operation)),
+            _ => None,
+        })
+    }
+
+    /// The volume this error is traced to, counting the first as 0. When
+    /// volume contexts nest, the innermost one wins: it is where the fault
+    /// is, rather than where reading began.
+    pub fn volume_index(&self) -> Option<usize> {
+        self.contexts()
+            .filter_map(|error| match error {
+                Self::InVolume { index, .. } => Some(*index),
+                _ => None,
+            })
+            .last()
+    }
+
+    /// Which limit refused the operation and its numbers, looking through
+    /// context wrappers; None when the error isn't a limit's, or the limit
+    /// carries no numbers.
+    pub fn limit_detail(&self) -> Option<LimitDetail> {
+        let detail = |kind, limit, required, used| {
+            Some(LimitDetail {
+                kind,
+                limit,
+                required,
+                used,
+                dictionary_size: None,
+            })
+        };
+        match *self.root_cause() {
+            Self::MemberOutputLimitExceeded { limit, required } => {
+                detail(LimitKind::MemberOutput, limit, required, None)
             }
+            Self::SolidSkipBudgetExceeded { limit, required } => {
+                detail(LimitKind::SolidSkipBudget, limit, required, None)
+            }
+            Self::HeaderCountLimitExceeded { limit, required } => {
+                detail(LimitKind::HeaderCount, limit, required, None)
+            }
+            Self::HeaderBytesLimitExceeded { limit, required } => {
+                detail(LimitKind::HeaderBytes, limit, required, None)
+            }
+            Self::TotalOutputLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::TotalOutput, limit, required, Some(used)),
+            Self::Rar50DictionaryLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50Dictionary, limit, required, None)
+            }
+            Self::Rar50BufferedDecodeLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50BufferedDecode, limit, required, None)
+            }
+            Self::Rar50ScratchLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50Scratch, limit, required, None)
+            }
+            Self::RewriteStagingLimitExceeded { limit, required } => {
+                detail(LimitKind::RewriteStaging, limit, required, None)
+            }
+            Self::Rar50FilterMemoryLimitExceeded { limit, required } => {
+                detail(LimitKind::Rar50FilterMemory, limit, required, None)
+            }
+            Self::WriterSpoolLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterSpool, limit, required, Some(used)),
+            Self::WriterSpoolMemoryLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterSpoolMemory, limit, required, Some(used)),
+            Self::WriterPreparedHeaderLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterPreparedHeader, limit, required, Some(used)),
+            Self::WriterPreparationLimitExceeded {
+                limit,
+                required,
+                used,
+            } => detail(LimitKind::WriterPreparation, limit, required, Some(used)),
+            Self::MemoryLimitExceeded {
+                limit,
+                required,
+                dictionary_size,
+            } => Some(LimitDetail {
+                kind: LimitKind::Memory,
+                limit,
+                required,
+                used: None,
+                dictionary_size: Some(dictionary_size),
+            }),
+            Self::Codec(crate::codec::Error::WorkspaceLimitExceeded(ref error)) => detail(
+                LimitKind::CodecWorkspace,
+                error.limit,
+                error.required,
+                Some(error.used),
+            ),
+            Self::Codec(crate::codec::Error::Io(ref error))
+            | Self::Rar5Recovery(crate::recovery::rar5::Error::TypedIo(ref error)) => {
+                error.limit_detail()
+            }
+            Self::Rar5Recovery(crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded {
+                limit,
+                required,
+            }) => detail(LimitKind::RecoveryWorkspace, limit, required, None),
+            _ => None,
         }
     }
 
@@ -578,6 +763,7 @@ impl Error {
             Self::UnsafePath(_) => ErrorKind::UnsafePath,
             Self::SourceChanged(_) => ErrorKind::SourceChanged,
             Self::WriterFailure(_) => ErrorKind::WriterFailure,
+            Self::RepairFallbackFailed { repair, .. } => repair.kind(),
             Self::TooShort
             | Self::InvalidHeader(_)
             | Self::MissingVolume
@@ -664,6 +850,80 @@ impl From<crate::crypto::rar50::Error> for Error {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn context_accessors_find_the_innermost_volume_and_outermost_member() {
+        use super::Error;
+        let at_entry = |name: &[u8], source| Error::AtEntry {
+            name: name.to_vec(),
+            operation: "extracting",
+            source: Box::new(source),
+        };
+        let in_volume = |index, source| Error::InVolume {
+            index,
+            source: Box::new(source),
+        };
+        let at_offset = |source| Error::AtArchiveOffset {
+            offset: 7,
+            source: Box::new(source),
+        };
+        let cases = [
+            (Error::MissingVolume, None, None, 0),
+            (in_volume(2, Error::MissingVolume), Some(2), None, 1),
+            (
+                at_entry(
+                    b"a",
+                    in_volume(
+                        1,
+                        Error::Crc32Mismatch {
+                            expected: 1,
+                            actual: 2,
+                        },
+                    ),
+                ),
+                Some(1),
+                Some(&b"a"[..]),
+                2,
+            ),
+            (
+                in_volume(
+                    3,
+                    at_entry(
+                        b"a",
+                        Error::Crc32Mismatch {
+                            expected: 1,
+                            actual: 2,
+                        },
+                    ),
+                ),
+                Some(3),
+                Some(&b"a"[..]),
+                2,
+            ),
+            (
+                in_volume(
+                    0,
+                    at_offset(at_entry(
+                        b"outer",
+                        at_entry(b"inner", in_volume(4, Error::MissingVolume)),
+                    )),
+                ),
+                Some(4),
+                Some(&b"outer"[..]),
+                5,
+            ),
+        ];
+        for (error, volume, member, depth) in cases {
+            assert_eq!(error.volume_index(), volume, "{error}");
+            assert_eq!(
+                error.entry_context().map(|(name, _)| name),
+                member,
+                "{error}"
+            );
+            assert_eq!(error.contexts().count(), depth, "{error}");
+            assert!(error.root_cause().contexts().next().is_none(), "{error}");
+        }
+    }
+
+    #[test]
     fn machine_readable_codes_remain_stable_and_distinct() {
         let cases = [
             (ErrorKind::InvalidArchive, "INVALID_ARCHIVE"),
@@ -740,6 +1000,182 @@ mod tests {
     }
 
     #[test]
+    fn every_limit_error_gives_its_numbers() {
+        use super::{Error, LimitDetail, LimitKind};
+        let two = |limit, required| (limit, required, None);
+        let three = |limit, required, used| (limit, required, Some(used));
+        let codec = |limit, required, used| {
+            Error::Codec(crate::codec::Error::WorkspaceLimitExceeded(Box::new(
+                crate::codec::WorkspaceLimitError {
+                    limit,
+                    required,
+                    used,
+                },
+            )))
+        };
+        let recovery = |limit, required| {
+            Error::Rar5Recovery(crate::recovery::rar5::Error::RepairWorkspaceLimitExceeded {
+                limit,
+                required,
+            })
+        };
+        let cases = [
+            (
+                Error::MemberOutputLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::MemberOutput,
+                two(1, 2),
+            ),
+            (
+                Error::SolidSkipBudgetExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::SolidSkipBudget,
+                two(1, 2),
+            ),
+            (
+                Error::HeaderCountLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::HeaderCount,
+                two(1, 2),
+            ),
+            (
+                Error::HeaderBytesLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::HeaderBytes,
+                two(1, 2),
+            ),
+            (
+                Error::TotalOutputLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::TotalOutput,
+                three(1, 2, 3),
+            ),
+            (
+                Error::Rar50DictionaryLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50Dictionary,
+                two(1, 2),
+            ),
+            (
+                Error::Rar50BufferedDecodeLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50BufferedDecode,
+                two(1, 2),
+            ),
+            (
+                Error::Rar50ScratchLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50Scratch,
+                two(1, 2),
+            ),
+            (
+                Error::RewriteStagingLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::RewriteStaging,
+                two(1, 2),
+            ),
+            (
+                Error::Rar50FilterMemoryLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                },
+                LimitKind::Rar50FilterMemory,
+                two(1, 2),
+            ),
+            (
+                Error::WriterSpoolLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterSpool,
+                three(1, 2, 3),
+            ),
+            (
+                Error::WriterSpoolMemoryLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterSpoolMemory,
+                three(1, 2, 3),
+            ),
+            (
+                Error::WriterPreparedHeaderLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterPreparedHeader,
+                three(1, 2, 3),
+            ),
+            (
+                Error::WriterPreparationLimitExceeded {
+                    limit: 1,
+                    required: 2,
+                    used: 3,
+                },
+                LimitKind::WriterPreparation,
+                three(1, 2, 3),
+            ),
+            (codec(1, 2, 3), LimitKind::CodecWorkspace, three(1, 2, 3)),
+            (recovery(1, 2), LimitKind::RecoveryWorkspace, two(1, 2)),
+        ];
+        for (error, kind, (limit, required, used)) in cases {
+            let expected = LimitDetail {
+                kind,
+                limit,
+                required,
+                used,
+                dictionary_size: None,
+            };
+            assert_eq!(error.limit_detail(), Some(expected), "{error}");
+            let wrapped = error.at_entry(b"a".to_vec(), "extracting");
+            assert_eq!(wrapped.limit_detail(), Some(expected), "{wrapped}");
+        }
+        let memory = Error::MemoryLimitExceeded {
+            limit: 1,
+            required: 2,
+            dictionary_size: 4,
+        };
+        let detail = memory.limit_detail().unwrap();
+        assert_eq!(
+            (detail.kind, detail.dictionary_size),
+            (LimitKind::Memory, Some(4))
+        );
+        let typed = Error::Rar5Recovery(crate::recovery::rar5::Error::TypedIo(Box::new(
+            Error::RewriteStagingLimitExceeded {
+                limit: 1,
+                required: 2,
+            },
+        )));
+        assert_eq!(
+            typed.limit_detail().unwrap().kind,
+            LimitKind::RewriteStaging
+        );
+        assert_eq!(Error::NeedPassword.limit_detail(), None);
+    }
+
+    #[test]
     fn codec_io_transport_retains_library_error_types() {
         for cause in [
             Error::Cancelled,
@@ -776,6 +1212,7 @@ mod tests {
     fn classification_survives_every_context_order_without_losing_details() {
         let cases = [
             (Error::NeedPassword, ErrorKind::PasswordRequired),
+            (Error::WrongPasswordOrCorruptData, ErrorKind::BadPassword),
             (
                 Error::Rar50Crypto(crate::crypto::rar50::Error::BadPassword),
                 ErrorKind::BadPassword,
@@ -1206,7 +1643,7 @@ mod tests {
                 feature: "recovery repair for RAR 1.3/1.4 archives",
             }
             .to_string(),
-            "feature recovery repair for RAR 1.3/1.4 archives is not supported by Rar13",
+            "feature recovery repair for RAR 1.3/1.4 archives is not supported by RAR 1.3/1.4",
         );
     }
 

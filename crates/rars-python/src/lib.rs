@@ -3,12 +3,11 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyByteArray, PyBytes, PyList, PyModule, PyString, PyTuple, PyType};
 use pyo3::{create_exception, PyErr};
-use rars_rs::filename::relative_path as output_relative_path;
-use rars_rs::output_links::{create_link_output, link_source_path};
-use rars_rs::output_staging::{
-    failed_entry_name, publish_verified_output, refused_output, ExtractionStaging, OverwritePolicy,
-};
-use rars_rs::output_tree::{FileDir, HeldFile, OutputTree, TreeEntry};
+use rars_rs::extract_engine::{Arriving, VolumeSelection, VolumeSet};
+use rars_rs::extract_engine::{DirExtraction, DirMode, Outputs, Stopped};
+use rars_rs::filename::LegacyNameEncoding;
+use rars_rs::output_links::Settled;
+use rars_rs::output_staging::OverwritePolicy;
 use rars_rs::password_check::{PasswordProbe, PasswordVerdict};
 use rars_rs::ExtractedLink;
 use std::borrow::Cow;
@@ -111,6 +110,12 @@ class HeaderDamageKind(str, enum.Enum):
     UNREADABLE = 'unreadable'
 
 
+class Symlinks(str, enum.Enum):
+    INSIDE = 'inside'
+    ALL = 'all'
+    SKIP = 'skip'
+
+
 ENUMS = (
     ArchiveVersion,
     ArchiveFamily,
@@ -120,6 +125,7 @@ ENUMS = (
     TruncatedBlock,
     MissingPart,
     HeaderDamageKind,
+    Symlinks,
 )
 for cls in ENUMS:
     cls.__str__ = str.__str__
@@ -904,14 +910,14 @@ impl ReadProgress {
             state.see(&member.meta, chosen(index));
         }
         state.volume = first.is_volume().then_some(0);
-        state.total_known = state.listed || alone || volume_end(first) == VolumeEnd::Last;
+        state.total_known = state.listed || alone || first.has_next_volume() == Some(false);
         self.report(state, false);
     }
 
     fn list(&self, infos: &[RarInfo], chosen: &dyn Fn(usize) -> bool) {
         let mut state = self.lock();
         for info in infos {
-            if chosen(info.member_index) && !info.is_directory && !info.is_redirection {
+            if chosen(info.member_index) && info.has_payload {
                 state.seen_bytes += info.file_size;
                 state.seen_entries += 1;
             }
@@ -930,7 +936,7 @@ impl ReadProgress {
             state.see(&member.meta, chosen(index));
         }
         state.volume = state.volume.map(|volume| volume + 1);
-        state.total_known = state.listed || volume_end(volume) == VolumeEnd::Last;
+        state.total_known = state.listed || volume.has_next_volume() == Some(false);
         self.report(state, false);
     }
 
@@ -947,13 +953,23 @@ impl ReadProgress {
         self.report(state, false);
     }
 
-    fn counted(self: &Arc<Self>, name: &[u8], writer: Box<dyn Write>) -> Box<dyn Write> {
+    /// Reports only on the thread that opened it, so the callback never runs on a worker.
+    fn counted<W: Write>(self: &Arc<Self>, name: &[u8], writer: W) -> CountedWriter<W> {
         self.entry(name);
-        Box::new(CountedWriter {
+        CountedWriter {
             writer,
             progress: Arc::clone(self),
             pending: 0,
-        })
+            reports_on: std::thread::current().id(),
+        }
+    }
+
+    fn hand_over(&self, bytes: u64, report: bool) {
+        if report {
+            self.advance(bytes);
+        } else {
+            self.lock().completed += bytes;
+        }
     }
 
     /// A raising callback's exception wins over the cancellation it caused; success reports once more, finished.
@@ -1035,12 +1051,7 @@ impl ReadProgress {
 impl ReadState {
     /// A split member counts at its last part, the only one sure to record its whole size.
     fn see(&mut self, meta: &rars_rs::ArchiveMemberMeta, chosen: bool) {
-        if !self.listed
-            && chosen
-            && !meta.is_split_after
-            && !meta.is_directory
-            && !meta.is_redirection
-        {
+        if !self.listed && chosen && !meta.is_split_after && meta.has_payload() {
             self.seen_bytes += meta.unpacked_size;
             self.seen_entries += 1;
         }
@@ -1067,18 +1078,27 @@ fn tracked<'a>(
 /// Hands counts over a mebibyte at a time, so a decoder's writes don't each take the progress lock.
 const COUNTED_BATCH: u64 = 1 << 20;
 
-struct CountedWriter {
-    writer: Box<dyn Write>,
+struct CountedWriter<W: Write> {
+    writer: W,
     progress: Arc<ReadProgress>,
     pending: u64,
+    reports_on: std::thread::ThreadId,
 }
 
-impl Write for CountedWriter {
+impl<W: Write> CountedWriter<W> {
+    fn hand_over(&mut self) {
+        let reports = std::thread::current().id() == self.reports_on;
+        self.progress
+            .hand_over(std::mem::take(&mut self.pending), reports);
+    }
+}
+
+impl<W: Write> Write for CountedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.writer.write(bytes)?;
         self.pending += written as u64;
         if self.pending >= COUNTED_BATCH {
-            self.progress.advance(std::mem::take(&mut self.pending));
+            self.hand_over();
         }
         Ok(written)
     }
@@ -1088,10 +1108,10 @@ impl Write for CountedWriter {
     }
 }
 
-impl Drop for CountedWriter {
+impl<W: Write> Drop for CountedWriter<W> {
     fn drop(&mut self) {
         if self.pending > 0 {
-            self.progress.advance(self.pending);
+            self.hand_over();
         }
     }
 }
@@ -1145,6 +1165,7 @@ struct RarInfo {
     file_attr: u64,
     is_directory: bool,
     is_redirection: bool,
+    has_payload: bool,
     /// The volume the member starts in, counting the first as 0; Python counts from 1.
     volume: usize,
 }
@@ -1277,12 +1298,6 @@ struct SetListing {
     names: OnceLock<MemberNames>,
 }
 
-#[derive(Default)]
-struct SelectionEnd {
-    name: Option<Vec<u8>>,
-    last_volume: Option<usize>,
-}
-
 #[derive(Clone, Copy)]
 struct Place {
     /// Metadata calls reopen the member's own volume, which numbers its members from 0.
@@ -1349,6 +1364,9 @@ impl RarFile {
     /// `options` cover opening and are the defaults for every later call; a call's own
     /// `options` replace them whole. `cancellation` covers opening alone.
     ///
+    /// With `legacy_name_encoding="detect"`, opening reads the available
+    /// volume headers to choose one encoding for their legacy filenames.
+    ///
     /// `salvage=True` reads what survives. Opening reads past damaged headers,
     /// listed in `header_damage`, and lists a member the file is cut short
     /// inside, as `truncation` says. A volume set may begin late or end early,
@@ -1396,10 +1414,18 @@ impl RarFile {
             })?,
         };
         let mut file = file.with_set(first_volume_only, volumes);
-        if salvage {
+        if salvage && file.archive.is_volume() {
             file.salvage_set(py, options)?;
+        } else {
+            file.detect_opened_encoding(py, options)?;
         }
         Ok(file)
+    }
+
+    /// The resolved source encoding for legacy filenames.
+    #[getter]
+    fn legacy_name_encoding(&self) -> Option<&'static str> {
+        self.encoding.map(LegacyNameEncoding::as_str)
     }
 
     fn namelist(&self, py: Python<'_>) -> PyResult<Vec<String>> {
@@ -1443,7 +1469,7 @@ impl RarFile {
         on_member_error: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<u8>> {
         self.check_open()?;
-        let call_options = self.call_options(options, progress, cancellation)?;
+        let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let index = self.resolve_index(py, member)?;
@@ -1468,7 +1494,7 @@ impl RarFile {
         volumes: Option<&Bound<'_, PyAny>>,
         on_member_error: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let call_options = self.call_options(options, progress, cancellation)?;
+        let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
         let data = self.read(
             py,
@@ -1502,7 +1528,7 @@ impl RarFile {
         on_member_error: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<Vec<u8>>> {
         self.check_open()?;
-        let call_options = self.call_options(options, progress, cancellation)?;
+        let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let indices = members
@@ -1519,8 +1545,9 @@ impl RarFile {
             .collect()
     }
 
-    /// `overwrite`, `in_place`, `flatten` and `volumes` work as in `extractall`.
-    #[pyo3(signature = (member, path = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, in_place = false, flatten = false))]
+    /// `overwrite`, `in_place`, `flatten`, `volumes`, `restore_modes`,
+    /// `symlinks` and `mark_of_the_web` work as in `extractall`.
+    #[pyo3(signature = (member, path = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, restore_modes = true, symlinks = Symlinks(rars_rs::SymlinkPolicy::Inside), in_place = false, flatten = false, mark_of_the_web = MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone)))]
     #[allow(clippy::too_many_arguments)]
     fn extract(
         &self,
@@ -1534,11 +1561,14 @@ impl RarFile {
         cancellation: Option<&CancellationToken>,
         volumes: Option<&Bound<'_, PyAny>>,
         restore_times: bool,
+        restore_modes: bool,
+        symlinks: Symlinks,
         in_place: bool,
         flatten: bool,
+        mark_of_the_web: MarkOfTheWebArg,
     ) -> PyResult<PathBuf> {
         self.check_open()?;
-        let call_options = self.call_options(options, progress, cancellation)?;
+        let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let Overwrite(overwrite) = overwrite;
@@ -1546,27 +1576,33 @@ impl RarFile {
         let out_dir = path.unwrap_or_else(|| PathBuf::from("."));
         let password = py_password(password)?.or_else(|| self.password.clone());
         let progress = ReadProgress::new(options, "extracting");
-        let options = watched(
+        let mut options = watched(
             &progress,
             self.extraction_options(options, password.as_deref()),
         );
+        let in_set = self.needs_later_volumes(target);
+        let prepared = self.resolve_call_encoding(py, volumes, &mut options, in_set)?;
         let mode = OutputMode {
             overwrite,
             in_place,
             restore_times,
+            restore_modes,
+            symlinks: symlinks.0,
             flatten,
+            mark_of_the_web: mark_of_the_web.0,
         };
         let chosen = |index: usize| index == target;
-        let extracted = if self.needs_later_volumes(target) {
+        let extracted = if in_set {
             self.extract_from_set(
                 py,
                 volumes,
+                prepared,
                 options,
                 Some(&HashSet::from([target])),
                 &out_dir,
                 mode,
                 progress.as_ref(),
-                None,
+                false,
             )
         } else {
             if let Some(progress) = &progress {
@@ -1580,13 +1616,15 @@ impl RarFile {
                     options,
                     mode,
                     progress.clone(),
-                    None,
+                    false,
                 )
             })
-            .map_err(map_error)
+            .map_err(PyStopped::from)
         };
-        finished(&progress, extracted)?
-            .warn(py)?
+        let (extracted, written) = left_on_disk(extracted);
+        finished(&progress, extracted)
+            .and_then(|extracted| extracted.warn(py))
+            .map_err(|error| with_written(py, error, written))?
             .into_iter()
             .next()
             .ok_or_else(|| PyKeyError::new_err("member has no extractable payload"))
@@ -1619,12 +1657,35 @@ impl RarFile {
     /// every file straight into `path` under its base name and creates no
     /// directories; symlinks are kept only when they point at a bare name.
     ///
+    /// `restore_modes=True`, on Unix, gives files and directories the modes the
+    /// archive records, a directory's less the umask, and a DOS read-only file
+    /// 0o444; others keep the umask default.
+    ///
+    /// `symlinks` chooses which symlinks and junctions are made, as unrar's `-ol`
+    /// switches do: `"inside"` (the default) makes those that stay inside `path`
+    /// and warns of the rest with `UnsafeLinkWarning`; `"all"` makes every one as
+    /// stored, wherever it leads, and still never writes through one: a later
+    /// member stored under a link this call made replaces it with a directory;
+    /// `"skip"` makes none, without a warning. A hard link or file copy to a link
+    /// left out fails as its own member.
+    ///
+    /// `mark_of_the_web` chooses what of a `RarFile` opened from a path's Mark
+    /// of the Web each extracted file carries: `"zone"` (the default) its
+    /// security zone alone, `"everything"` its whole `Zone.Identifier` stream,
+    /// download URLs included, or `"off"` none. On macOS either of the first
+    /// two carries the archive's quarantine; elsewhere it does nothing.
+    ///
+    /// Any exception it raises, a callback's own included, carries `written`:
+    /// the paths left on disk, listed as the return value lists them, followed
+    /// with `in_place=True` by any file opened in place that never verified,
+    /// such as one cut off by cancelling.
+    ///
     /// `on_member_error` carries on past members that fail, as `testrar` does,
     /// and none of their output is kept. It can't be combined with `members`.
     /// `keep_broken=True`, on a `RarFile` opened with `salvage=True`, keeps
     /// it: each member `on_member_error` is given keeps its file under its own
     /// name, holding what was delivered for it, unless it failed on its password.
-    #[pyo3(signature = (path = None, members = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, in_place = false, flatten = false, on_member_error = None, keep_broken = false))]
+    #[pyo3(signature = (path = None, members = None, *, password = None, overwrite = Overwrite(OverwritePolicy::Never), options = None, progress = None, cancellation = None, volumes = None, restore_times = true, restore_modes = true, symlinks = Symlinks(rars_rs::SymlinkPolicy::Inside), in_place = false, flatten = false, on_member_error = None, keep_broken = false, mark_of_the_web = MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone)))]
     #[allow(clippy::too_many_arguments)]
     fn extractall(
         &self,
@@ -1638,10 +1699,13 @@ impl RarFile {
         cancellation: Option<&CancellationToken>,
         volumes: Option<&Bound<'_, PyAny>>,
         restore_times: bool,
+        restore_modes: bool,
+        symlinks: Symlinks,
         in_place: bool,
         flatten: bool,
         on_member_error: Option<&Bound<'_, PyAny>>,
         keep_broken: bool,
+        mark_of_the_web: MarkOfTheWebArg,
     ) -> PyResult<Vec<PathBuf>> {
         self.check_open()?;
         if keep_broken && !self.salvage {
@@ -1660,14 +1724,17 @@ impl RarFile {
                 "on_member_error reads every member, so it can't be combined with members",
             ));
         }
-        let call_options = self.call_options(options, progress, cancellation)?;
+        let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let mode = OutputMode {
             overwrite: overwrite.0,
             in_place,
             restore_times,
+            restore_modes,
+            symlinks: symlinks.0,
             flatten,
+            mark_of_the_web: mark_of_the_web.0,
         };
         let out_dir = path.unwrap_or_else(|| PathBuf::from("."));
         let password = py_password(password)?.or_else(|| self.password.clone());
@@ -1680,10 +1747,17 @@ impl RarFile {
             })
             .transpose()?;
         let progress = ReadProgress::new(options, "extracting");
-        let options = watched(
+        let mut options = watched(
             &progress,
             self.extraction_options(options, password.as_deref()),
         );
+        let in_set = match &selected {
+            None => volumes.is_some() || self.archive.is_volume() && !self.salvaged_alone(),
+            Some(selected) => selected
+                .iter()
+                .any(|&index| self.needs_later_volumes(index)),
+        };
+        let prepared = self.resolve_call_encoding(py, volumes, &mut options, in_set)?;
         let member_errors =
             MemberErrors::new(on_member_error, options.legacy_name_encoding, keep_broken)?;
         let handler = |member: &rars_rs::ArchiveMember, error: &rars_rs::Error| {
@@ -1697,23 +1771,20 @@ impl RarFile {
             Some(_) => options.with_member_error_handler(&handler),
             None => options,
         };
-        let failed = member_errors.as_ref().map(|errors| &errors.failed);
-        let in_set = match &selected {
-            None => volumes.is_some() || self.archive.is_volume() && !self.salvaged_alone(),
-            Some(selected) => selected
-                .iter()
-                .any(|&index| self.needs_later_volumes(index)),
-        };
+        let keep_broken = member_errors
+            .as_ref()
+            .is_some_and(|errors| errors.keep_broken);
         let extracted = if in_set {
             self.extract_from_set(
                 py,
                 volumes,
+                prepared,
                 options,
                 selected.as_ref(),
                 &out_dir,
                 mode,
                 progress.as_ref(),
-                failed,
+                keep_broken,
             )
         } else {
             if let Some(progress) = &progress {
@@ -1728,12 +1799,15 @@ impl RarFile {
                     options,
                     mode,
                     progress.clone(),
-                    failed,
+                    keep_broken,
                 )
             })
-            .map_err(map_error)
+            .map_err(PyStopped::from)
         };
-        finished(&progress, MemberErrors::finish(&member_errors, extracted))?.warn(py)
+        let (extracted, written) = left_on_disk(extracted);
+        finished(&progress, MemberErrors::finish(&member_errors, extracted))
+            .and_then(|extracted| extracted.warn(py))
+            .map_err(|error| with_written(py, error, written))
     }
 
     /// `volumes` works as in `extractall`.
@@ -1755,14 +1829,17 @@ impl RarFile {
         on_member_error: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         self.check_open()?;
-        let call_options = self.call_options(options, progress, cancellation)?;
+        let call_options = self.call_options(options, progress, cancellation, volumes.is_some())?;
         let options = call_options.as_ref();
         let password = py_password(password)?.or_else(|| self.password.clone());
         let progress = ReadProgress::new(options, "testing");
-        let options = watched(
+        let mut options = watched(
             &progress,
             self.extraction_options(options, password.as_deref()),
         );
+        let first = &self.archive;
+        let alone = volumes.is_none() && (!first.is_volume() || self.salvaged_alone());
+        let prepared = self.resolve_call_encoding(py, volumes, &mut options, !alone)?;
         let member_errors =
             MemberErrors::new(on_member_error, options.legacy_name_encoding, false)?;
         let handler = |member: &rars_rs::ArchiveMember, error: &rars_rs::Error| {
@@ -1776,8 +1853,6 @@ impl RarFile {
             Some(_) => options.with_member_error_handler(&handler),
             None => options,
         };
-        let first = &self.archive;
-        let alone = volumes.is_none() && (!first.is_volume() || self.salvaged_alone());
         if let Some(progress) = &progress {
             if alone {
                 progress.begin(first, &|_| true, true);
@@ -1795,7 +1870,9 @@ impl RarFile {
             let sink = |meta: &rars_rs::ExtractedEntryMeta| {
                 let sink = Box::new(io::sink()) as Box<dyn Write>;
                 Ok(match &progress {
-                    Some(progress) if !meta.is_directory => progress.counted(&meta.name, sink),
+                    Some(progress) if !meta.is_directory => {
+                        Box::new(progress.counted(&meta.name, sink))
+                    }
                     _ => sink,
                 })
             };
@@ -1804,7 +1881,7 @@ impl RarFile {
                 Some(run) => py
                     .detach(|| rars_rs::extract_volumes_to_with_options(&run, options, sink))
                     .map_err(map_error),
-                None => self.extract_set(py, volumes, options, |volumes| {
+                None => self.extract_prepared_set(py, volumes, prepared, options, |volumes| {
                     let all = |_: usize| true;
                     let volumes = tracked(progress.as_deref(), volumes, &all);
                     first.extract_with_volumes(volumes, options, sink)
@@ -1849,7 +1926,7 @@ impl RarFile {
         cancellation: Option<&CancellationToken>,
     ) -> PyResult<Option<Vec<u8>>> {
         self.check_open()?;
-        let call_options = self.call_options(options, None, cancellation)?;
+        let call_options = self.call_options(options, None, cancellation, false)?;
         let options = call_options.as_ref();
         let password = py_password(password)?.or_else(|| self.password.clone());
         py.detach(|| {
@@ -1875,7 +1952,7 @@ impl RarFile {
         cancellation: Option<&CancellationToken>,
     ) -> PyResult<Option<Vec<u8>>> {
         self.check_open()?;
-        let call_options = self.call_options(options, None, cancellation)?;
+        let call_options = self.call_options(options, None, cancellation, false)?;
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let index = self.resolve_index(py, member)?;
@@ -1898,7 +1975,7 @@ impl RarFile {
         cancellation: Option<&CancellationToken>,
     ) -> PyResult<Vec<u8>> {
         self.check_open()?;
-        let call_options = self.call_options(options, None, cancellation)?;
+        let call_options = self.call_options(options, None, cancellation, false)?;
         let options = call_options.as_ref();
         check_read_options_cancellation(options)?;
         let index = self.resolve_index(py, member)?;
@@ -1922,7 +1999,7 @@ impl RarFile {
             )));
         }
         member
-            .supported_redirection()
+            .readable_redirection()
             .map(|link| link.target_name.clone())
             .ok_or_else(|| {
                 UnsupportedRarFeature::new_err("member is a kind of link rars cannot read")
@@ -1951,6 +2028,7 @@ impl RarFile {
         let readable = with_volume_sources(
             py,
             &self.archive,
+            Some(first_path),
             options,
             || {
                 index += 1;
@@ -1967,7 +2045,7 @@ impl RarFile {
                     .count())
             },
         )?
-        .map_err(map_error)?;
+        .map_err(|error| error.raise(py, map_error))?;
         paths.truncate(readable);
         Ok(paths)
     }
@@ -2091,9 +2169,21 @@ impl RarFile {
         options: Option<&ReadOptions>,
         progress: Option<&Bound<'_, PyAny>>,
         cancellation: Option<&CancellationToken>,
+        new_volumes: bool,
     ) -> PyResult<Option<ReadOptions>> {
         let defaults = self.options.as_ref().map(ReadOptions::policies);
-        ReadOptions::for_call(options.or(defaults.as_ref()), progress, cancellation)
+        let mut call =
+            ReadOptions::for_call(options.or(defaults.as_ref()), progress, cancellation)?;
+        if new_volumes && options.is_none_or(|options| options.encoding.is_none()) {
+            let requested = defaults
+                .as_ref()
+                .and_then(|options| options.legacy_name_encoding.as_deref());
+            if requested.is_some_and(|value| value.parse() == Ok(LegacyNameEncoding::Detect)) {
+                call.get_or_insert_with(ReadOptions::default).encoding =
+                    Some(LegacyNameEncoding::Detect);
+            }
+        }
+        Ok(call)
     }
 
     fn with_set(mut self, first_volume_only: bool, volumes: Option<Py<PyTuple>>) -> Self {
@@ -2131,6 +2221,7 @@ impl RarFile {
             return with_volume_sources(
                 py,
                 &self.archive,
+                self.path.as_deref(),
                 options,
                 || {
                     Python::attach(|py| {
@@ -2142,13 +2233,14 @@ impl RarFile {
                 },
                 run,
             )?
-            .map_err(map_error);
+            .map_err(|error| error.raise(py, map_error));
         }
         let Some(first_path) = &self.path else {
             let mut asked = false;
             let result = with_volume_sources(
                 py,
                 &self.archive,
+                None,
                 options,
                 || {
                     asked = true;
@@ -2156,7 +2248,7 @@ impl RarFile {
                 },
                 run,
             )?;
-            return result.map_err(|error| {
+            return result.map_err(|SetError { error, .. }| {
                 if asked {
                     map_error_with(
                         error,
@@ -2172,6 +2264,7 @@ impl RarFile {
         let result = with_volume_sources(
             py,
             &self.archive,
+            Some(first_path),
             options,
             || {
                 index += 1;
@@ -2185,14 +2278,33 @@ impl RarFile {
             run,
         )?;
         result.map_err(|error| match &missing {
-            Some(path) if set_fault(&error, is_missing_volume).is_some() => with_attribute(
+            Some(path) if set_fault(&error.error, is_missing_volume).is_some() => with_attribute(
                 py,
-                map_error_with(error, &format!(": {}", path.display())),
+                map_error_with(error.error, &format!(": {}", path.display())),
                 "path",
                 path,
             ),
-            _ => map_error(error),
+            _ => error.raise(py, map_error),
         })
+    }
+
+    fn extract_prepared_set<T: Send>(
+        &self,
+        py: Python<'_>,
+        volumes: Option<&Bound<'_, PyAny>>,
+        prepared: Option<Vec<rars_rs::Archive>>,
+        options: rars_rs::ArchiveReadOptions<'_>,
+        run: impl FnOnce(
+                &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
+            ) -> rars_rs::Result<T>
+            + Send,
+    ) -> PyResult<T> {
+        match prepared {
+            Some(volumes) => py
+                .detach(|| run(&mut volumes.into_iter().map(Ok)))
+                .map_err(map_error),
+            None => self.extract_set(py, volumes, options, run),
+        }
     }
 
     /// Reads the set's headers first when every volume is already to hand, so progress has a total from its first event.
@@ -2303,6 +2415,29 @@ impl RarFile {
         )
     }
 
+    fn detect_opened_encoding(
+        &mut self,
+        py: Python<'_>,
+        settings: Option<&ReadOptions>,
+    ) -> PyResult<()> {
+        let mut options = self.extraction_options(settings, self.password.as_deref());
+        if options.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
+            self.resolve_call_encoding(py, None, &mut options, false)?;
+            self.set_detected_encoding(options.legacy_name_encoding);
+            self.first = SetListing::new(
+                member_infos(&self.archive, self.encoding, &self.identity).map_err(map_error)?,
+            );
+        }
+        Ok(())
+    }
+
+    fn set_detected_encoding(&mut self, encoding: Option<LegacyNameEncoding>) {
+        self.encoding = encoding;
+        if let Some(options) = &mut self.options {
+            options.encoding = encoding;
+        }
+    }
+
     /// For `salvage=True`: reads the set's later volumes, those given or found by
     /// name, and leaves out the members they hold only part of.
     fn salvage_set(&mut self, py: Python<'_>, settings: Option<&ReadOptions>) -> PyResult<()> {
@@ -2318,6 +2453,9 @@ impl RarFile {
             run.extend(self.extract_set(py, None, options, |volumes| {
                 volumes.collect::<rars_rs::Result<Vec<_>>>()
             })?);
+        }
+        if settings.and_then(|settings| settings.encoding) == Some(LegacyNameEncoding::Detect) {
+            self.set_detected_encoding(rars_rs::detect_volume_legacy_name_encoding(&run));
         }
         // Only a volume's first or last member can be incomplete; name it as `RarInfo` would.
         let mut names = HashMap::new();
@@ -2384,23 +2522,25 @@ impl RarFile {
     }
 
     /// A later member's end comes from the listing; a first-volume member's is found while reading.
-    fn selection_end(&self, selected: &HashSet<usize>) -> SelectionEnd {
+    fn selection<'s>(&self, selected: &'s HashSet<usize>) -> VolumeSelection<'s> {
+        let mut selection = VolumeSelection {
+            members: selected,
+            last_volume: None,
+        };
         let Some(&last) = selected.iter().max() else {
-            return SelectionEnd::default();
+            return selection;
         };
         let listing = match self.first.infos.get(last) {
             Some(_) => &self.first,
             None => match self.whole.get() {
                 Some(whole) => whole,
-                None => return SelectionEnd::default(),
+                None => return selection,
             },
         };
-        SelectionEnd {
-            name: Some(listing.infos[last].orig_filename_bytes.to_vec()),
-            last_volume: listing.places[last]
-                .last_volume
-                .filter(|&volume| volume > 0),
-        }
+        selection.last_volume = listing.places[last]
+            .last_volume
+            .filter(|&volume| volume > 0);
+        selection
     }
 
     /// One pass over the set, so solid history and split members decode once.
@@ -2409,51 +2549,76 @@ impl RarFile {
         &self,
         py: Python<'_>,
         volumes: Option<&Bound<'_, PyAny>>,
+        prepared: Option<Vec<rars_rs::Archive>>,
         options: rars_rs::ArchiveReadOptions<'_>,
         selected: Option<&HashSet<usize>>,
         out_dir: &Path,
         mode: OutputMode,
         progress: Option<&Arc<ReadProgress>>,
-        failed: Option<&Mutex<Vec<Vec<u8>>>>,
-    ) -> PyResult<Extracted> {
+        keep_broken: bool,
+    ) -> Result<Extracted, PyStopped> {
         let first = &self.archive;
         let chosen = |index: usize| selected.is_none_or(|selected| selected.contains(&index));
         if let Some(progress) = progress {
             self.begin_set(py, volumes, options, progress, &chosen);
         }
-        self.extract_set(py, volumes, options, |volumes| {
-            let mut volumes = tracked(progress.map(Arc::as_ref), volumes, &chosen);
-            let outputs = std::cell::RefCell::new(ExtractOutputs::new(
+        // Set however the call ends: a `volumes` iterator's own exception replaces the result.
+        let kept = Mutex::new(None);
+        let extracted = self.extract_prepared_set(py, volumes, prepared, options, |volumes| {
+            let outputs = Mutex::new(ExtractOutputs::new(
                 out_dir,
-                first.family(),
+                first,
                 options,
                 mode,
                 progress.cloned(),
-                failed,
+                keep_broken,
             ));
-            let open = |meta: &rars_rs::ExtractedEntryMeta| outputs.borrow_mut().open(meta);
-            let link = |meta: &rars_rs::ExtractedEntryMeta, link: ExtractedLink<'_>| {
-                outputs.borrow_mut().link(meta, link)
+            // A `volumes` iterator can look at the output directory: it finds every earlier member there.
+            let published = lock(&outputs).outputs.publish_waiter();
+            let mut tracked = tracked(progress.map(Arc::as_ref), volumes, &chosen);
+            let mut volumes = std::iter::from_fn(|| {
+                published();
+                tracked.next()
+            });
+            let run = selected.is_none().then(|| self.salvaged_run()).flatten();
+            let set = match &run {
+                Some(run) => VolumeSet::Opened(run),
+                None => VolumeSet::Arriving(Arriving {
+                    first,
+                    later: &mut volumes,
+                }),
             };
             let result = match selected {
-                Some(selected) => extract_arriving_selected(
-                    first,
-                    &mut *volumes,
+                Some(selected) => rars_rs::extract_engine::extract_selected_volumes(
+                    set,
                     options,
-                    selected,
-                    self.selection_end(selected),
-                    |_, meta| open(meta),
-                    link,
+                    &self.selection(selected),
+                    &outputs,
                 ),
-                None => match self.salvaged_run() {
-                    Some(run) => rars_rs::extract_volumes_with_links(&run, options, open, link),
-                    None => rars_rs::output_links::extract_arriving_with_links(
-                        first, volumes, options, open, link,
-                    ),
-                },
+                None => rars_rs::extract_engine::extract_volumes(set, options, &outputs),
             };
-            outputs.into_inner().finish(result)
-        })
+            let finished = outputs
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish(result);
+            // Returned as an error too, so the set's own context is added to it.
+            let error = finished.as_ref().err().map(|stopped| stopped.error.clone());
+            *lock(&kept) = Some(finished);
+            error.map_or(Ok(()), Err)
+        });
+        let kept = kept.into_inner().unwrap_or_else(|e| e.into_inner());
+        match (extracted, kept) {
+            (Ok(()), Some(Ok(extracted))) => Ok(extracted),
+            (Ok(()), _) => unreachable!("the set's extraction ended in an error it returned"),
+            (Err(error), kept) => Err(PyStopped {
+                error,
+                written: match kept {
+                    Some(Ok(extracted)) => extracted.paths,
+                    Some(Err(stopped)) => stopped.written,
+                    None => Vec::new(),
+                },
+            }),
+        }
     }
 
     /// One pass over the set, so solid history and split members decode once.
@@ -2474,13 +2639,14 @@ impl RarFile {
         }
         self.extract_set(py, volumes, options, |volumes| {
             let mut volumes = tracked(progress.map(Arc::as_ref), volumes, &chosen);
-            extract_arriving_selected(
-                first,
-                &mut *volumes,
+            rars_rs::extract_engine::walk_selected_volumes(
+                VolumeSet::Arriving(Arriving {
+                    first,
+                    later: &mut *volumes,
+                }),
                 options,
-                &selected,
-                self.selection_end(&selected),
-                |index, meta| {
+                &self.selection(&selected),
+                &mut |index, meta| {
                     if meta.is_directory {
                         return Ok(Box::new(io::sink()));
                     }
@@ -2491,11 +2657,11 @@ impl RarFile {
                         .insert(index, Arc::clone(&buffer));
                     let buffer = Box::new(SharedBuffer(buffer));
                     Ok(match progress {
-                        Some(progress) => progress.counted(&meta.name, buffer),
+                        Some(progress) => Box::new(progress.counted(&meta.name, buffer)),
                         None => buffer,
                     })
                 },
-                |_, _| Ok(()),
+                &mut |_, _| Ok(()),
             )
         })?;
         let buffers = buffers.into_inner().expect("read buffers lock poisoned");
@@ -2527,10 +2693,13 @@ impl RarFile {
         }
         let password = py_password(password)?.or_else(|| self.password.clone());
         let progress = ReadProgress::new(options, "reading");
-        let options = watched(
+        let mut options = watched(
             &progress,
             self.extraction_options(options, password.as_deref()),
         );
+        if on_member_error.is_some() {
+            self.resolve_call_encoding(py, volumes, &mut options, false)?;
+        }
         let salvage = options.salvage;
         let member_errors =
             MemberErrors::new(on_member_error, options.legacy_name_encoding, false)?;
@@ -2555,7 +2724,10 @@ impl RarFile {
             py.detach(|| match &progress {
                 None => self.archive.read_members_at_with_options(indices, options),
                 Some(progress) => {
-                    read_counted(&self.archive, &selected, indices, options, progress)
+                    self.archive
+                        .read_members_at_wrapped(indices, options, |member, writer| {
+                            Box::new(progress.counted(&member.meta.name, writer))
+                        })
                 }
             })
             .map_err(map_error)
@@ -2666,6 +2838,39 @@ impl RarFile {
         options
     }
 
+    /// Detect across the headers available to this call and retain them for extraction
+    /// when the caller supplied a volume iterator.
+    fn resolve_call_encoding(
+        &self,
+        py: Python<'_>,
+        volumes: Option<&Bound<'_, PyAny>>,
+        options: &mut rars_rs::ArchiveReadOptions<'_>,
+        needs_set: bool,
+    ) -> PyResult<Option<Vec<rars_rs::Archive>>> {
+        if options.legacy_name_encoding != Some(LegacyNameEncoding::Detect) {
+            return Ok(None);
+        }
+        let later = if volumes.is_some()
+            || !self.first_volume_only && (self.lists_later_volumes() || needs_set)
+        {
+            self.extract_set(py, volumes, *options, |later| {
+                volumes_to_last(&self.archive, later, true).collect::<rars_rs::Result<Vec<_>>>()
+            })?
+        } else {
+            Vec::new()
+        };
+        options.legacy_name_encoding = if later.is_empty() {
+            self.archive.detect_legacy_name_encoding()
+        } else {
+            let run: Vec<_> = std::iter::once(&self.archive)
+                .chain(&later)
+                .cloned()
+                .collect();
+            rars_rs::detect_volume_legacy_name_encoding(&run)
+        };
+        Ok(needs_set.then_some(later))
+    }
+
     fn from_bytes(
         py: Python<'_>,
         bytes: Vec<u8>,
@@ -2701,7 +2906,9 @@ impl RarFile {
         let archive = py
             .detach(|| read(python_read_options(options, password.as_deref())))
             .map_err(map_open_error)?;
-        let encoding = options.and_then(|settings| settings.encoding);
+        let encoding = options
+            .and_then(|settings| settings.encoding)
+            .filter(|encoding| *encoding != LegacyNameEncoding::Detect);
         let identity = Arc::new(());
         let infos = member_infos(&archive, encoding, &identity).map_err(map_error)?;
         let truncation = archive
@@ -2759,164 +2966,8 @@ fn member_infos(
 #[derive(Debug, Clone)]
 struct RarBuilder {
     inner: rars_rs::Builder,
-    format: rars_rs::ArchiveVersion,
     rewrite: Option<RewriteInput>,
     resources: rars_rs::WriterResources,
-}
-
-/// Writes each volume of a set to a file beside it as the volume fills, then
-/// names the parts once the count is known, since that decides how they are
-/// numbered. Only the volume being written is open; nothing is held.
-struct PythonVolumeSink<'a> {
-    first_path: &'a Path,
-    rar50: bool,
-    /// Staged volumes not yet published, in order.
-    temporaries: Vec<PathBuf>,
-    /// A part name that cannot exist, raised as Python sees it rather than as I/O.
-    naming: Option<PyErr>,
-}
-
-impl<'a> PythonVolumeSink<'a> {
-    fn new(first_path: &'a Path, rar50: bool) -> Self {
-        Self {
-            first_path,
-            rar50,
-            temporaries: Vec::new(),
-            naming: None,
-        }
-    }
-
-    fn part_path(&self, index: usize, total: usize) -> PyResult<PathBuf> {
-        if self.rar50 {
-            rar50_volume_part_path(self.first_path, index, total)
-        } else {
-            legacy_volume_part_path(self.first_path, index)
-        }
-    }
-
-    fn check_name(&mut self, index: usize, total: usize) -> rars_rs::Result<()> {
-        self.part_path(index, total).map(drop).map_err(|error| {
-            let message = error.to_string();
-            self.naming = Some(error);
-            io::Error::other(message).into()
-        })
-    }
-
-    /// Moves the staged volumes to their names. Every name is checked before
-    /// any is used, so a refusal leaves existing files as they were.
-    fn publish(
-        mut self,
-        overwrite: bool,
-        cancellation: Option<&CancellationToken>,
-    ) -> PyResult<Vec<PathBuf>> {
-        let total = self.temporaries.len();
-        let paths = (0..total)
-            .map(|index| self.part_path(index, total))
-            .collect::<PyResult<Vec<_>>>()?;
-        for path in &paths {
-            refuse_existing(path, overwrite)?;
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
-                return Err(PyIsADirectoryError::new_err(format!(
-                    "{} is a directory",
-                    path.display()
-                )));
-            }
-        }
-        let staged = std::mem::take(&mut self.temporaries);
-        let mut remaining = staged.iter();
-        for (temporary, path) in remaining.by_ref().zip(&paths) {
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                self.temporaries = std::iter::once(temporary.clone())
-                    .chain(remaining.cloned())
-                    .collect();
-                return Err(map_error(rars_rs::Error::Cancelled));
-            }
-            if let Err(error) = publish_volume(temporary, path, overwrite) {
-                self.temporaries = std::iter::once(temporary.clone())
-                    .chain(remaining.cloned())
-                    .collect();
-                return Err(match error.kind() {
-                    io::ErrorKind::AlreadyExists => exists_error(path),
-                    _ => map_io_error(error),
-                });
-            }
-        }
-        Ok(paths)
-    }
-}
-
-/// Names a staged volume, synced first if it replaces an existing file. Without
-/// `overwrite` a link cannot replace a file that appeared since the names were
-/// checked; a file system without links renames.
-fn publish_volume(temporary: &Path, path: &Path, overwrite: bool) -> io::Result<()> {
-    rars_rs::publish::sync_staged_if_replacing(temporary, path)?;
-    if overwrite {
-        return fs::rename(temporary, path);
-    }
-    match fs::hard_link(temporary, path) {
-        Ok(()) => fs::remove_file(temporary),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => {
-            if fs::symlink_metadata(path).is_ok() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            fs::rename(temporary, path)
-        }
-    }
-}
-
-impl Drop for PythonVolumeSink<'_> {
-    fn drop(&mut self) {
-        for temporary in &self.temporaries {
-            let _ = fs::remove_file(temporary);
-        }
-    }
-}
-
-impl rars_rs::rar50::VolumeSink for PythonVolumeSink<'_> {
-    fn expect_volumes(&mut self, total: u64) -> rars_rs::Result<()> {
-        // Names only get harder to form as the index grows.
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
-        for index in [0, total.saturating_sub(1)] {
-            self.check_name(index, total)?;
-        }
-        Ok(())
-    }
-
-    fn start_volume(
-        &mut self,
-        index: u64,
-    ) -> rars_rs::Result<Box<dyn rars_rs::rar50::VolumeOutput>> {
-        // Refuse a name that cannot exist before writing a volume that would need it.
-        let part = usize::try_from(index).unwrap_or(usize::MAX);
-        self.check_name(part, part.saturating_add(1))?;
-        let file_name = self
-            .first_path
-            .file_name()
-            .ok_or_else(|| io::Error::other("volume path needs a file name"))?;
-        for sequence in 0..128u8 {
-            let mut name = std::ffi::OsString::from(".");
-            name.push(file_name);
-            name.push(format!(
-                ".rars-volume-{}-{index:06}-{sequence:02x}",
-                std::process::id()
-            ));
-            let temporary = self.first_path.with_file_name(name);
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-            {
-                Ok(file) => {
-                    self.temporaries.push(temporary);
-                    return Ok(Box::new(file));
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(io::Error::other("could not allocate a unique temporary volume file").into())
-    }
 }
 
 /// Original identity follows edits; verified payload sources belong to one write.
@@ -3102,14 +3153,8 @@ impl RarBuilder {
         if comment.is_some() {
             refuse_unless(rars_rs::write_plan::WriterOption::ArchiveComment)?;
         }
-        // Only the RAR 5 writer keeps its allocations to a quota.
-        if resources.is_some_and(|resources| resources.max_memory_bytes.is_some())
-            && format.family() != rars_rs::ArchiveFamily::Rar50Plus
-        {
-            return Err(PyValueError::new_err(format!(
-                "{} cannot write to a memory limit; only rar50 and rar70 can",
-                format.as_str()
-            )));
+        if resources.is_some_and(|resources| resources.max_memory_bytes.is_some()) {
+            refuse_unless(rars_rs::write_plan::WriterOption::MaxMemory)?;
         }
         if volume_size == Some(0) {
             return Err(PyValueError::new_err("volume_size must be more than 0"));
@@ -3125,7 +3170,6 @@ impl RarBuilder {
                 .comment(comment)
                 .recovery_percent(recovery_percent)
                 .volume_size(volume_size),
-            format,
             rewrite: None,
             resources: resources.map_or_else(rars_rs::WriterResources::default, |resources| {
                 resources.core()
@@ -3149,14 +3193,17 @@ impl RarBuilder {
     /// Payload staging happens afresh during each write. staging_dir defaults
     /// to the output directory (current directory for to_bytes); max_staged_bytes
     /// defaults to the retained payloads' combined declared uncompressed size.
+    /// With preserve=True, the files of a non-solid archive keep their packed
+    /// data instead, read from the source as each write copies it, and are not
+    /// staged; an encrypted one only once the password is shown to open it.
     ///
     /// `options` reads the source as `RarFile` does, replacing a `RarFile` source's own,
     /// both here and while staging. `cancellation` covers what this call reads;
     /// a write's own `cancellation` covers staging.
     /// A volume set rewrites into one archive with `preserve=False`, its later
     /// volumes taken from `volumes` as in `extractall`, else found by name. They are
-    /// all read before this returns. Writing decodes every member up to the last one
-    /// kept, removed ones included, so those must still be readable.
+    /// all read before this returns. Writing decodes every staged member up to the
+    /// last one kept, removed ones included, so those must still be readable.
     #[pyo3(signature = (source, *, password = None, options = None, volumes = None, cancellation = None, preserve = true, staging_dir = None, max_staged_bytes = None))]
     #[allow(clippy::too_many_arguments)]
     fn from_archive(
@@ -3232,13 +3279,16 @@ impl RarBuilder {
         // Releases the GIL, which a file-object source takes from inside its lock.
         let (inner, payloads) = py
             .detach(|| {
-                archive
-                    .archive
-                    .rewrite_builder(&later_volumes, options, preserve)
+                if preserve && later_volumes.is_empty() {
+                    archive.archive.rewrite_builder_copying(options)
+                } else {
+                    archive
+                        .archive
+                        .rewrite_builder(&later_volumes, options, preserve)
+                }
             })
             .map_err(map_builder_error)?;
         Ok(Self {
-            format: inner.format(),
             inner,
             resources: rars_rs::WriterResources::default(),
             rewrite: Some(RewriteInput {
@@ -3477,34 +3527,24 @@ impl RarBuilder {
         progress: Option<&Bound<'_, PyAny>>,
         cancellation: Option<&CancellationToken>,
     ) -> PyResult<Vec<PathBuf>> {
-        let rar50 = matches!(
-            self.format,
-            rars_rs::ArchiveVersion::Rar50 | rars_rs::ArchiveVersion::Rar70
-        );
-        // Volumes stream to files beside the set, so none is held in memory
-        // and the budget only charges the coding, as for one archive.
-        let (sink, result) = self.detached(
+        let directory = output_directory(&first_path);
+        // Spools go beside the set, as a single archive's do.
+        let resources = self.resources.clone().with_temp_dir(directory);
+        let result = self.detached(
             py,
             progress,
             cancellation,
-            output_directory(&first_path),
+            directory,
             |builder, progress| {
-                // Spools go beside the set, as a single archive's do.
-                let resources = self
-                    .resources
-                    .clone()
-                    .with_temp_dir(output_directory(&first_path));
-                let mut sink = PythonVolumeSink::new(&first_path, rar50);
-                let result = builder.write_volumes_to(&mut sink, &resources, progress);
-                Ok((sink, result))
+                Ok(builder.write_volumes_to_path(&first_path, overwrite, &resources, progress))
             },
         )?;
-        py.detach(|| {
-            let mut sink = sink;
-            if let Err(error) = result {
-                return Err(sink.naming.take().unwrap_or_else(|| map_error(error)));
+        result.map_err(|error| {
+            if io_errno(&error) == Some(libc::EEXIST) {
+                map_error_with(error, "; pass overwrite=True to replace it")
+            } else {
+                map_error(error)
             }
-            sink.publish(overwrite, cancellation)
         })
     }
 
@@ -3596,28 +3636,6 @@ fn check_python_cancellation(cancellation: Option<&CancellationToken>) -> PyResu
         return Err(Cancelled::new_err(rars_rs::Error::Cancelled.to_string()));
     }
     Ok(())
-}
-
-/// Reads a whole file, polling for cancellation between chunks.
-fn read_path_to_end(path: &Path, cancellation: Option<&CancellationToken>) -> PyResult<Vec<u8>> {
-    use std::io::Read;
-    check_python_cancellation(cancellation)?;
-    let mut file = fs::File::open(path).map_err(map_io_error)?;
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; READ_CHUNK];
-    loop {
-        check_python_cancellation(cancellation)?;
-        let count = match file.read(&mut buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result.map_err(map_io_error)?,
-        };
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    check_python_cancellation(cancellation)?;
-    Ok(bytes)
 }
 
 #[pyclass(frozen, module = "rars")]
@@ -3769,6 +3787,7 @@ fn check_password(
         .map(|archive| -> PyResult<Py<RarFile>> {
             let mut file = RarFile::parse(py, password, options, |_| Ok(archive))?;
             file.path = path;
+            file.detect_opened_encoding(py, options)?;
             Py::new(py, file)
         })
         .transpose()?;
@@ -3807,7 +3826,7 @@ fn repair(
     check_python_cancellation(cancellation)?;
     py.detach(|| {
         let read_options = python_read_options(options, password.as_deref());
-        let (data, report) = repair_core(source, read_options, output.as_deref(), cancellation)?;
+        let (data, report) = repair_core(source, read_options, output.as_deref())?;
         Ok(RepairResult {
             data,
             report: report.into(),
@@ -3817,89 +3836,35 @@ fn repair(
 
 /// Opens the source as `RarFile` does, so a path or seekable file object is
 /// read on demand. With `output`, the repair goes straight to the file and
-/// `None` comes back, a source that will not parse included. Only that
-/// damaged-header fallback without `output` reads the source whole, as it
-/// returns the repaired archive whole. A parsing cancellation must not start
-/// the fallback.
+/// `None` comes back.
 fn repair_core(
     source: ArchiveInput,
     options: rars_rs::ArchiveReadOptions<'_>,
     output: Option<&Path>,
-    cancellation: Option<&CancellationToken>,
 ) -> PyResult<(Option<Vec<u8>>, rars_rs::RecoveryRepairReport)> {
-    let opened = match &source {
-        ArchiveInput::Bytes(bytes) => rars_rs::ArchiveReader::read_with_options(bytes, options),
-        ArchiveInput::Path(path) => rars_rs::ArchiveReader::read_path_with_options(path, options),
-        ArchiveInput::Reader(PyFileReader(file)) => {
-            let reader = PyFileReader(Python::attach(|py| file.clone_ref(py)));
-            rars_rs::ArchiveReader::read_reader_with_options(reader, options)
+    use rars_rs::ArchiveReader;
+    match (source, output) {
+        (ArchiveInput::Bytes(bytes), Some(output)) => {
+            ArchiveReader::repair_to_path_with_options(&bytes, output, options).map(|r| (None, r))
         }
-    };
-    let repaired = match opened {
-        Ok(archive) => {
-            return match output {
-                Some(path) => archive
-                    .repair_recovery_to_path_with_options(path, options)
-                    .map(|report| (None, report)),
-                None => archive
-                    .repair_recovery_with_options(options)
-                    .map(|repaired| (Some(repaired.data), repaired.report)),
-            }
-            .map_err(map_error);
+        (ArchiveInput::Path(path), Some(output)) => {
+            ArchiveReader::repair_path_to_path_with_options(path, output, options)
+                .map(|report| (None, report))
         }
-        Err(error) if error.kind() == rars_rs::ErrorKind::Cancelled => {
-            return Err(map_error(error))
+        (ArchiveInput::Reader(reader), Some(output)) => {
+            ArchiveReader::repair_reader_to_path_with_options(reader, output, options)
+                .map(|report| (None, report))
         }
-        Err(_) if output.is_some() => {
-            let output = output.expect("checked above");
-            let report = match source {
-                ArchiveInput::Bytes(bytes) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        io::Cursor::new(bytes),
-                        output,
-                        options,
-                    )
-                }
-                ArchiveInput::Path(path) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        fs::File::open(path).map_err(map_io_error)?,
-                        output,
-                        options,
-                    )
-                }
-                ArchiveInput::Reader(PyFileReader(file)) => {
-                    rars_rs::rar50::repair_inline_recovery_to_path_with_options(
-                        PyFileReader(file),
-                        output,
-                        options,
-                    )
-                }
-            };
-            return report.map(|report| (None, report)).map_err(map_error);
+        (ArchiveInput::Bytes(bytes), None) => ArchiveReader::repair_with_options(&bytes, options)
+            .map(|repaired| (Some(repaired.data), repaired.report)),
+        (ArchiveInput::Path(path), None) => ArchiveReader::repair_path_with_options(path, options)
+            .map(|repaired| (Some(repaired.data), repaired.report)),
+        (ArchiveInput::Reader(reader), None) => {
+            ArchiveReader::repair_reader_with_options(reader, options)
+                .map(|repaired| (Some(repaired.data), repaired.report))
         }
-        Err(_) => {
-            let bytes = match source {
-                ArchiveInput::Bytes(bytes) => bytes,
-                ArchiveInput::Path(path) => read_path_to_end(&path, cancellation)?,
-                ArchiveInput::Reader(PyFileReader(file)) => Python::attach(|py| {
-                    let file = file.bind(py);
-                    file.call_method1("seek", (0,))?;
-                    py_read_to_end(file, cancellation.map(|token| &token.inner))
-                })?,
-            };
-            rars_rs::rar50::repair_inline_recovery_bytes_with_options(&bytes, options)
-                .map_err(map_error)?
-        }
-    };
-    match output {
-        Some(path) => {
-            repaired
-                .write_to_path(path, cancellation.map(|token| &token.inner))
-                .map_err(map_error)?;
-            Ok((None, repaired.report))
-        }
-        None => Ok((Some(repaired.data), repaired.report)),
     }
+    .map_err(map_error)
 }
 
 #[pymodule]
@@ -3926,8 +3891,13 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let error = py.get_type::<Error>();
     // Set on the errors `on_member_error` is given; None elsewhere unless a subclass says.
     error.setattr("member", py.None())?;
+    // Set on what `extract` and `extractall` raise.
+    error.setattr("written", py.None())?;
     m.add("Error", error)?;
-    m.add("BadRarFile", py.get_type::<BadRarFile>())?;
+    let bad_rar_file = py.get_type::<BadRarFile>();
+    bad_rar_file.setattr("volume_index", py.None())?;
+    bad_rar_file.setattr("path", py.None())?;
+    m.add("BadRarFile", bad_rar_file)?;
     m.add("BadPassword", py.get_type::<BadPassword>())?;
     m.add("PasswordRequired", py.get_type::<PasswordRequired>())?;
     let missing_volume = py.get_type::<MissingVolume>();
@@ -3939,7 +3909,6 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("VolumeOrderError", volume_order)?;
     let checksum_error = py.get_type::<ChecksumError>();
     checksum_error.setattr("member", py.None())?;
-    checksum_error.setattr("volume_index", py.None())?;
     m.add("ChecksumError", checksum_error)?;
     let cut_short = py.get_type::<MemberCutShort>();
     cut_short.setattr("member", py.None())?;
@@ -3958,7 +3927,9 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("UnsafeArchivePath", py.get_type::<UnsafeArchivePath>())?;
     m.add("LimitExceeded", py.get_type::<LimitExceeded>())?;
     m.add("UnsafeLinkWarning", py.get_type::<UnsafeLinkWarning>())?;
-    m.add("Cancelled", py.get_type::<Cancelled>())?;
+    let cancelled = py.get_type::<Cancelled>();
+    cancelled.setattr("written", py.None())?;
+    m.add("Cancelled", cancelled)?;
     let enums = PyModule::from_code(py, ENUMS, c"rars/_enums.py", c"rars._enums")?;
     for name in [
         "ArchiveVersion",
@@ -3969,6 +3940,7 @@ fn rars(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "TruncatedBlock",
         "MissingPart",
         "HeaderDamageKind",
+        "Symlinks",
     ] {
         m.add(name, enums.getattr(name)?)?;
     }
@@ -4283,11 +4255,56 @@ struct OutputMode {
     overwrite: OverwritePolicy,
     in_place: bool,
     restore_times: bool,
+    restore_modes: bool,
+    symlinks: rars_rs::SymlinkPolicy,
     flatten: bool,
+    mark_of_the_web: rars_rs::MarkOfTheWeb,
 }
 
 /// `True`, `False` or `"rename"`, as `extract` and `extractall` accept it.
 struct Overwrite(OverwritePolicy);
+
+/// `"inside"`, `"all"` or `"skip"`, or a `Symlinks` member, as `extract` and `extractall` accept it.
+struct Symlinks(rars_rs::SymlinkPolicy);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for Symlinks {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        match value.extract::<&str>() {
+            Ok("inside") => Ok(Self(rars_rs::SymlinkPolicy::Inside)),
+            Ok("all") => Ok(Self(rars_rs::SymlinkPolicy::All)),
+            Ok("skip") => Ok(Self(rars_rs::SymlinkPolicy::Skip)),
+            Ok(other) => Err(PyValueError::new_err(format!(
+                "symlinks must be \"inside\", \"all\" or \"skip\", not {other:?}"
+            ))),
+            Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
+                "symlinks must be \"inside\", \"all\" or \"skip\"",
+            )),
+        }
+    }
+}
+
+/// `"off"`, `"zone"` or `"everything"`, as `extract` and `extractall` accept it.
+struct MarkOfTheWebArg(rars_rs::MarkOfTheWeb);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for MarkOfTheWebArg {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        match value.extract::<&str>() {
+            Ok("off") => Ok(Self(rars_rs::MarkOfTheWeb::Off)),
+            Ok("zone") => Ok(Self(rars_rs::MarkOfTheWeb::Zone)),
+            Ok("everything") => Ok(Self(rars_rs::MarkOfTheWeb::Everything)),
+            Ok(other) => Err(PyValueError::new_err(format!(
+                "mark_of_the_web must be \"off\", \"zone\" or \"everything\", not {other:?}"
+            ))),
+            Err(_) => Err(pyo3::exceptions::PyTypeError::new_err(
+                "mark_of_the_web must be \"off\", \"zone\" or \"everything\"",
+            )),
+        }
+    }
+}
 
 /// Unix seconds as an int or a float, as `time.time()` and `os.stat_result.st_mtime` give them.
 struct UnixSeconds(rars_rs::Timestamp);
@@ -4339,66 +4356,22 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Overwrite {
     }
 }
 
-/// Stages each file and publishes it once verified, so a hard link or FIFO at the destination is never written through, unless writing in place.
+/// The library's directory extraction, with each file's bytes counted for progress.
 struct ExtractOutputs<'a> {
-    out_dir: &'a Path,
-    family: rars_rs::ArchiveFamily,
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-    overwrite: OverwritePolicy,
-    in_place: bool,
-    flatten: bool,
-    flat_names: rars_rs::output_staging::FlatNames,
-    renames: rars_rs::output_staging::RenameCounters,
-    /// Destinations taken under `Rename`, so a repeated stored path fails as in the CLI.
-    rename_claims: HashSet<PathBuf>,
-    times: Option<rars_rs::output_times::OutputTimes>,
-    staging: Option<ExtractionStaging>,
-    staged: usize,
-    pending: Option<PendingOutput>,
-    published: Vec<PathBuf>,
-    /// Where each output went, by its stored path, for hard links and copies.
-    created: HashMap<PathBuf, PathBuf>,
-    skipped_links: Vec<SkippedLink>,
+    outputs: DirExtraction<'a>,
     progress: Option<Arc<ReadProgress>>,
-    /// Members `on_member_error` went past, whose pending output is dropped.
-    failed: Option<&'a Mutex<Vec<Vec<u8>>>>,
-    /// The output directory walked by descriptor, where the platform allows,
-    /// once it exists. Each directory is opened once without following a
-    /// symlink, and files are created and published relative to it.
-    out_tree: Option<OutputTree>,
-    /// Where files stage by descriptor in the staging storage, and its path.
-    staged_files: Option<(FileDir, PathBuf)>,
+    /// `keep_broken=True`; without it, a salvaged read still drops what a failed member delivered.
+    keep_broken: bool,
 }
 
-/// Where staged files go in a staging storage walked by descriptor. Links
-/// stage beside it under their numbers.
-const STAGED_FILES: &str = "files";
+/// What an extraction wrote, and the links it left out.
+type Extracted = rars_rs::ExtractedDir;
 
-struct PendingOutput {
-    /// None when the member is written in place.
-    staged: Option<PathBuf>,
-    /// Staged by descriptor: the directory it is in and its name there.
-    staged_at: Option<(FileDir, std::ffi::OsString)>,
-    /// Written in place by descriptor: the file, once the library is done writing it.
-    held: Option<Arc<OnceLock<fs::File>>>,
-    stored: PathBuf,
-    destination: PathBuf,
-    meta: rars_rs::ExtractedEntryMeta,
-    /// A legacy symlink's target, buffered until verified.
-    link_target: Option<Arc<Mutex<Vec<u8>>>>,
+trait WarnSkippedLinks {
+    fn warn(self, py: Python<'_>) -> PyResult<Vec<PathBuf>>;
 }
 
-struct SkippedLink {
-    name: Vec<u8>,
-    target: Vec<u8>,
-}
-
-struct Extracted {
-    paths: Vec<PathBuf>,
-    skipped_links: Vec<SkippedLink>,
-}
-
-impl Extracted {
+impl WarnSkippedLinks for Extracted {
     /// Raises nothing unless the warnings filter turns a skipped link into an error.
     fn warn(self, py: Python<'_>) -> PyResult<Vec<PathBuf>> {
         for link in &self.skipped_links {
@@ -4434,438 +4407,61 @@ impl Write for SharedBuffer {
 impl<'a> ExtractOutputs<'a> {
     fn new(
         out_dir: &'a Path,
-        family: rars_rs::ArchiveFamily,
+        source: &rars_rs::Archive,
         options: rars_rs::ArchiveReadOptions<'_>,
         mode: OutputMode,
         progress: Option<Arc<ReadProgress>>,
-        failed: Option<&'a Mutex<Vec<Vec<u8>>>>,
+        keep_broken: bool,
     ) -> Self {
-        Self {
-            out_dir,
-            family,
-            encoding: options.legacy_name_encoding,
+        let dir_mode = DirMode {
             overwrite: mode.overwrite,
             in_place: mode.in_place,
+            restore_times: mode.restore_times,
+            restore_modes: mode.restore_modes,
+            symlinks: mode.symlinks,
             flatten: mode.flatten,
-            flat_names: Default::default(),
-            renames: Default::default(),
-            rename_claims: HashSet::new(),
-            times: mode
-                .restore_times
-                .then(rars_rs::output_times::OutputTimes::new),
-            staging: None,
-            staged: 0,
-            pending: None,
-            published: Vec::new(),
-            created: HashMap::new(),
-            skipped_links: Vec::new(),
+            exists_hint: "; pass overwrite=True to replace it or overwrite=\"rename\" to keep both",
+        };
+        let mut outputs = DirExtraction::new(
+            out_dir,
+            source.family(),
+            options.legacy_name_encoding,
+            dir_mode,
+        );
+        outputs.mark_of_the_web(source, mode.mark_of_the_web);
+        Self {
+            outputs,
             progress,
-            failed,
-            out_tree: None,
-            staged_files: None,
+            keep_broken,
         }
     }
 
-    /// The output directory walked by descriptor, opened once it exists, or
-    /// made first if `create`. `None` where the platform has no such walk.
-    fn tree(&mut self, create: bool) -> rars_rs::Result<Option<&mut OutputTree>> {
-        if self.out_tree.is_none() && rars_rs::output_tree::AVAILABLE {
-            if create {
-                fs::create_dir_all(self.out_dir)?;
-            }
-            self.out_tree = OutputTree::open(self.out_dir)?;
-        }
-        Ok(self.out_tree.as_mut())
+    fn finish(self, result: rars_rs::Result<()>) -> Result<Extracted, Stopped> {
+        self.outputs.finish(result)
     }
+}
 
-    /// Drops the walks' open directories, after a change made by path.
-    fn forget_walks(&mut self) {
-        if let Some(tree) = &mut self.out_tree {
-            tree.forget();
-        }
-    }
-
-    /// Stored path for link lookups, and destination, which flattening
-    /// reduces to the base name. Refuses a symlink on the way to it or at it.
-    /// With the output directory walked by descriptor, also what is there now.
-    fn destination(
+impl Outputs for ExtractOutputs<'_> {
+    fn open(
         &mut self,
         meta: &rars_rs::ExtractedEntryMeta,
-    ) -> rars_rs::Result<(PathBuf, PathBuf, Option<TreeEntry>)> {
-        let refuse = |error| refused_output(error, &meta.name);
-        let (stored, relative) =
-            output_names(meta, self.family, self.encoding, self.flatten).map_err(refuse)?;
-        let path = self.out_dir.join(&relative);
-        if let Some(tree) = self.tree(false).map_err(refuse)? {
-            return match tree.lstat(&relative).map_err(refuse)? {
-                TreeEntry::Symlink => Err(refuse(rars_rs::Error::UnsafePath(
-                    "unsafe archive path crosses symlink",
-                ))),
-                entry => Ok((stored, path, Some(entry))),
-            };
-        }
-        rars_rs::filename::checked_output_path(self.out_dir, &relative).map_err(refuse)?;
-        if let Some(staging) = &self.staging {
-            staging.reject_alias(&path).map_err(refuse)?;
-        }
-        Ok((stored, path, None))
-    }
-
-    /// The time to give a published file, if any.
-    fn modified_time(&self, meta: &rars_rs::ExtractedEntryMeta) -> Option<std::time::SystemTime> {
-        self.times.as_ref()?;
-        meta.modified
-            .and_then(|time| std::time::SystemTime::try_from(time).ok())
-    }
-
-    fn claim(
-        &mut self,
-        destination: &Path,
-        meta: &rars_rs::ExtractedEntryMeta,
-    ) -> rars_rs::Result<()> {
-        if self.flatten {
-            let relative = destination
-                .strip_prefix(self.out_dir)
-                .expect("checked output path is under the output directory");
-            return self
-                .flat_names
-                .claim(relative, &meta.name, self.overwrite)
-                .map_err(|error| refused_output(error, &meta.name));
-        }
-        if self.overwrite == OverwritePolicy::Rename
-            && !meta.is_directory
-            && !self.rename_claims.insert(destination.to_path_buf())
-        {
-            return Err(rars_rs::Error::InvalidHeader(
-                "multiple archive entries map to the same output path",
-            ));
-        }
-        if self.encoding.is_some() && self.published.iter().any(|path| path == destination) {
-            return Err(rars_rs::Error::InvalidArgument(
-                "multiple entries map to the same decoded output path",
-            ));
-        }
-        Ok(())
-    }
-
-    fn open(&mut self, meta: &rars_rs::ExtractedEntryMeta) -> rars_rs::Result<Box<dyn Write>> {
-        let writer = self.open_file(meta)?;
+    ) -> rars_rs::Result<Box<dyn Write + Send>> {
+        let writer = self.outputs.open(meta)?;
         Ok(match &self.progress {
-            Some(progress) if !meta.is_directory => progress.counted(&meta.name, writer),
+            Some(progress) if !meta.is_directory => Box::new(progress.counted(&meta.name, writer)),
             _ => writer,
         })
     }
 
-    /// The library has verified the previous member by the time it asks for another output.
-    fn open_file(&mut self, meta: &rars_rs::ExtractedEntryMeta) -> rars_rs::Result<Box<dyn Write>> {
-        self.publish_pending()?;
-        if self.flatten && meta.is_directory {
-            return Ok(Box::new(io::sink()));
+    fn settle(&mut self, outcome: Settled) -> rars_rs::Result<()> {
+        if let Some(progress) = &self.progress {
+            progress.advance(0);
         }
-        let (stored, destination, existing) = self.destination(meta)?;
-        self.claim(&destination, meta)?;
-        if meta.is_directory {
-            self.create_directory(&destination, existing.as_ref(), &meta.name)?;
-            self.record_published(stored, destination, meta, true);
-            return Ok(Box::new(io::sink()));
-        }
-        let exists = match &existing {
-            Some(entry) => *entry != TreeEntry::Missing,
-            None => fs::symlink_metadata(&destination).is_ok(),
+        let outcome = match outcome {
+            Settled::KeptBroken if !self.keep_broken => Settled::Failed,
+            outcome => outcome,
         };
-        if self.overwrite == OverwritePolicy::Never && exists {
-            return Err(already_exists(&destination).into());
-        }
-        if self.in_place {
-            return self.open_in_place(stored, destination, meta);
-        }
-        self.open_staged(stored, destination, meta)
-    }
-
-    /// Makes a directory member, and any missing parents.
-    fn create_directory(
-        &mut self,
-        destination: &Path,
-        existing: Option<&TreeEntry>,
-        name: &[u8],
-    ) -> rars_rs::Result<()> {
-        let relative = destination
-            .strip_prefix(self.out_dir)
-            .expect("checked output path is under the output directory");
-        if matches!(existing, Some(TreeEntry::Other(_))) {
-            // What `create_dir_all` says of a file in the way.
-            return Err(io::Error::from_raw_os_error(libc::EEXIST).into());
-        }
-        match self.tree(true)? {
-            Some(tree) => {
-                tree.create_dirs(relative)
-                    .map_err(|error| like_create_dir_all(refused_walk(error, name), destination))?;
-            }
-            None => fs::create_dir_all(destination)?,
-        }
-        Ok(())
-    }
-
-    /// Opens a member at its destination by the overwrite policy, never
-    /// following a symlink and never writing through a hard link or
-    /// anything but a regular file.
-    fn open_in_place(
-        &mut self,
-        stored: PathBuf,
-        destination: PathBuf,
-        meta: &rars_rs::ExtractedEntryMeta,
-    ) -> rars_rs::Result<Box<dyn Write>> {
-        let parent = destination
-            .parent()
-            .expect("checked output path has a file name")
-            .to_path_buf();
-        self.tree(true)?;
-        let (destination, writer, held): (_, Box<dyn Write>, _) = match &mut self.out_tree {
-            Some(tree) => {
-                let relative = destination
-                    .strip_prefix(self.out_dir)
-                    .expect("checked output path is under the output directory");
-                let (dir, _) = tree.parent_dir(relative).map_err(|error| {
-                    like_create_dir_all(refused_walk(error, &meta.name), &parent)
-                })?;
-                let name = relative.file_name().expect("output path has a name");
-                let (destination, file) = match self.overwrite {
-                    OverwritePolicy::Never => {
-                        let file = dir.create_file(name, 0o666)?;
-                        (destination, file)
-                    }
-                    OverwritePolicy::Rename => {
-                        dir.create_numbered(&destination, 0o666, &mut self.renames)?
-                    }
-                    OverwritePolicy::Always => {
-                        let opened = dir.open_in_place(name, 0o666)?;
-                        if opened.len > 0 {
-                            opened.file.set_len(0)?;
-                        }
-                        (destination, opened.file)
-                    }
-                };
-                let (writer, held) = HeldFile::new(file);
-                (destination, Box::new(writer), Some(held))
-            }
-            None => {
-                fs::create_dir_all(&parent)?;
-                // Creating the parents may have raced a symlink into place.
-                let (_, destination, _) = self.destination(meta)?;
-                let (destination, file) = rars_rs::output_staging::open_in_place(
-                    &destination,
-                    self.overwrite,
-                    &mut self.renames,
-                )?;
-                (destination, Box::new(file), None)
-            }
-        };
-        self.pending = Some(PendingOutput {
-            staged: None,
-            staged_at: None,
-            held,
-            stored,
-            destination,
-            meta: meta.clone(),
-            link_target: None,
-        });
-        Ok(writer)
-    }
-
-    /// The staging storage, made on first use. Where the output directory is
-    /// walked by descriptor, so is the storage, and the walks refuse it.
-    fn staging(&mut self) -> rars_rs::Result<&ExtractionStaging> {
-        if self.staging.is_none() {
-            let staging = ExtractionStaging::new(self.out_dir)?;
-            if let Some(tree) = self.tree(false)? {
-                if let Some(mut storage) = OutputTree::open(&staging.root)? {
-                    tree.forbid(storage.identity());
-                    let files = storage.file_dir(Path::new(STAGED_FILES))?;
-                    self.staged_files = Some((files, staging.root.join(STAGED_FILES)));
-                }
-            }
-            self.staging = Some(staging);
-        }
-        Ok(self.staging.as_ref().expect("made above"))
-    }
-
-    /// Stages a member's file, to publish once it verifies.
-    fn open_staged(
-        &mut self,
-        stored: PathBuf,
-        destination: PathBuf,
-        meta: &rars_rs::ExtractedEntryMeta,
-    ) -> rars_rs::Result<Box<dyn Write>> {
-        self.staging()?;
-        let staging = self.staging.as_ref().expect("made above");
-        if self.staged_files.is_none() {
-            staging
-                .reject_alias(&destination)
-                .map_err(|error| refused_output(error, &meta.name))?;
-        } else if destination.starts_with(&staging.root) {
-            // Walked before the storage was there to refuse.
-            return Err(refused_output(
-                rars_rs::Error::InvalidHeader("archive path conflicts with extraction storage"),
-                &meta.name,
-            ));
-        }
-        let index = self.staged.to_string();
-        let (staged, staged_at, file) = match &self.staged_files {
-            Some((dir, root)) => {
-                let name = std::ffi::OsString::from(index);
-                let file = dir.create_file(&name, 0o666)?;
-                (root.join(&name), Some((dir.clone(), name)), file)
-            }
-            None => {
-                let staged = staging.root.join(index);
-                let file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&staged)?;
-                (staged, None, file)
-            }
-        };
-        self.staged += 1;
-        self.pending = Some(PendingOutput {
-            staged: Some(staged),
-            staged_at,
-            held: None,
-            stored,
-            destination,
-            meta: meta.clone(),
-            link_target: None,
-        });
-        Ok(Box::new(file))
-    }
-
-    fn publish_pending(&mut self) -> rars_rs::Result<()> {
-        let Some(pending) = self.pending.take() else {
-            return Ok(());
-        };
-        // The library reports a failed member before it asks for the next output.
-        let failed = self.failed.is_some_and(|failed| {
-            let mut failed = lock(failed);
-            let gone_past = failed.contains(&pending.meta.name);
-            failed.clear();
-            gone_past
-        });
-        if failed {
-            if let Some(staged) = &pending.staged {
-                let _ = fs::remove_file(staged);
-            }
-            return Ok(());
-        }
-        if let Some(target) = pending.link_target {
-            let target = std::mem::take(&mut *target.lock().expect("link target lock poisoned"));
-            rars_rs::output_links::check_legacy_symlink_target(
-                &pending.meta.name,
-                target.len() as u64,
-                Some(&target),
-            )?;
-            return self.link(
-                &pending.meta,
-                ExtractedLink::Symlink {
-                    target: &target,
-                    directory: false,
-                },
-            );
-        }
-        let Some(staged) = &pending.staged else {
-            // Written in place: by descriptor, its time goes on through its own.
-            let later = match (&pending.held, self.modified_time(&pending.meta)) {
-                (Some(held), Some(modified)) => !held
-                    .get()
-                    .is_some_and(|file| file.set_modified(modified).is_ok()),
-                _ => true,
-            };
-            self.record_published(pending.stored, pending.destination, &pending.meta, later);
-            return Ok(());
-        };
-        if let Some((dir, name)) = &pending.staged_at {
-            if let Some(published) = self.publish_by_descriptor(&pending, dir, name)? {
-                self.record_published(pending.stored, published.0, &pending.meta, published.1);
-                return Ok(());
-            }
-            // The filesystem can't rename it into place: publish it by path.
-            self.forget_walks();
-        }
-        fs::create_dir_all(
-            pending
-                .destination
-                .parent()
-                .expect("checked output path has a file name"),
-        )?;
-        // Creating the parents may have raced a symlink into place.
-        let (_, destination, _) = self.destination(&pending.meta)?;
-        let destination = publish_verified_output(
-            staged,
-            &destination,
-            self.overwrite,
-            None,
-            &mut self.renames,
-        )?;
-        self.record_published(pending.stored, destination, &pending.meta, true);
-        Ok(())
-    }
-
-    /// Publishes a file staged by descriptor, renaming it from the storage
-    /// into the output directory's walked descriptors after giving it its
-    /// time. Returns where it landed and whether its time still needs
-    /// setting, or `None` when the filesystem can't rename it into place.
-    fn publish_by_descriptor(
-        &mut self,
-        pending: &PendingOutput,
-        dir: &FileDir,
-        name: &std::ffi::OsStr,
-    ) -> rars_rs::Result<Option<(PathBuf, bool)>> {
-        let later = match self.modified_time(&pending.meta) {
-            Some(modified) => dir.set_metadata(name, Some(modified), None).is_err(),
-            None => true,
-        };
-        let relative = pending
-            .destination
-            .strip_prefix(self.out_dir)
-            .expect("checked output path is under the output directory");
-        let parent = pending
-            .destination
-            .parent()
-            .expect("checked output path has a file name");
-        let tree = self
-            .out_tree
-            .as_mut()
-            .expect("files stage by descriptor only beside an output tree");
-        let published = dir
-            .publish(
-                name,
-                tree,
-                relative,
-                &pending.destination,
-                self.overwrite,
-                &mut self.renames,
-            )
-            .map_err(|error| {
-                like_create_dir_all(refused_walk(error, &pending.meta.name), parent)
-            })?;
-        Ok(published.map(|published| (published, later)))
-    }
-
-    /// Buffers a legacy symlink's target; the link is made once the target is verified.
-    fn open_legacy_link(
-        &mut self,
-        meta: &rars_rs::ExtractedEntryMeta,
-    ) -> rars_rs::Result<Box<dyn Write>> {
-        self.publish_pending()?;
-        let target = Arc::new(Mutex::new(Vec::new()));
-        self.pending = Some(PendingOutput {
-            staged: None,
-            staged_at: None,
-            held: None,
-            stored: PathBuf::new(),
-            destination: PathBuf::new(),
-            meta: meta.clone(),
-            link_target: Some(Arc::clone(&target)),
-        });
-        Ok(Box::new(SharedBuffer(target)))
+        self.outputs.settle(outcome)
     }
 
     fn link(
@@ -4873,145 +4469,19 @@ impl<'a> ExtractOutputs<'a> {
         meta: &rars_rs::ExtractedEntryMeta,
         link: ExtractedLink<'_>,
     ) -> rars_rs::Result<()> {
-        self.publish_pending()?;
-        let (stored, destination, existing) = self.destination(meta)?;
-        let relative = destination
-            .strip_prefix(self.out_dir)
-            .expect("checked output path is under the output directory")
-            .to_path_buf();
-        let Some(target) = rars_rs::output_links::link_target(
-            self.out_dir,
-            &relative,
-            meta,
-            link,
-            self.family,
-            self.flatten,
-        )?
-        else {
-            self.skipped_links.push(SkippedLink {
-                name: meta.name.clone(),
-                target: link.target().to_vec(),
-            });
-            return Ok(());
-        };
-        self.claim(&destination, meta)?;
-        if self.in_place {
-            let created = create_link_output(
-                self.out_dir,
-                &relative,
-                &target,
-                link,
-                self.overwrite,
-                &self.created,
-                &mut self.renames,
-            );
-            // Made by path, which can remove a directory the walks hold.
-            self.forget_walks();
-            let (path, file) = created?;
-            self.record_published(stored, path, meta, file);
-            return Ok(());
-        }
-        let exists = match &existing {
-            Some(entry) => *entry != TreeEntry::Missing,
-            None => fs::symlink_metadata(&destination).is_ok(),
-        };
-        if self.overwrite == OverwritePolicy::Never && exists {
-            return Err(already_exists(&destination).into());
-        }
-        let root = self.staging()?.root.clone();
-        let (staged, file) = create_link_output(
-            &root,
-            Path::new(&self.staged.to_string()),
-            &target,
-            link,
-            OverwritePolicy::Never,
-            &self.created,
-            &mut self.renames,
-        )?;
-        self.staged += 1;
-        let source = match link {
-            ExtractedLink::HardLink { .. } => {
-                Some(link_source_path(&target, &self.created)?.to_path_buf())
-            }
-            _ => None,
-        };
-        fs::create_dir_all(
-            destination
-                .parent()
-                .expect("checked output path has a file name"),
-        )?;
-        // Made by path: walk afresh.
-        self.forget_walks();
-        // Creating the parents may have raced a symlink into place.
-        let (_, destination, _) = self.destination(meta)?;
-        if self.overwrite == OverwritePolicy::Always
-            && fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_dir())
-        {
-            fs::remove_dir(&destination)?;
-        }
-        let published = publish_verified_output(
-            &staged,
-            &destination,
-            self.overwrite,
-            source.as_deref(),
-            &mut self.renames,
-        );
-        // Replacing a directory removes it, wherever the walks hold it.
-        self.forget_walks();
-        self.record_published(stored, published?, meta, file);
-        Ok(())
+        self.outputs.link(meta, link)
     }
 
-    /// Symlinks keep their own times: setting them would follow the link.
-    fn record_published(
-        &mut self,
-        stored: PathBuf,
-        path: PathBuf,
-        meta: &rars_rs::ExtractedEntryMeta,
-        restore_times: bool,
-    ) {
-        if let (Some(times), true) = (&mut self.times, restore_times) {
-            times.opened(path.clone(), meta);
-            times.finish();
-        }
-        self.created.insert(stored, path.clone());
-        self.published.push(path);
+    fn can_open_ahead(&self) -> bool {
+        self.outputs.can_open_ahead()
     }
 
-    /// A member still in flight when extraction failed never reaches its destination.
-    fn finish(mut self, result: rars_rs::Result<()>) -> rars_rs::Result<Extracted> {
-        let published = match result {
-            Ok(()) => self.publish_pending(),
-            Err(error) => {
-                let verified = matches!(
-                    (failed_entry_name(&error), &self.pending),
-                    (Some(failed), Some(pending)) if failed != pending.meta.name.as_slice()
-                );
-                if verified {
-                    // The extraction's own error wins over a failure to publish.
-                    let _ = self.publish_pending();
-                }
-                Err(error)
-            }
-        };
-        let restored = match &self.times {
-            Some(times) => times.restore(),
-            None => Ok(()),
-        };
-        published?;
-        restored?;
-        let mut paths = std::mem::take(&mut self.published);
-        if self.flatten && self.overwrite == OverwritePolicy::Always {
-            // A member that replaced an earlier one is listed once, where it last landed.
-            let mut seen = HashSet::new();
-            paths.reverse();
-            paths.retain(|path| seen.insert(path.clone()));
-            paths.reverse();
-        }
-        Ok(Extracted {
-            paths,
-            skipped_links: std::mem::take(&mut self.skipped_links),
-        })
+    fn written_elsewhere(&mut self, elsewhere: bool) {
+        self.outputs.written_elsewhere(elsewhere);
+    }
+
+    fn opens_in_parallel(&mut self, parallel: bool) {
+        self.outputs.opens_in_parallel(parallel);
     }
 }
 
@@ -5022,188 +4492,34 @@ fn extract_archive<S: Selection>(
     options: rars_rs::ArchiveReadOptions<'_>,
     mode: OutputMode,
     progress: Option<Arc<ReadProgress>>,
-    failed: Option<&Mutex<Vec<Vec<u8>>>>,
-) -> rars_rs::Result<Extracted> {
+    keep_broken: bool,
+) -> Result<Extracted, Stopped> {
     if options
         .cancellation
         .is_some_and(rars_rs::ReadCancellation::is_cancelled)
     {
-        return Err(rars_rs::Error::Cancelled);
+        return Err(Stopped {
+            error: rars_rs::Error::Cancelled,
+            written: Vec::new(),
+        });
     }
-    let outputs = std::cell::RefCell::new(ExtractOutputs::new(
+    let outputs = Mutex::new(ExtractOutputs::new(
         out_dir,
-        archive.family(),
+        archive,
         options,
         mode,
         progress,
-        failed,
+        keep_broken,
     ));
-    let result = extract_selected(archive, selected, options, &outputs);
-    outputs.into_inner().finish(result)
-}
-
-fn extract_selected<S: Selection>(
-    archive: &rars_rs::Archive,
-    selected: Option<&S>,
-    options: rars_rs::ArchiveReadOptions<'_>,
-    outputs: &std::cell::RefCell<ExtractOutputs<'_>>,
-) -> rars_rs::Result<()> {
-    let Some(selected) = selected else {
-        // RAR 5 decodes members in parallel only where there are no links to create.
-        if archive.family() == rars_rs::ArchiveFamily::Rar50Plus
-            && !archive.member_refs().any(|member| member.is_redirection())
-        {
-            return archive.extract_to_parallel_buffered_with_options(options, |meta| {
-                outputs.borrow_mut().open(meta)
-            });
-        }
-        return archive.extract_with_links(
-            options,
-            |meta| outputs.borrow_mut().open(meta),
-            |meta, link| outputs.borrow_mut().link(meta, link),
-        );
+    let select = |index: usize, member: &rars_rs::ArchiveMember| {
+        selected.is_some_and(|selected| selected.contains_member(index, &member.meta.name))
     };
-    let last = archive
-        .member_refs()
-        .enumerate()
-        .filter(|(index, member)| selected.contains_member(*index, member.name_bytes()))
-        .map(|(index, _)| index)
-        .last();
-    let Some(last) = last else {
-        return Ok(());
-    };
-    let solid = archive.is_solid();
-    let mut index = 0;
-    archive.extract_with_control(options, |member| {
-        // The previous payload has passed decoding and integrity checks.
-        outputs.borrow_mut().publish_pending()?;
-        let current = index;
-        index += 1;
-        if current > last {
-            return Ok(rars_rs::ExtractionDecision::Stop);
-        }
-        let meta = &member.meta;
-        let chosen = selected.contains_member(current, &meta.name);
-        if meta.is_redirection {
-            if chosen {
-                if let rars_rs::ArchiveMemberDetail::Rar50Plus {
-                    redirection: Some(redirection),
-                    ..
-                } = &member.detail
-                {
-                    let link = rars_rs::output_links::rar50_link(redirection)?;
-                    outputs.borrow_mut().link(&extracted_meta(member), link)?;
-                }
-            }
-            return Ok(rars_rs::ExtractionDecision::Skip);
-        }
-        if !chosen {
-            return Ok(if solid && !meta.is_directory {
-                rars_rs::ExtractionDecision::Extract(Box::new(io::sink()))
-            } else {
-                rars_rs::ExtractionDecision::Skip
-            });
-        }
-        if rars_rs::output_links::is_legacy_symlink_member(meta) {
-            rars_rs::output_links::check_legacy_symlink_target(
-                &meta.name,
-                meta.unpacked_size,
-                None,
-            )?;
-            return Ok(rars_rs::ExtractionDecision::Extract(
-                outputs
-                    .borrow_mut()
-                    .open_legacy_link(&extracted_meta(member))?,
-            ));
-        }
-        Ok(rars_rs::ExtractionDecision::Extract(
-            outputs.borrow_mut().open(&extracted_meta(member))?,
-        ))
-    })?;
-    Ok(())
-}
-
-/// Stops once the last selected member is verified, so a generator isn't asked for volumes nobody needs.
-fn extract_arriving_selected(
-    first: &rars_rs::Archive,
-    volumes: &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
-    options: rars_rs::ArchiveReadOptions<'_>,
-    selected: &HashSet<usize>,
-    SelectionEnd {
-        name: last_name,
-        last_volume,
-    }: SelectionEnd,
-    mut open: impl FnMut(usize, &rars_rs::ExtractedEntryMeta) -> rars_rs::Result<Box<dyn Write>>,
-    mut link: impl FnMut(&rars_rs::ExtractedEntryMeta, ExtractedLink<'_>) -> rars_rs::Result<()>,
-) -> rars_rs::Result<()> {
-    let last = selected.iter().copied().max().unwrap_or_default();
-    let finished = AtomicBool::new(false);
-    let mut last_volume_seen = false;
-    let mut pulled = 0;
-    let volumes = std::iter::from_fn(|| {
-        // Asking past the volume where the last selected member ends means it has been verified.
-        if last_volume_seen {
-            finished.store(true, Ordering::Relaxed);
-            return None;
-        }
-        let volume = volumes.next()?;
-        pulled += 1;
-        // Without a listing, a first-volume member ends where a volume's first member stops continuing.
-        last_volume_seen = match last_volume {
-            Some(last_volume) => pulled >= last_volume,
-            None => volume.as_ref().is_ok_and(|volume| {
-                volume
-                    .members()
-                    .next()
-                    .is_some_and(|member| !member.meta.is_split_after)
-            }),
-        };
-        Some(volume)
-    });
-    // The extractor calls `open` or `link` once per member, in archive order.
-    let next = std::cell::Cell::new(0);
-    let advance = || {
-        let index = next.get();
-        next.set(index + 1);
-        if index > last {
-            // The extractor asks for a later member only once the earlier ones are verified.
-            finished.store(true, Ordering::Relaxed);
-            return Err(rars_rs::Error::InvalidArgument("selection is complete"));
-        }
-        Ok(index)
-    };
-    let result = rars_rs::output_links::extract_arriving_with_links(
-        first,
-        volumes,
-        options,
-        |meta| {
-            let index = advance()?;
-            if selected.contains(&index) {
-                open(index, meta)
-            } else {
-                Ok(Box::new(io::sink()))
-            }
-        },
-        |meta, target| {
-            if selected.contains(&advance()?) {
-                link(meta, target)
-            } else {
-                Ok(())
-            }
-        },
-    );
-    match result {
-        _ if finished.load(Ordering::Relaxed) => Ok(()),
-        // A later member's admission checks run before it is opened, once the last selected one is verified.
-        Err(error)
-            if next.get() > last
-                && failed_entry_name(&error)
-                    .is_some_and(|name| Some(name) != last_name.as_deref()) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
+    let select = selected.map(|_| &select as &rars_rs::output_links::Select<'_>);
+    let result = rars_rs::extract_engine::extract_archive(archive, options, select, &outputs);
+    outputs
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(result)
 }
 
 /// Listing walks `volumes` once more before the read, which an iterator or stream can't survive.
@@ -5224,65 +4540,43 @@ fn watched<'a>(
     }
 }
 
+/// An extraction's exception, and the paths it left on disk.
+struct PyStopped {
+    error: PyErr,
+    written: Vec<PathBuf>,
+}
+
+impl From<Stopped> for PyStopped {
+    fn from(stopped: Stopped) -> Self {
+        Self {
+            error: map_error(stopped.error),
+            written: stopped.written,
+        }
+    }
+}
+
+/// What an extraction left on disk, whether or not it failed: an error after it still needs it.
+fn left_on_disk(extracted: Result<Extracted, PyStopped>) -> (PyResult<Extracted>, Vec<PathBuf>) {
+    match extracted {
+        Ok(extracted) => {
+            let written = extracted.paths.clone();
+            (Ok(extracted), written)
+        }
+        Err(stopped) => (Err(stopped.error), stopped.written),
+    }
+}
+
+/// Any exception can carry it, a callback's own included; one that refuses an attribute goes without.
+fn with_written(py: Python<'_>, error: PyErr, written: Vec<PathBuf>) -> PyErr {
+    let _ = error.value(py).setattr("written", written);
+    error
+}
+
 fn finished<T>(progress: &Option<Arc<ReadProgress>>, result: PyResult<T>) -> PyResult<T> {
     match progress {
         Some(progress) => progress.finish(result),
         None => result,
     }
-}
-
-/// `read_members_at_with_options` keeps its buffers to itself, so a counted read chooses members the same way here.
-fn read_counted(
-    archive: &rars_rs::Archive,
-    selected: &HashSet<usize>,
-    indices: &[usize],
-    options: rars_rs::ArchiveReadOptions<'_>,
-    progress: &Arc<ReadProgress>,
-) -> rars_rs::Result<Vec<Option<Vec<u8>>>> {
-    let mut buffers = HashMap::new();
-    let last = archive
-        .member_refs()
-        .enumerate()
-        .filter(|(index, member)| {
-            selected.contains(index) && !member.is_directory() && !member.is_redirection()
-        })
-        .map(|(index, _)| index)
-        .last();
-    if let Some(last) = last {
-        let solid = archive.is_solid();
-        let mut current = 0;
-        archive.extract_with_control(options, |member| {
-            let index = current;
-            current += 1;
-            let meta = &member.meta;
-            if index > last {
-                return Ok(rars_rs::ExtractionDecision::Stop);
-            }
-            if meta.is_directory || meta.is_redirection {
-                return Ok(rars_rs::ExtractionDecision::Skip);
-            }
-            if selected.contains(&index) {
-                let buffer = Arc::new(Mutex::new(Vec::new()));
-                buffers.insert(index, Arc::clone(&buffer));
-                return Ok(rars_rs::ExtractionDecision::Extract(
-                    progress.counted(&meta.name, Box::new(SharedBuffer(buffer))),
-                ));
-            }
-            Ok(if solid {
-                rars_rs::ExtractionDecision::Extract(Box::new(io::sink()))
-            } else {
-                rars_rs::ExtractionDecision::Skip
-            })
-        })?;
-    }
-    Ok(indices
-        .iter()
-        .map(|index| {
-            buffers
-                .get(index)
-                .map(|buffer| buffer.lock().expect("read buffer lock poisoned").clone())
-        })
-        .collect())
 }
 
 /// Testing a lone archive hands over no decoded bytes, so its progress moves a member at a time.
@@ -5291,10 +4585,10 @@ fn test_counted(
     options: rars_rs::ArchiveReadOptions<'_>,
     progress: &ReadProgress,
 ) -> rars_rs::Result<()> {
-    // The callback names regular entries and directories in archive order, skipping redirections.
+    // The callback names directories and every member with a payload in archive order.
     let mut sizes = archive
         .members()
-        .filter(|member| !member.meta.is_redirection)
+        .filter(|member| member.meta.is_directory || member.meta.has_payload())
         .map(|member| (!member.meta.is_directory).then_some(member.meta.unpacked_size));
     let mut previous = 0;
     archive.test_with_options_and_callback(options, |meta| {
@@ -5308,39 +4602,59 @@ fn test_counted(
     })
 }
 
-fn extracted_meta(member: &rars_rs::ArchiveMember) -> rars_rs::ExtractedEntryMeta {
-    let meta = &member.meta;
-    let mut extracted = rars_rs::ExtractedEntryMeta::new(
-        meta.name.clone(),
-        meta.modification_time(),
-        meta.file_attr,
-        meta.is_directory,
-    )
-    .with_attr_source(meta.attr_source());
-    extracted.name_is_unicode = member.name_is_unicode();
-    extracted
+/// A set's error, and the file the volume it names was read from, where there was one.
+struct SetError {
+    error: rars_rs::Error,
+    path: Option<PathBuf>,
 }
 
-/// Runs `run` without the GIL over the volumes `next` gives; an exception `next` raises wins over `run`'s error.
+impl SetError {
+    /// `map`'s exception, which as a `BadRarFile` also carries the volume's `path`.
+    fn raise(self, py: Python<'_>, map: impl FnOnce(rars_rs::Error) -> PyErr) -> PyErr {
+        let error = map(self.error);
+        match self.path {
+            Some(path) if error.is_instance_of::<BadRarFile>(py) => {
+                with_attribute(py, error, "path", path)
+            }
+            _ => error,
+        }
+    }
+}
+
+/// Runs `run` without the GIL over the volumes `next` gives after `first`, read from `opened`;
+/// an exception `next` raises wins over `run`'s error.
 fn with_volume_sources<T: Send>(
     py: Python<'_>,
     first: &rars_rs::Archive,
+    opened: Option<&Path>,
     options: rars_rs::ArchiveReadOptions<'_>,
     mut next: impl FnMut() -> PyResult<Option<ArchiveInput>> + Send,
     run: impl FnOnce(
             &mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
         ) -> rars_rs::Result<T>
         + Send,
-) -> PyResult<rars_rs::Result<T>> {
+) -> PyResult<Result<T, SetError>> {
     let raised: Mutex<Option<PyErr>> = Mutex::new(None);
+    let mut paths = vec![opened.map(Path::to_path_buf)];
     let result = py.detach(|| {
         // Reuses the keys `first` derived, so the set derives each RAR 5 key once.
         let mut session = rars_rs::read_session::ReadSession::continuing(first, options);
+        let mut index = 0;
         let mut pulled = std::iter::from_fn(|| match next() {
             Ok(None) => None,
-            Ok(Some(ArchiveInput::Bytes(bytes))) => Some(session.read_owned(bytes)),
-            Ok(Some(ArchiveInput::Path(path))) => Some(session.read_path(path)),
-            Ok(Some(ArchiveInput::Reader(reader))) => Some(session.read_reader(reader)),
+            Ok(Some(input)) => {
+                index += 1;
+                paths.push(match &input {
+                    ArchiveInput::Path(path) => Some(path.clone()),
+                    _ => None,
+                });
+                let volume = match input {
+                    ArchiveInput::Bytes(bytes) => session.read_owned(bytes),
+                    ArchiveInput::Path(path) => session.read_path(path),
+                    ArchiveInput::Reader(reader) => session.read_reader(reader),
+                };
+                Some(volume.map_err(|error| in_volume(index, error)))
+            }
             Err(error) => {
                 *raised.lock().expect("raised lock poisoned") = Some(error);
                 Some(Err(rars_rs::Error::InvalidArgument(
@@ -5352,37 +4666,26 @@ fn with_volume_sources<T: Send>(
     });
     match raised.into_inner().expect("raised lock poisoned") {
         Some(error) => Err(error),
-        None => Ok(result),
+        None => Ok(result.map_err(|error| SetError {
+            path: error
+                .volume_index()
+                .and_then(|index| paths.get_mut(index)?.take()),
+            error,
+        })),
     }
 }
 
-/// Callers need the failing volume and member as values, and the core keeps them only in wrappers.
+/// The failing volume and member, which callers read as values, when `is_cause` accepts the root cause.
 fn set_fault(
     error: &rars_rs::Error,
     is_cause: impl Fn(&rars_rs::Error) -> bool,
 ) -> Option<SetFault> {
-    let mut fault = SetFault::default();
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(error) = current {
-        current = error.source();
-        // Wrapped errors expose their source as a `Box<Error>`.
-        let Some(error) = error.downcast_ref::<rars_rs::Error>().or_else(|| {
-            error
-                .downcast_ref::<Box<rars_rs::Error>>()
-                .map(|boxed| &**boxed)
-        }) else {
-            continue;
-        };
-        match error {
-            rars_rs::Error::InVolume { index, .. } => fault.volume_index = Some(*index),
-            rars_rs::Error::AtEntry { name, .. } if fault.member.is_none() => {
-                fault.member = Some(String::from_utf8_lossy(name).into_owned());
-            }
-            error if is_cause(error) => return Some(fault),
-            _ => {}
-        }
-    }
-    None
+    is_cause(error.root_cause()).then(|| SetFault {
+        volume_index: error.volume_index(),
+        member: error
+            .entry_context()
+            .map(|(name, _)| String::from_utf8_lossy(name).into_owned()),
+    })
 }
 
 #[derive(Default)]
@@ -5471,29 +4774,9 @@ fn stored_volumes(
 }
 
 /// A later volume names the set's earlier ones as if it were the first, so listing from it would go astray.
+/// A volume whose headers can't tell is taken to start its set.
 fn starts_set(archive: &rars_rs::Archive) -> bool {
-    let first_member_continues = archive
-        .member_refs()
-        .next()
-        .is_some_and(|member| member.is_split_before());
-    !first_member_continues
-        && match archive {
-            rars_rs::Archive::Rar15To40(archive) => {
-                !archive.main.uses_new_numbering() || archive.main.is_first_volume()
-            }
-            rars_rs::Archive::Rar50Plus(archive) => {
-                archive.main.volume_number.is_none_or(|number| number == 0)
-            }
-            _ => true,
-        }
-}
-
-#[derive(PartialEq)]
-enum VolumeEnd {
-    Last,
-    More,
-    /// No end record says; the set ends where its volumes run out.
-    Unknown,
+    archive.is_first_volume() != Some(false)
 }
 
 /// Volumes marked with no end run until the caller's run out, so only a marked set can report one missing.
@@ -5503,51 +4786,35 @@ fn volumes_to_last<'a>(
     volumes: &'a mut (dyn Iterator<Item = rars_rs::Result<rars_rs::Archive>> + Send),
     partial: bool,
 ) -> impl Iterator<Item = rars_rs::Result<rars_rs::Archive>> + 'a {
-    let mut end = volume_end(first);
+    let mut next = first.has_next_volume();
     let mut order = rars_rs::volume_order::VolumeOrder::after(first);
     let mut index = 0;
     std::iter::from_fn(move || {
-        if end == VolumeEnd::Last {
+        if next == Some(false) {
             return None;
         }
         index += 1;
         let volume = match volumes.next() {
             Some(volume) => volume,
-            None if end == VolumeEnd::More && !partial => Err(rars_rs::Error::MissingVolume),
+            None if next == Some(true) && !partial => Err(rars_rs::Error::MissingVolume),
             None => return None,
         };
         let volume = volume.and_then(|volume| order.next(&volume).map(|()| volume));
-        end = volume.as_ref().map_or(VolumeEnd::Last, volume_end);
-        Some(volume.map_err(|error| rars_rs::Error::InVolume {
-            index,
-            source: Box::new(error),
-        }))
+        next = volume
+            .as_ref()
+            .map_or(Some(false), rars_rs::Archive::has_next_volume);
+        Some(volume.map_err(|error| in_volume(index, error)))
     })
 }
 
-fn volume_end(archive: &rars_rs::Archive) -> VolumeEnd {
-    if !archive.is_volume() {
-        return VolumeEnd::Last;
+/// Unless `error` names its volume already, such as one `with_volume_sources` pulled.
+fn in_volume(index: usize, error: rars_rs::Error) -> rars_rs::Error {
+    if error.volume_index().is_some() {
+        return error;
     }
-    let next = match archive {
-        rars_rs::Archive::Rar15To40(archive) => {
-            archive.blocks.iter().find_map(|block| match block {
-                rars_rs::rar15_40::Block::End(end) => Some(end.has_next_volume()),
-                _ => None,
-            })
-        }
-        rars_rs::Archive::Rar50Plus(archive) => {
-            archive.blocks.iter().find_map(|block| match block {
-                rars_rs::rar50::Block::End(end) => Some(end.has_next_volume()),
-                _ => None,
-            })
-        }
-        _ => None,
-    };
-    match next {
-        Some(true) => VolumeEnd::More,
-        Some(false) => VolumeEnd::Last,
-        None => VolumeEnd::Unknown,
+    rars_rs::Error::InVolume {
+        index,
+        source: Box::new(error),
     }
 }
 
@@ -5564,58 +4831,46 @@ fn list_later_volumes(
         index,
         source: Box::new(error),
     };
-    let broken = rars_rs::Error::InvalidHeader(
-        "volume does not continue the member split from the volume before it",
-    );
-    let mut infos = listing.infos.clone();
-    let mut places = listing.places.clone();
-    let mut pending = infos.last().is_some_and(|info| info.is_split_after);
-    let mut pulled = 0;
+    let mut fold = rars_rs::VolumeMembers::new();
+    fold.push(first)?;
     for volume in volumes_to_last(first, volumes, partial) {
-        pulled += 1;
-        let index = pulled;
-        let volume = volume?;
-        for (index_in_volume, member) in volume.members().enumerate() {
-            let split_after = member.meta.is_split_after;
-            if member.meta.is_split_before {
-                let (Some(info), Some(place)) = (infos.last_mut(), places.last_mut()) else {
-                    return Err(in_volume(index, broken));
-                };
-                if !pending
-                    || index_in_volume != 0
-                    || *info.orig_filename_bytes != *member.meta.name
-                {
-                    return Err(in_volume(index, broken));
-                }
-                info.compress_size += member.meta.packed_size;
-                if !split_after {
-                    // Only the last part records the whole member's size and CRC.
-                    let last = info_from_member_named(member, String::new());
-                    info.file_size = last.file_size;
-                    info.crc = last.crc;
-                    place.last_volume = Some(index);
-                }
-            } else {
-                if pending {
-                    return Err(in_volume(index, broken));
-                }
+        let index = fold.volumes();
+        fold.push(&volume?)
+            .map_err(|error| in_volume(index, error))?;
+    }
+    if fold.is_pending() {
+        return Err(in_volume(fold.volumes(), rars_rs::Error::MissingVolume));
+    }
+    let mut infos = Vec::with_capacity(fold.members().len());
+    let mut places = Vec::with_capacity(fold.members().len());
+    for (member_index, (member, place)) in fold.members().iter().zip(fold.places()).enumerate() {
+        let split = place.last_volume != Some(place.first_volume);
+        let info = match listing.infos.get(member_index) {
+            Some(listed) if split => RarInfo {
+                compress_size: member.meta.packed_size,
+                file_size: member.meta.unpacked_size,
+                crc: member.crc32(),
+                ..listed.clone()
+            },
+            Some(listed) => listed.clone(),
+            None => {
                 let filename =
                     String::from_utf8_lossy(&member.decoded_name(encoding)?).into_owned();
-                let mut info = info_from_member_named(member, filename);
-                info.member_index = infos.len();
-                info.archive_identity = Some(identity.clone());
-                info.volume = index;
-                infos.push(info);
-                places.push(Place {
-                    index_in_volume,
-                    last_volume: (!split_after).then_some(index),
-                });
+                RarInfo {
+                    member_index,
+                    archive_identity: Some(identity.clone()),
+                    volume: place.first_volume,
+                    // As its first part's header says.
+                    is_split_after: split,
+                    ..info_from_member_named(member.clone(), filename)
+                }
             }
-            pending = split_after;
-        }
-    }
-    if pending {
-        return Err(in_volume(pulled + 1, rars_rs::Error::MissingVolume));
+        };
+        infos.push(info);
+        places.push(Place {
+            index_in_volume: place.index_in_volume,
+            last_volume: place.last_volume,
+        });
     }
     Ok(SetListing {
         infos,
@@ -5632,11 +4887,7 @@ fn info_from_member(member: rars_rs::ArchiveMember) -> RarInfo {
 
 fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> RarInfo {
     let solid = member.is_solid();
-    let crc = match member.detail {
-        rars_rs::ArchiveMemberDetail::Rar15To40 { crc32, .. } => Some(crc32),
-        rars_rs::ArchiveMemberDetail::Rar50Plus { crc32, .. } => crc32,
-        _ => None,
-    };
+    let crc = member.crc32();
     let stored_time = member.meta.stored_modification_time();
     // A malformed extended time record still leaves the main header's time.
     let times = member.times().unwrap_or_else(|_| rars_rs::FileTimes {
@@ -5646,6 +4897,7 @@ fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> R
     let nanoseconds =
         |time: Option<rars_rs::Timestamp>| time.map(rars_rs::Timestamp::unix_nanoseconds);
     let attr_source = member.meta.attr_source();
+    let has_payload = member.meta.has_payload();
     RarInfo {
         member_index: 0,
         archive_identity: None,
@@ -5668,6 +4920,7 @@ fn info_from_member_named(member: rars_rs::ArchiveMember, filename: String) -> R
         file_attr: member.meta.file_attr,
         is_directory: member.meta.is_directory,
         is_redirection: member.meta.is_redirection,
+        has_payload,
         volume: 0,
     }
 }
@@ -5687,13 +4940,7 @@ fn no_payload(info: &RarInfo) -> PyErr {
 }
 
 fn family_member(py: Python<'_>, family: rars_rs::ArchiveFamily) -> PyResult<Bound<'_, PyAny>> {
-    let value = match family {
-        rars_rs::ArchiveFamily::Rar13 => "rar13",
-        rars_rs::ArchiveFamily::Rar15To40 => "rar15_40",
-        rars_rs::ArchiveFamily::Rar50Plus => "rar50_plus",
-        _ => "unknown",
-    };
-    enum_member(py, &ARCHIVE_FAMILY, "ArchiveFamily", value)
+    enum_member(py, &ARCHIVE_FAMILY, "ArchiveFamily", family.as_str())
 }
 
 /// Exactly an `ArchiveVersion` value, so one version has one spelling.
@@ -5707,55 +4954,6 @@ fn parse_version(value: &str) -> PyResult<rars_rs::ArchiveVersion> {
         })
 }
 
-/// The member's stored relative path, and where it goes relative to the output directory.
-fn output_names(
-    meta: &rars_rs::ExtractedEntryMeta,
-    family: rars_rs::ArchiveFamily,
-    encoding: Option<rars_rs::filename::LegacyNameEncoding>,
-    flatten: bool,
-) -> rars_rs::Result<(PathBuf, PathBuf)> {
-    // Retain the binding's conservative name preflight (including legacy
-    // backslash traversal) before applying host-aware destination conversion.
-    rars_rs::validate_entry_name(meta.name.clone())?;
-    let rar50 = family == rars_rs::ArchiveFamily::Rar50Plus;
-    let name = if rar50 {
-        rars_rs::output_links::rar50_native_name(
-            &meta.name,
-            meta.attr_source == rars_rs::AttrSource::Unix,
-        )
-    } else {
-        rars_rs::filename::decoded_name(&meta.name, meta.name_is_unicode, encoding)?.into_owned()
-    };
-    let stored = output_relative_path(&name, !rar50)?;
-    let relative = if flatten {
-        rars_rs::output_staging::flat_relative(&stored)
-    } else {
-        stored.clone()
-    };
-    Ok((stored, relative))
-}
-
-/// Names the member a walk refused, as the checks by path did. Errors from
-/// the filesystem itself pass through as they would from `create_dir_all`.
-fn refused_walk(error: rars_rs::Error, name: &[u8]) -> rars_rs::Error {
-    match error {
-        rars_rs::Error::Io(_) => error,
-        error => refused_output(error, name),
-    }
-}
-
-/// `create_dir_all` reports a file where `directory` goes as `EEXIST`. A walk
-/// by descriptor finds it can't open it as a directory, `ENOTDIR`, so it is
-/// reported as `create_dir_all` would.
-fn like_create_dir_all(error: rars_rs::Error, directory: &Path) -> rars_rs::Error {
-    if io_errno(&error) == Some(libc::ENOTDIR)
-        && fs::symlink_metadata(directory).is_ok_and(|metadata| !metadata.is_dir())
-    {
-        return io::Error::from_raw_os_error(libc::EEXIST).into();
-    }
-    error
-}
-
 fn archive_base_name(path: &Path) -> PyResult<Vec<u8>> {
     let file_name = path
         .file_name()
@@ -5763,25 +4961,6 @@ fn archive_base_name(path: &Path) -> PyResult<Vec<u8>> {
     rars_rs::filename::native_bytes(file_name)
         .map(<[u8]>::to_vec)
         .map_err(map_error)
-}
-
-fn legacy_volume_part_path(first_path: &Path, index: usize) -> PyResult<PathBuf> {
-    rars_rs::volume_name::old_style(first_path, index)
-        .ok_or_else(|| PyValueError::new_err("old-style volume names run out after .z99"))
-}
-
-fn rar50_volume_part_path(
-    first_path: &Path,
-    index: usize,
-    total_parts: usize,
-) -> PyResult<PathBuf> {
-    let width = total_parts.to_string().len().max(2);
-    rars_rs::volume_name::part_style(first_path, index, width)
-        .ok_or_else(|| PyValueError::new_err("RAR 5 volume path needs a file name"))
-}
-
-fn map_io_error(error: io::Error) -> PyErr {
-    PyOSError::new_err(error.to_string())
 }
 
 /// Only the file being opened can be "not a RAR"; a non-RAR later volume is a broken set.
@@ -5811,17 +4990,6 @@ fn map_open_error(error: rars_rs::Error) -> PyErr {
     map_error(error)
 }
 
-/// What `overwrite=False` raises, naming the file and the ways past it.
-fn already_exists(destination: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        format!(
-            "{} already exists; pass overwrite=True to replace it or overwrite=\"rename\" to keep both",
-            destination.display()
-        ),
-    )
-}
-
 /// The errno Python picks an `OSError` subclass by, such as `FileExistsError`.
 fn io_errno(error: &rars_rs::Error) -> Option<i32> {
     let rars_rs::Error::Io(io_error) = error.root_cause() else {
@@ -5835,6 +5003,7 @@ fn io_errno(error: &rars_rs::Error) -> Option<i32> {
             io::ErrorKind::AlreadyExists => Some(libc::EEXIST),
             io::ErrorKind::NotFound => Some(libc::ENOENT),
             io::ErrorKind::PermissionDenied => Some(libc::EACCES),
+            io::ErrorKind::IsADirectory => Some(libc::EISDIR),
             _ => None,
         })
 }
@@ -5844,14 +5013,30 @@ fn map_error(error: rars_rs::Error) -> PyErr {
     typed_error(error, message)
 }
 
+/// A `BadRarFile` names the volume its damage was traced to.
 fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
+    let volume_index = error.volume_index();
+    let raised = typed_error_unnamed(error, message);
+    match volume_index {
+        Some(index) => Python::attach(|py| {
+            if raised.is_instance_of::<BadRarFile>(py) {
+                with_attribute(py, raised, "volume_index", index)
+            } else {
+                raised
+            }
+        }),
+        None => raised,
+    }
+}
+
+fn typed_error_unnamed(error: rars_rs::Error, message: String) -> PyErr {
     if let Some(raised) = raised_by_file(&error) {
         return raised;
     }
-    if error_is_need_password(&error) {
+    if error.kind() == rars_rs::ErrorKind::PasswordRequired {
         return PasswordRequired::new_err(message);
     }
-    if error_is_bad_password(&error) {
+    if error.kind() == rars_rs::ErrorKind::BadPassword {
         return BadPassword::new_err(message);
     }
     if let Some(fault) = set_fault(&error, is_missing_volume) {
@@ -5879,8 +5064,7 @@ fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
         set_fault(&error, is_checksum_mismatch).filter(|fault| fault.member.is_some())
     {
         return Python::attach(|py| {
-            let error = with_attribute(py, ChecksumError::new_err(message), "member", fault.member);
-            with_attribute(py, error, "volume_index", fault.volume_index)
+            with_attribute(py, ChecksumError::new_err(message), "member", fault.member)
         });
     }
     // Only salvage reports these, after the member's bytes were delivered.
@@ -5916,19 +5100,33 @@ fn typed_error(error: rars_rs::Error, message: String) -> PyErr {
         },
         ErrorKind::InvalidArgument | ErrorKind::DuplicateEntry => PyValueError::new_err(message),
         ErrorKind::EntryNotFound => PyKeyError::new_err(message),
-        ErrorKind::ResourceLimit => LimitExceeded::new_err(message),
+        ErrorKind::ResourceLimit => {
+            let detail = error.limit_detail();
+            Python::attach(|py| {
+                let error = LimitExceeded::new_err(message);
+                let error = with_attribute(
+                    py,
+                    error,
+                    "limit_kind",
+                    detail.map(|detail| detail.kind.code()),
+                );
+                let error = with_attribute(py, error, "limit", detail.map(|detail| detail.limit));
+                let error =
+                    with_attribute(py, error, "required", detail.map(|detail| detail.required));
+                let error =
+                    with_attribute(py, error, "used", detail.and_then(|detail| detail.used));
+                with_attribute(
+                    py,
+                    error,
+                    "dictionary_size",
+                    detail.and_then(|detail| detail.dictionary_size),
+                )
+            })
+        }
         ErrorKind::Cancelled => Cancelled::new_err(message),
         ErrorKind::WriterFailure => pyo3::exceptions::PyRuntimeError::new_err(message),
         _ => BadRarFile::new_err(message),
     }
-}
-
-fn error_is_need_password(error: &rars_rs::Error) -> bool {
-    error.kind() == rars_rs::ErrorKind::PasswordRequired
-}
-
-fn error_is_bad_password(error: &rars_rs::Error) -> bool {
-    error.kind() == rars_rs::ErrorKind::BadPassword
 }
 
 #[cfg(test)]
@@ -5982,8 +5180,11 @@ mod tests {
                     None,
                     None,
                     true,
+                    true,
+                    Symlinks(rars_rs::SymlinkPolicy::Inside),
                     false,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
                 file.extractall(
@@ -5997,10 +5198,13 @@ mod tests {
                     None,
                     None,
                     true,
+                    true,
+                    Symlinks(rars_rs::SymlinkPolicy::Inside),
                     false,
                     false,
                     None,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
             }
@@ -6119,10 +5323,13 @@ mod tests {
                     None,
                     None,
                     true,
+                    true,
+                    Symlinks(rars_rs::SymlinkPolicy::Inside),
                     false,
                     false,
                     None,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
             }
@@ -6163,8 +5370,11 @@ mod tests {
                     None,
                     None,
                     true,
+                    true,
+                    Symlinks(rars_rs::SymlinkPolicy::Inside),
                     false,
                     false,
+                    MarkOfTheWebArg(rars_rs::MarkOfTheWeb::Zone),
                 )
                 .unwrap();
             }
@@ -6243,7 +5453,7 @@ mod tests {
                 (&b"/absolute"[..], false, None),
                 (&b"../parent"[..], false, None),
             ] {
-                let result = output_relative_path(name, separator);
+                let result = rars_rs::filename::relative_path(name, separator);
                 match expected {
                     Some(expected) => assert_eq!(result.unwrap(), PathBuf::from(expected)),
                     None => assert!(result.is_err()),
@@ -6325,7 +5535,7 @@ mod tests {
         let options = rars_rs::ArchiveReadOptions::default().with_cancellation(&token.inner);
         Python::initialize();
         let source = ArchiveInput::Bytes(b"not an archive".to_vec());
-        let error = repair_core(source, options, None, Some(&token)).unwrap_err();
+        let error = repair_core(source, options, None).unwrap_err();
         Python::attach(|py| assert!(error.is_instance_of::<Cancelled>(py)));
     }
 
@@ -6499,10 +5709,13 @@ mod tests {
                     overwrite: OverwritePolicy::Never,
                     in_place: false,
                     restore_times: true,
+                    restore_modes: true,
+                    symlinks: rars_rs::SymlinkPolicy::Inside,
                     flatten: false,
+                    mark_of_the_web: rars_rs::MarkOfTheWeb::Zone,
                 },
                 None,
-                None,
+                false,
             )
             .unwrap()
             .paths;
@@ -6517,13 +5730,17 @@ mod tests {
                     overwrite: OverwritePolicy::Never,
                     in_place: false,
                     restore_times: true,
+                    restore_modes: true,
+                    symlinks: rars_rs::SymlinkPolicy::Inside,
                     flatten: false,
+                    mark_of_the_web: rars_rs::MarkOfTheWeb::Zone,
                 },
                 None,
-                None,
+                false,
             )
             .map(|extracted| extracted.paths)
-            .unwrap_err();
+            .unwrap_err()
+            .error;
             assert_eq!(error.kind(), rars_rs::ErrorKind::PasswordRequired);
             assert!(!directory.join("last").exists());
             let paths = extract_archive(
@@ -6535,10 +5752,13 @@ mod tests {
                     overwrite: OverwritePolicy::Never,
                     in_place: false,
                     restore_times: true,
+                    restore_modes: true,
+                    symlinks: rars_rs::SymlinkPolicy::Inside,
                     flatten: false,
+                    mark_of_the_web: rars_rs::MarkOfTheWeb::Zone,
                 },
                 None,
-                None,
+                false,
             )
             .unwrap()
             .paths;
@@ -6777,33 +5997,6 @@ mod tests {
             };
             assert!(map_builder_error(missing).is_instance_of::<PyKeyError>(py));
         });
-    }
-
-    #[test]
-    fn password_classification_survives_volume_context() {
-        use rars_rs::Error;
-        for (cause, needs_password, bad_password) in [
-            (Error::NeedPassword, true, false),
-            (Error::WrongPasswordOrCorruptData, false, true),
-            (Error::InvalidHeader("broken header"), false, false),
-        ] {
-            let volume = Error::InVolume {
-                index: 1,
-                source: Box::new(cause.clone()),
-            };
-            let nested = Error::AtEntry {
-                name: b"file".to_vec(),
-                operation: "extracting",
-                source: Box::new(Error::AtArchiveOffset {
-                    offset: 123,
-                    source: Box::new(volume.clone()),
-                }),
-            };
-            for error in [cause, volume, nested] {
-                assert_eq!(error_is_need_password(&error), needs_password, "{error}");
-                assert_eq!(error_is_bad_password(&error), bad_password, "{error}");
-            }
-        }
     }
 
     #[test]

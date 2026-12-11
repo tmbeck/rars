@@ -9,11 +9,12 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request supersedes its last run. Pushes to master all
-# finish: each one saves the dependency caches pull requests restore, and a
-# cancelled run saves nothing.
+# A new push to a pull request supersedes its last run. A run on master always
+# finishes, since it saves the dependency caches pull requests restore and a
+# cancelled run saves nothing; but only the newest of the pushes behind it
+# waits, so merges in quick succession don't queue a run each.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -27,8 +28,6 @@ jobs:
     name: Minimum Rust (1.89)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CARGO_BUILD_JOBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -198,6 +197,12 @@ jobs:
           "$HOME\unrar-bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
           if (-not (Test-Path "$HOME\unrar-bin\unrar.exe")) { throw 'unrar.exe not built' }
 
+      # The runners are on UTC, where reading a legacy time as local or as UTC
+      # gives the same answer. A zone with daylight saving tells them apart.
+      - name: Use a time zone other than UTC
+        if: runner.os == 'Windows'
+        run: tzutil /s "Pacific Standard Time"
+
       # Until this job existed the suite only ran in the release gate, so a
       # change could break it on master without any PR showing a failure.
       - name: Build the extension and run python/tests
@@ -255,7 +260,6 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     env:
-      CARGO_BUILD_JOBS: 2
       RUST_TEST_THREADS: 2
       RAYON_NUM_THREADS: 2
     steps:
@@ -271,14 +275,14 @@ jobs:
       # The only aarch64 runner, so the only one that runs the NEON BLAKE2s kernel.
       - name: Test BLAKE2sp on NEON
         if: runner.arch == 'ARM64'
-        run: cargo test -p rars --lib --locked blake2s
+        run: cargo test -p rars --lib --locked --no-default-features blake2s
 
   reader-features:
     name: Independent reader feature matrix
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: 1
+      CARGO_BUILD_JOBS: 4
       RUST_TEST_THREADS: 2
       RAYON_NUM_THREADS: 2
     steps:
@@ -307,8 +311,6 @@ jobs:
       fail-fast: false
       matrix:
         target: [wasm32-unknown-unknown, i686-unknown-linux-musl]
-    env:
-      CARGO_BUILD_JOBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -327,8 +329,6 @@ jobs:
     name: Library and CLI without 64-bit atomics
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CARGO_BUILD_JOBS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -356,29 +356,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # On pull requests only the empty set and the three-feature sets run
+        # their tests; the rest build them, so they share jobs.
         include:
-          - group: read
-            features: none parallel encryption encryption,parallel
-          - group: recovery
-            features: recovery recovery,parallel recovery,encryption recovery,encryption,parallel
-          - group: write
-            features: write
+          - group: read & recovery
+            features: none parallel encryption encryption,parallel recovery recovery,parallel recovery,encryption recovery,encryption,parallel
+          - group: write & write+encryption
+            features: write write,encryption
             memory: write
-          - group: write+parallel
-            features: write,parallel
+            stack: true
+          - group: write+parallel & write+recovery
+            features: write,parallel write,recovery
             memory: write,parallel
-          - group: write+encryption
-            features: write,encryption
           - group: write+encryption+parallel
             features: write,encryption,parallel
-          - group: write+recovery
-            features: write,recovery
           - group: write+recovery+parallel
             features: write,recovery,parallel
+          # write,recovery,encryption,parallel is the default set minus
+          # cjk-names, whose unit tests Rust checks already runs.
           - group: write+recovery+encryption
             features: write,recovery,encryption
-          - group: write+recovery+encryption+parallel
-            features: write,recovery,encryption,parallel
     env:
       CARGO_BUILD_JOBS: 4
       CARGO_INCREMENTAL: 0
@@ -396,24 +393,28 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           key: ${{ matrix.group }}
-      # As in Rust checks: unoptimised rars spends test runs decoding. The plain
-      # write group stays at opt-level 0, where the 1 MiB-stack test
-      # (a_solid_ppmd_chain_codes_on_a_1_mib_stack) can still catch a large
-      # stack frame that optimisation would hide.
+      # As in Rust checks: unoptimised rars spends test runs decoding.
       - name: Optimise the rars crate in test builds
-        if: matrix.group != 'write'
         shell: bash
         run: |
           mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
           printf '[profile.dev.package.rars]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+      # Pull requests run a pairwise set's tests and build the rest; pushes to
+      # master, and pull requests labelled `full-tests`, run every set.
       - name: Lint and test the library without workspace feature unification
         env:
           SETS: ${{ matrix.features }}
+          COVERAGE: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-tests') && '--pairwise' || '' }}
         run: |
           set -euo pipefail
           for features in $SETS; do
-            python3 scripts/check-unit-features.py --features "$features"
+            python3 scripts/check-unit-features.py --features "$features" $COVERAGE
           done
+      # Windows gives the CLI a 1 MiB main thread; this test catches a stack
+      # frame there that optimisation would hide, so it alone runs unoptimised.
+      - name: Code a solid PPMd chain on a 1 MiB stack unoptimised
+        if: matrix.stack
+        run: cargo test -p rars --locked --lib --no-default-features --features write --config 'profile.dev.package.rars.opt-level=0' a_solid_ppmd_chain_codes_on_a_1_mib_stack
       - name: Check encoder memory bounds without workspace feature unification
         if: matrix.memory != ''
         env:

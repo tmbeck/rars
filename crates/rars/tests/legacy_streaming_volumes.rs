@@ -1,9 +1,11 @@
 #![cfg(feature = "write")]
 
+use crate::sinks;
 use rars::rar15_40::{
     write_stored_volumes_to, CollectedVolumes, EntrySource, StreamingEntry, WriterOptions,
 };
 use rars::{ArchiveVersion, FeatureSet, WriterResources};
+use sinks::SyncCapture;
 
 fn data() -> Vec<u8> {
     (0..10_003u32).map(|i| (i * 31 + i / 7) as u8).collect()
@@ -43,7 +45,7 @@ fn stream(
 ///
 /// Every set carries a producer record naming the library version, so a version
 /// bump changes these. The release hook regenerates them with the RAR 5
-/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_streaming_volumes`.
+/// fixtures: `RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::`.
 #[test]
 #[cfg(feature = "encryption")]
 fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
@@ -90,7 +92,7 @@ fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
     let expected = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "missing golden fixture {}: {error}\n\
-             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_streaming_volumes",
+             regenerate with RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::",
             path.display()
         )
     });
@@ -98,7 +100,7 @@ fn streamed_volumes_match_the_in_memory_writer_byte_for_byte() {
         assert_eq!(
             produced, expected,
             "if this change is intentional, regenerate with \
-             RARS_BLESS_GOLDEN=1 cargo test -p rars --test legacy_streaming_volumes"
+             RARS_BLESS_GOLDEN=1 cargo test -p rars --test integration legacy_streaming_volumes::"
         );
     }
     assert_eq!(expected.lines().count(), produced.lines().count());
@@ -114,19 +116,7 @@ fn extract(volumes: &[Vec<u8>], password: &[u8]) -> Vec<u8> {
     rars::rar15_40::extract_volumes_to(
         &archives,
         rars::ArchiveReadOptions::with_optional_password(Some(password)),
-        |_| {
-            struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Shared {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            Ok(Box::new(Shared(out.clone())))
-        },
+        |_| Ok(Box::new(SyncCapture(out.clone()))),
     )
     .unwrap();
     std::sync::Arc::try_unwrap(out)

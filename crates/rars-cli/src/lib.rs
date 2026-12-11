@@ -7,7 +7,9 @@
 mod scratch;
 
 mod add_plan;
+mod append;
 mod cli;
+mod delete;
 mod error;
 mod input;
 mod output;
@@ -21,12 +23,11 @@ mod volumes;
 
 use cli::{AddArgs, Command, ExtractArgs, InfoArgs, PasswordArgs, TestArgs};
 use error::{CliError, CliResult};
-use input::{collect_inputs, rar15_file_attr, StoredTime};
+use input::add_inputs;
 use output::{
-    create_link_output, damaged_member_warning, incomplete_member_warning, kept_broken_warning,
-    open_output_writer, print_ok_entry, print_ok_name, rar50_output_relative_path,
-    restore_output_metadata, warn_archive_structure, warn_rar50_redirections, ExtractedOutput,
-    ExtractionStaging, OverwritePolicy,
+    damaged_member_warning, incomplete_member_warning, kept_broken_warning, print_ok_entry,
+    print_ok_name, restore_output_metadata, warn_archive_structure, warn_rar50_redirections,
+    OverwritePolicy,
 };
 use password::{
     classify_rars_error, ensure_password_for_archives_extract, ensure_password_for_extract,
@@ -34,37 +35,23 @@ use password::{
     read_archive_path_prompting_with_options, resolve_password, Password,
 };
 use progress::CliProgress;
-use rars::output_staging::{failed_entry_name, refused_output, FileIdentity};
-use rars::output_tree::{OutputTree, TreeEntry};
-use rars::rar13::{self, WriterOptions as Rar13WriterOptions};
-use rars::rar15_40::WriterOptions as Rar15WriterOptions;
+use rars::extract_engine::ExtractEngine;
+use rars::filename::LegacyNameEncoding;
+use rars::output_links::Settled;
+use rars::output_staging::failed_entry_name;
 use rars::{
-    extract_volumes_with_links, test_volumes_with_options_and_callback, Archive as DetectedArchive,
-    ArchiveReadOptions, ArchiveReader, ArchiveVersion, FeatureSet, MemberCoding,
+    test_volumes_with_options_and_callback, Archive as DetectedArchive, ArchiveReadOptions,
+    ArchiveReader, ArchiveVersion,
 };
 use repair::cmd_repair;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use time::{current_filetime, format_filetime_utc};
-use volumes::{
-    discover_sibling_volumes, rar50_volume_part_path, sort_volume_paths, split_at_gaps,
-    volume_part_path,
-};
+use std::sync::Mutex;
+use time::format_filetime_utc;
+use volumes::{discover_sibling_volumes, sort_volume_paths, split_at_gaps};
 
-const DOS_ARCHIVE_ATTR: u8 = 0x20;
-#[cfg(windows)]
-const RAR15_HOST_NATIVE: u8 = 2;
-#[cfg(not(windows))]
-const RAR15_HOST_NATIVE: u8 = 3;
-#[cfg(windows)]
-const RAR50_HOST_NATIVE: u64 = 0;
-#[cfg(not(windows))]
-const RAR50_HOST_NATIVE: u64 = 1;
 const RAR50_STRUCTURAL_RR_WARNING: &str =
     "warning: RAR 5 recovery writer emits validation-ready RR metadata; WinRAR recovery layout matching is not expected";
 
@@ -74,6 +61,13 @@ pub fn rars_main() {
         eprintln!("error: {err}");
         std::process::exit(err.exit_code());
     }
+}
+
+/// The `rars` command line as clap describes it, for the generator of its man
+/// pages and shell completions (crates/rars-manpages).
+#[doc(hidden)]
+pub fn command() -> clap::Command {
+    <cli::Cli as clap::CommandFactory>::command()
 }
 
 impl From<rars::Error> for CliError {
@@ -96,6 +90,7 @@ fn run() -> CliResult<()> {
         Command::Extract(args) => cmd_extract(args),
         Command::Repair(args) => cmd_repair(args),
         Command::Add(args) => cmd_add(args, CliProgress::new(cli.progress)),
+        Command::Delete(args) => delete::cmd_delete(args, CliProgress::new(cli.progress)),
     }
 }
 
@@ -118,26 +113,14 @@ fn configure_threads(threads: Option<usize>) -> CliResult<()> {
 
 /// A line telling the user which option would let a refused operation run.
 fn retry_hint(error: &rars::Error) -> String {
-    if error.root_cause() == &rars::Error::Rar3VmProgramRefused {
-        return "\nhint: retry with --allow-rar3-vm if you trust this archive".to_string();
-    }
-    let Some((_, required)) = find_rar50_buffered_decode_limit_error(error) else {
-        return String::new();
-    };
-    format!(
-        "\nhint: retry with --rar50-buffered-decode-limit {required} if you trust this archive and have enough memory"
-    )
-}
-
-fn find_rar50_buffered_decode_limit_error(error: &rars::Error) -> Option<(u64, u64)> {
-    match error {
-        rars::Error::Rar50BufferedDecodeLimitExceeded { limit, required } => {
-            Some((*limit, *required))
+    match error.root_cause() {
+        rars::Error::Rar3VmProgramRefused => {
+            "\nhint: retry with --allow-rar3-vm if you trust this archive".to_string()
         }
-        rars::Error::AtEntry { source, .. } | rars::Error::AtArchiveOffset { source, .. } => {
-            find_rar50_buffered_decode_limit_error(source)
-        }
-        _ => None,
+        rars::Error::Rar50BufferedDecodeLimitExceeded { required, .. } => format!(
+            "\nhint: retry with --max-rar50-buffered-member-bytes {required} if you trust this archive and have enough memory"
+        ),
+        _ => String::new(),
     }
 }
 
@@ -177,29 +160,19 @@ fn cmd_info(args: InfoArgs) -> CliResult<()> {
                 print_terse_header(path, &archive);
             }
             warn_archive_structure(Path::new(path), &archive);
-            let options = args.read_options.options(password, scratch.as_ref());
+            let mut options = args.read_options.options(password, scratch.as_ref());
+            if options.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
+                options.legacy_name_encoding = archive.detect_legacy_name_encoding();
+            }
+            if !args.verbose {
+                return info_terse(path, &archive, options);
+            }
             match archive {
-                DetectedArchive::Rar13(archive) => {
-                    if args.verbose {
-                        info_rar13_verbose(path, &archive, options)?;
-                    } else {
-                        info_rar13_terse(path, &archive, options)?;
-                    }
-                }
+                DetectedArchive::Rar13(archive) => info_rar13_verbose(path, &archive, options)?,
                 DetectedArchive::Rar15To40(archive) => {
-                    if args.verbose {
-                        info_rar15_40_verbose(path, &archive, options)?;
-                    } else {
-                        info_rar15_40_terse(path, &archive, options)?;
-                    }
+                    info_rar15_40_verbose(path, &archive, options)?
                 }
-                DetectedArchive::Rar50Plus(archive) => {
-                    if args.verbose {
-                        info_rar50_verbose(path, &archive, options)?;
-                    } else {
-                        info_rar50_terse(path, &archive, options)?;
-                    }
-                }
+                DetectedArchive::Rar50Plus(archive) => info_rar50_verbose(path, &archive, options)?,
                 _ => {
                     return Err(CliError::general(format!(
                         "archive family {family:?} is not handled by info output"
@@ -307,30 +280,74 @@ fn warn_damaged_rar50_comment(
     }
 }
 
-fn info_rar13_terse(
+/// The archive comment and one line per member, then what only one family has:
+/// RAR 5 archive metadata ahead, and RAR 1.5-4 subblocks or RAR 5 services after.
+fn info_terse(
     path: &str,
-    archive: &rars::rar13::Archive,
+    archive: &DetectedArchive,
     options: ArchiveReadOptions<'_>,
 ) -> CliResult<()> {
-    if let Some(comment) = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?
-    {
-        print_comment("  ", &comment);
+    if let Some(metadata) = match archive {
+        DetectedArchive::Rar50Plus(archive) => archive.main.archive_metadata(),
+        _ => None,
+    } {
+        if let Some(name) = &metadata.name {
+            println!("  Archive name: {}", display_bytes_lossy(name));
+        }
+        if let Some(creation_time) = metadata.creation_time {
+            println!("  Created: {}", format_filetime_utc(creation_time));
+        }
+    }
+    let archive_comment = archive
+        .comment_with_options(options)
+        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?;
+    if let Some(comment) = &archive_comment {
+        print_comment("  ", comment);
+        if let DetectedArchive::Rar50Plus(archive) = archive {
+            warn_damaged_rar50_comment(path, archive, options);
+        }
     }
     print_entry_table(
         archive
-            .entries
-            .iter()
-            .map(|entry| {
-                Ok((
-                    u64::from(entry.header.unp_size),
-                    u64::from(entry.header.pack_size),
-                    display_legacy_name(&entry.name, false, options.legacy_name_encoding)?,
-                ))
+            .members()
+            .map(|member| {
+                let mut name =
+                    display_bytes_lossy(&member.decoded_name(options.legacy_name_encoding)?);
+                if let rars::ArchiveMemberDetail::Rar50Plus {
+                    redirection: Some(redirection),
+                    ..
+                } = &member.detail
+                {
+                    name.push_str(" → ");
+                    name.push_str(&display_bytes_lossy(&redirection.target_name));
+                }
+                Ok((member.meta.unpacked_size, member.meta.packed_size, name))
             })
             .collect::<rars::Result<Vec<_>>>()?,
     );
+    match archive {
+        DetectedArchive::Rar15To40(archive) => {
+            let kinds: Vec<String> = archive
+                .new_subs()
+                .map(|sub| format!("{:?}", sub.kind))
+                .collect();
+            if !kinds.is_empty() {
+                println!("  Subblocks: {}", kinds.join(", "));
+            }
+        }
+        DetectedArchive::Rar50Plus(archive) => {
+            // The archive comment is shown above, so its service isn't listed again.
+            let names: Vec<String> = archive
+                .services()
+                .filter(|service| archive_comment.is_none() || service.name != b"CMT")
+                .map(|service| service_label(&service.name))
+                .collect();
+            if !names.is_empty() {
+                println!("  Services: {}", names.join(", "));
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -392,44 +409,6 @@ fn info_rar13_verbose(
     Ok(())
 }
 
-fn info_rar15_40_terse(
-    path: &str,
-    archive: &rars::rar15_40::Archive,
-    options: ArchiveReadOptions<'_>,
-) -> CliResult<()> {
-    if let Some(comment) = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?
-    {
-        print_comment("  ", &comment);
-    }
-    print_entry_table(
-        archive
-            .files()
-            .map(|file| {
-                Ok((
-                    file.unp_size,
-                    file.pack_size,
-                    display_legacy_name(
-                        &file.name,
-                        file.unicode_name.is_some(),
-                        options.legacy_name_encoding,
-                    )?,
-                ))
-            })
-            .collect::<rars::Result<Vec<_>>>()?,
-    );
-    let sub_count = archive.new_subs().count();
-    if sub_count > 0 {
-        let kinds: Vec<String> = archive
-            .new_subs()
-            .map(|sub| format!("{:?}", sub.kind))
-            .collect();
-        println!("  Subblocks: {}", kinds.join(", "));
-    }
-    Ok(())
-}
-
 fn info_rar15_40_verbose(
     path: &str,
     archive: &rars::rar15_40::Archive,
@@ -448,7 +427,7 @@ fn info_rar15_40_verbose(
     for (index, file) in archive.files().enumerate() {
         println!(
             "  #{index}: {} pack={} unp={} method={:#04x} flags={:#06x} attr={:#010x} crc={:#010x} ver={}",
-            display_legacy_name(&file.name, file.unicode_name.is_some(), options.legacy_name_encoding)?,
+            display_legacy_name(&file.name, file.name_is_unicode(), options.legacy_name_encoding)?,
             file.pack_size,
             file.unp_size,
             file.method,
@@ -476,52 +455,6 @@ fn info_rar15_40_verbose(
             sub.file.method,
             sub.file.block.flags
         );
-    }
-    Ok(())
-}
-
-fn info_rar50_terse(
-    path: &str,
-    archive: &rars::rar50::Archive,
-    options: ArchiveReadOptions<'_>,
-) -> CliResult<()> {
-    if let Some(metadata) = archive.main.archive_metadata() {
-        if let Some(name) = &metadata.name {
-            println!("  Archive name: {}", display_bytes_lossy(name));
-        }
-        if let Some(creation_time) = metadata.creation_time {
-            println!("  Created: {}", format_filetime_utc(creation_time));
-        }
-    }
-    let archive_comment = archive
-        .archive_comment_with_options(options)
-        .map_err(|err| format!("failed to decode archive comment '{path}': {err}"))?;
-    if let Some(comment) = &archive_comment {
-        print_comment("  ", comment);
-        warn_damaged_rar50_comment(path, archive, options);
-    }
-    print_entry_table(archive.files().map(|file| {
-        let mut name = display_text(file.name_lossy());
-        if let Some(redirection) = &file.redirection {
-            name.push_str(" → ");
-            name.push_str(&display_bytes_lossy(&redirection.target_name));
-        }
-        (file.unpacked_size, file.packed_size(), name)
-    }));
-    let suppressed_cmt = archive_comment.is_some();
-    let services: Vec<&[u8]> = archive
-        .services()
-        .filter_map(|service| {
-            if suppressed_cmt && service.name == b"CMT" {
-                None
-            } else {
-                Some(service.name.as_slice())
-            }
-        })
-        .collect();
-    if !services.is_empty() {
-        let names: Vec<String> = services.iter().map(|s| service_label(s)).collect();
-        println!("  Services: {}", names.join(", "));
     }
     Ok(())
 }
@@ -715,8 +648,6 @@ struct DamagedMembers<'p> {
     locked: AtomicUsize,
     /// Members `test` found with no name, which `x` cannot write.
     unnamed: AtomicUsize,
-    /// Names of members gone past whose output `x` has yet to drop.
-    failed: Mutex<Vec<Vec<u8>>>,
     /// The member `test` last started, not yet known to pass.
     testing: Mutex<Option<rars::ExtractedEntryMeta>>,
     /// One of our own callbacks failed, and its error ends the run.
@@ -733,7 +664,6 @@ impl<'p> DamagedMembers<'p> {
             count: AtomicUsize::new(0),
             locked: AtomicUsize::new(0),
             unnamed: AtomicUsize::new(0),
-            failed: Mutex::new(Vec::new()),
             testing: Mutex::new(None),
             callback_failed: AtomicBool::new(false),
         }
@@ -778,9 +708,11 @@ impl<'p> DamagedMembers<'p> {
             self.count.fetch_add(1, Ordering::Relaxed);
             return Ok(rars::ExtractionErrorAction::Continue);
         }
+        // A publish that failed after its member settled is told of at a later one.
+        let name = failed_entry_name(error).unwrap_or(&member.meta.name);
         eprintln!(
             "{}",
-            damaged_member_warning(self.path, &member.meta.name, error, &retry_hint(error))
+            damaged_member_warning(self.path, name, error, &retry_hint(error))
         );
         let count = if password_class {
             &self.locked
@@ -788,7 +720,6 @@ impl<'p> DamagedMembers<'p> {
             &self.count
         };
         count.fetch_add(1, Ordering::Relaxed);
-        lock(&self.failed).push(member.meta.name.clone());
         Ok(rars::ExtractionErrorAction::Continue)
     }
 
@@ -811,10 +742,6 @@ impl<'p> DamagedMembers<'p> {
                 print_ok_entry(&entry);
             }
         }
-    }
-
-    fn take_failed(&self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut *lock(&self.failed))
     }
 
     /// Notes that one of our callbacks failed, so its error is not gone past.
@@ -847,13 +774,13 @@ impl KeptBroken {
     /// Opens a member's output, noting it if there is one to keep.
     fn open(
         &self,
-        state: &mut ExtractOutputState<'_>,
+        engine: &mut ExtractEngine<'_>,
         meta: &rars::ExtractedEntryMeta,
     ) -> rars::Result<Box<dyn Write + Send>> {
         *lock(&self.open) = None;
-        let outputs = state.outputs.len();
-        let writer = state.open_entry(meta)?;
-        if state.outputs.len() > outputs {
+        let outputs = engine.opened();
+        let writer = engine.open_settled(meta)?;
+        if engine.opened() > outputs {
             *lock(&self.open) = Some(meta.name.clone());
         }
         Ok(writer)
@@ -1103,21 +1030,24 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
         .first()
         .map(DetectedArchive::family)
         .ok_or("no archive parts provided")?;
-    let state = RefCell::new(ExtractOutputState::new(
-        &out_dir,
-        overwrite,
-        in_place,
-        args.flatten,
-        family,
-    ));
+    let mut engine = ExtractEngine::new(&out_dir, overwrite, in_place, args.flatten, family);
+    output::print_engine_warnings(&mut engine);
+    if args.ignore_attributes {
+        engine.ignore_modes();
+    }
+    engine.symlinks(args.symlinks.into());
+    engine.mark_of_the_web(&archives[0], args.mark_of_the_web.into());
     let kept = KeptBroken::default();
+    let mut options = args
+        .read_options
+        .options(password_bytes(&password), scratch.as_ref());
+    if options.legacy_name_encoding == Some(LegacyNameEncoding::Detect) {
+        options.legacy_name_encoding = rars::detect_volume_legacy_name_encoding(&archives);
+    }
     let mut skipped = 0;
     for run in &runs {
         skipped += skip_incomplete_members(&paths[run.clone()], &mut archives[run.clone()]);
     }
-    let options = args
-        .read_options
-        .options(password_bytes(&password), scratch.as_ref());
     let mut passed_over = PassedOver::default();
     for run in runs {
         let (paths, archives) = (&paths[run.clone()], &archives[run]);
@@ -1126,17 +1056,15 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
         let handler =
             |member: &rars::ArchiveMember, error: &rars::Error| damaged.handle(member, error);
         let options = options.with_member_error_handler(&handler);
-        let result = if archives.len() == 1 {
-            extract_single_archive(&archives[0], options, &state, &damaged)
-        } else {
-            extract_volume_archives(archives, options, &state, &damaged)
-        };
-        state.borrow_mut().discard_failed(&damaged.take_failed());
+        let result = extract_archives(archives, options, &mut engine, &damaged)
+            .and_then(|()| engine.queued_failure());
         passed_over += damaged.passed_over();
         result
-            .inspect_err(|err| {
+            .inspect_err(|_| {
                 // Keep verified predecessors; retain the extraction error if publication fails.
-                let _ = state.borrow_mut().publish_before_failure(err);
+                if let Err(failure) = engine.publish_verified_and_wait() {
+                    eprintln!("warning: {failure}");
+                }
             })
             .map_err(|err| {
                 classify_rars_error(err, |err| {
@@ -1156,12 +1084,11 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
                 })
             })?;
     }
-    let state = state.into_inner();
-    let skipped_links = state.skipped_links;
-    let skipped_unnamed = state.skipped_unnamed;
+    let skipped_links = engine.skipped_links();
+    let skipped_unnamed = engine.skipped_unnamed();
     // Publishing the last members writes them where they belong, and can
     // fail as writing any member can.
-    let outputs = state.publish().map_err(|err| {
+    let outputs = engine.publish().map_err(|err| {
         classify_rars_error(err, |err| {
             format!(
                 "failed to write extracted entry to '{}': {err}{}",
@@ -1214,1307 +1141,67 @@ fn cmd_extract(mut args: ExtractArgs) -> CliResult<()> {
     truncated_result(&truncated)
 }
 
-type Selection<'a> = dyn Fn(&rars::ExtractedEntryMeta) -> bool + 'a;
-
-/// Where files stage in a staging storage walked by descriptor.
-const STAGED_FILES: &str = "files";
-/// Where links stage in a staging storage walked by descriptor.
-const STAGED_LINKS: &str = "links";
-
-/// A file staged under a name of its own in a directory held open.
-struct Staged {
-    dir: rars::output_tree::FileDir,
-    name: std::ffi::OsString,
-    /// Whether it took its early metadata as it closed: see [`output::StagedFile`].
-    early_set: Arc<AtomicBool>,
+/// One run of `x` over the engine, as [`DamagedMembers`] sees its callbacks.
+struct RunOutputs<'r, 'e, 'p> {
+    engine: &'r mut ExtractEngine<'e>,
+    damaged: &'r DamagedMembers<'p>,
 }
 
-/// What a member opened by descriptor leaves to do once it verifies.
-enum Pending {
-    /// Publish the file it staged.
-    Staged(Staged),
-    /// Finish the file it wrote in place.
-    InPlace(InPlace),
-    /// Record the directory it made in place, whose identity this is.
-    InPlaceDirectory(FileIdentity),
-}
-
-/// A file written in place through the output tree.
-struct InPlace {
-    /// The file, once the library is done writing it: see [`rars::output_tree::HeldFile`].
-    file: Arc<std::sync::OnceLock<fs::File>>,
-    /// The directory it is in.
-    dir: FileIdentity,
-    /// The permission bits it was created with; `None` if it was there already.
-    created_mode: Option<u32>,
-    /// Its identity, under `Always`: a later member that reaches it by
-    /// another name must not write over it.
-    identity: Option<FileIdentity>,
-}
-
-type PublishReport<'a> = dyn FnMut(&ExtractedOutput) + 'a;
-
-struct ExtractOutputState<'a> {
-    out_dir: &'a Path,
-    overwrite: OverwritePolicy,
-    in_place: bool,
-    flatten: bool,
-    flat_names: rars::output_staging::FlatNames,
-    renames: rars::output_staging::RenameCounters,
-    family: rars::ArchiveFamily,
-    legacy_name_encoding: Option<rars::filename::LegacyNameEncoding>,
-    outputs: Vec<ExtractedOutput>,
-    planned_paths: HashSet<PathBuf>,
-    /// Where each stored path's latest output is now, for links to resolve.
-    /// Built from `outputs` when a link or a discard first needs it, and
-    /// kept up to date from then on: most archives have neither.
-    created_paths: Option<HashMap<PathBuf, PathBuf>>,
-    staging: Option<ExtractionStaging>,
-    /// The output directory, walked by descriptor where the platform allows.
-    out_tree: Option<OutputTree>,
-    /// The staging storage, walked the same way; present only with `out_tree`.
-    /// Files stage there under names of their own in [`STAGED_FILES`], and
-    /// links under their own paths in [`STAGED_LINKS`].
-    staging_tree: Option<OutputTree>,
-    /// [`STAGED_FILES`], once a file has staged there, and its path.
-    staging_files: Option<(rars::output_tree::FileDir, PathBuf)>,
-    /// Names taken in [`STAGED_FILES`].
-    staged_count: u64,
-    /// Which permission bits files created in [`STAGED_FILES`] keep.
-    created_modes: output::CreatedModes,
-    staged_paths: Vec<PathBuf>,
-    /// For each staged path, what its member opened by descriptor left to do.
-    staged_files: Vec<Option<Pending>>,
-    /// Whether files created in place in a directory with given permission
-    /// bits have them, as [`output::CreatedModes`] says for staged files.
-    in_place_modes: HashMap<(FileIdentity, u32), bool>,
-    hardlink_targets: HashMap<PathBuf, PathBuf>,
-    staged_redirections: HashSet<PathBuf>,
-    staged_directories: HashSet<FileIdentity>,
-    directory_times: Vec<(PathBuf, std::time::SystemTime)>,
-    /// Outputs before this index have been moved to their destinations.
-    published: usize,
-    published_identities: HashSet<FileIdentity>,
-    /// Where staged outputs were published, once a hard link may need to find one.
-    published_paths: HashMap<PathBuf, PathBuf>,
-    skipped_links: usize,
-    /// Members whose header gives no name: decoded and checked, never written.
-    skipped_unnamed: usize,
-    /// Leaves a file already at its destination alone instead of failing (`unrars -o-`).
-    skip_existing: bool,
-    /// Lets members that land on one path overwrite each other with
-    /// [`OverwritePolicy::Always`], as flattening does (`unrars -o+`).
-    overwrite_repeats: bool,
-    /// Members `skip_existing` left alone.
-    kept_existing: usize,
-    /// Members outside this set are decoded but not written.
-    selected: Option<Box<Selection<'a>>>,
-    /// Told about each output once it is verified and in place.
-    on_published: Option<Box<PublishReport<'a>>>,
-    /// The library says when each member it opened has verified, rather than
-    /// opening the next one only once it has: see [`Self::settle`].
-    settling: bool,
-    /// While `settling`, outputs before this index have verified.
-    settled: usize,
-    /// While `settling`, what each member opened and not yet settled left.
-    unsettled: VecDeque<Opened>,
-}
-
-/// What opening a member left, until it settles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Opened {
-    /// A staged output.
-    Output,
-    /// Nothing to publish; `unnamed` if left out for having no name.
-    Nothing { unnamed: bool },
-    /// The open failed.
-    Refused,
-}
-
-impl<'a> ExtractOutputState<'a> {
-    fn new(
-        out_dir: &'a Path,
-        overwrite: OverwritePolicy,
-        in_place: bool,
-        flatten: bool,
-        family: rars::ArchiveFamily,
-    ) -> Self {
-        Self {
-            out_dir,
-            overwrite,
-            in_place,
-            flatten,
-            flat_names: Default::default(),
-            renames: Default::default(),
-            family,
-            legacy_name_encoding: None,
-            outputs: Vec::new(),
-            planned_paths: HashSet::new(),
-            created_paths: None,
-            staging: None,
-            out_tree: None,
-            staging_tree: None,
-            staging_files: None,
-            staged_count: 0,
-            created_modes: Default::default(),
-            staged_paths: Vec::new(),
-            staged_files: Vec::new(),
-            in_place_modes: HashMap::new(),
-            hardlink_targets: HashMap::new(),
-            staged_redirections: HashSet::new(),
-            staged_directories: HashSet::new(),
-            directory_times: Vec::new(),
-            published: 0,
-            published_identities: HashSet::new(),
-            published_paths: HashMap::new(),
-            skipped_links: 0,
-            skipped_unnamed: 0,
-            skip_existing: false,
-            overwrite_repeats: false,
-            kept_existing: 0,
-            selected: None,
-            on_published: None,
-            settling: false,
-            settled: 0,
-            unsettled: VecDeque::new(),
-        }
-    }
-
-    /// Whether the next run's members settle explicitly. Outputs left from an
-    /// earlier run have verified.
-    fn settle_explicitly(&mut self, settling: bool) {
-        self.settling = settling;
-        self.settled = self.outputs.len();
-        self.unsettled.clear();
-    }
-
-    /// Opens a member's output, when its members settle explicitly.
-    fn open_settled(
-        &mut self,
-        meta: &rars::ExtractedEntryMeta,
-    ) -> rars::Result<Box<dyn Write + Send>> {
-        let outputs = self.outputs.len();
-        let opened = self.open_entry(meta);
-        self.unsettled.push_back(match &opened {
-            Ok(_) if self.outputs.len() > outputs => Opened::Output,
-            Ok(_) => Opened::Nothing {
-                unnamed: meta.name.is_empty(),
-            },
-            Err(_) => Opened::Refused,
-        });
-        opened
-    }
-
-    /// The library is done with the oldest member opened and not settled.
-    /// A verified member's output now counts as verified and is published,
-    /// so a failure to publish it is its own; a failed one's is dropped.
-    /// Returns whether its open had failed.
-    fn settle(&mut self, verified: bool) -> rars::Result<bool> {
-        let opened = self
-            .unsettled
-            .pop_front()
-            .expect("the library settles only members it opened");
-        match opened {
-            Opened::Refused => return Ok(true),
-            Opened::Output if !verified => {
-                self.discard_output(self.settled);
-                return Ok(false);
-            }
-            Opened::Nothing { .. } if !verified => return Ok(false),
-            Opened::Nothing { unnamed: true } => {
-                eprintln!("warning: skipping a member with no name");
-                self.skipped_unnamed += 1;
-            }
-            Opened::Output | Opened::Nothing { .. } => {}
-        }
-        self.publish_verified()?;
-        if opened == Opened::Output {
-            // Every member before this one is published now, as it is when
-            // a member opens without settling.
-            let output = &self.outputs[self.settled];
-            if let Some(time) = directory_time(&output.path, &output.meta)? {
-                self.directory_times.push(time);
-            }
-            self.settled += 1;
-            self.publish_verified()?;
-        }
-        Ok(false)
-    }
-
-    /// Outputs from `published` up to this one are verified.
-    fn verified_end(&self) -> usize {
-        if self.settling {
-            self.settled
-        } else {
-            self.outputs.len()
-        }
-    }
-
-    /// Drops an output that is not to be published, and what it staged.
-    fn discard_output(&mut self, index: usize) {
-        self.created_paths();
-        self.outputs.remove(index);
-        let staged = self.staged_paths.remove(index);
-        self.staged_files.remove(index);
-        self.hardlink_targets.remove(&staged);
-        self.staged_redirections.remove(&staged);
-        if let Some(created) = &mut self.created_paths {
-            created.retain(|_, path| *path != staged);
-        }
-        if !self.in_place {
-            let _ = fs::remove_file(&staged);
-        }
-    }
-
-    // Decode names once at the filesystem boundary, retaining the archive's
-    // raw identity for errors and publication. RAR5 Unix hosts map to AttrSource::Unix.
-    fn entry_path(&self, meta: &rars::ExtractedEntryMeta) -> rars::Result<(Vec<u8>, PathBuf)> {
-        if self.family == rars::ArchiveFamily::Rar50Plus {
-            let path = rar50_output_relative_path(
-                &meta.name,
-                u64::from(meta.attr_source == rars::AttrSource::Unix),
-            )
-            .map_err(|_| rars::Error::InvalidHeader("unsafe archive path"))?;
-            Ok((meta.name.clone(), path))
-        } else {
-            let name = rars::filename::decoded_name(
-                &meta.name,
-                meta.name_is_unicode,
-                self.legacy_name_encoding,
-            )?
-            .into_owned();
-            let path = output::output_relative_path(&name)
-                .map_err(|_| rars::Error::InvalidHeader("unsafe archive path"))?;
-            Ok((name, path))
-        }
-    }
-
-    fn open_entry(
-        &mut self,
-        meta: &rars::ExtractedEntryMeta,
-    ) -> rars::Result<Box<dyn Write + Send>> {
-        // Settling, members opened before this one can still be unverified.
-        if self.verified_end() == self.outputs.len() {
-            self.publish_verified()?;
-        }
-        if self.unnamed(meta) {
-            return Ok(Box::new(std::io::sink()));
-        }
-        let (name, stored) = self.entry_path(meta)?;
-        if self.flatten && meta.is_directory {
-            return Ok(Box::new(std::io::sink()));
-        }
-        let relative = self.output_relative(&stored);
-        let (destination, existing) = self
-            .checked_destination(&relative)
-            .map_err(|error| output::refused_path(error, &meta.name))?;
-        if self.passed_over(meta, &destination, existing.as_ref()) {
-            return Ok(Box::new(std::io::sink()));
-        }
-        self.claim_flat_name(&relative, &meta.name)?;
-        self.reserve_output_path(destination.clone())?;
-        // Settling, members before this one may not be published yet: the
-        // time is taken when it settles.
-        if !self.settling {
-            self.remember_directory_time(&destination, meta)?;
-        }
-        self.prepare_staged_path(&destination, meta.is_directory, existing.as_ref())?;
-        let by_descriptor = self.in_place && self.in_place_tree()?;
-        let (path, writer) = match &mut self.staging_tree {
-            Some(tree) => {
-                // Each member stages under a name of its own, so only
-                // publishing it can meet another member's output.
-                let index = self.staged_count;
-                self.staged_count += 1;
-                let name = std::ffi::OsString::from(index.to_string());
-                if self.staging_files.is_none() {
-                    let dir = tree.file_dir(Path::new(STAGED_FILES))?;
-                    let staging = self.staging.as_ref().expect("staging exists");
-                    self.staging_files = Some((dir, staging.root.join(STAGED_FILES)));
-                }
-                let (dir, root) = self.staging_files.as_ref().expect("made above");
-                let path = root.join(&name);
-                let (writer, staged): (Box<dyn Write + Send>, _) = if meta.is_directory {
-                    // Publishing creates it.
-                    (Box::new(std::io::sink()), None)
-                } else {
-                    let dir = dir.clone();
-                    let (file, early_set) = if self.settling {
-                        // Created where it is written: the library may
-                        // write it on another thread.
-                        output::StagedFile::deferred(
-                            dir.clone(),
-                            name.clone(),
-                            meta,
-                            self.created_modes.clone(),
-                        )
-                    } else {
-                        output::StagedFile::new(
-                            dir.clone(),
-                            name.clone(),
-                            meta,
-                            self.created_modes.clone(),
-                        )?
-                    };
-                    let staged = Staged {
-                        dir,
-                        name,
-                        early_set,
-                    };
-                    (Box::new(file), Some(staged))
-                };
-                self.staged_paths.push(path);
-                self.staged_files.push(staged.map(Pending::Staged));
-                (None, writer)
-            }
-            None if by_descriptor => {
-                let (path, writer) =
-                    self.open_in_place(&relative, destination.clone(), meta, existing.as_ref())?;
-                (Some(path), writer)
-            }
-            None => {
-                let policy = self.staged_policy();
-                let root = match &self.staging {
-                    Some(staging) if !self.in_place => &staging.root,
-                    _ => self.out_dir,
-                };
-                let (path, writer) = open_output_writer(
-                    root,
-                    &relative,
-                    meta.is_directory,
-                    policy,
-                    &mut self.renames,
-                )?;
-                self.record_staged_path(&path, meta.is_directory)?;
-                (Some(path), writer)
-            }
+impl rars::extract_engine::Outputs for RunOutputs<'_, '_, '_> {
+    fn open(&mut self, meta: &rars::ExtractedEntryMeta) -> rars::Result<Box<dyn Write + Send>> {
+        let opened = match self.damaged.keep_broken {
+            Some(kept) => kept.open(self.engine, meta),
+            None => self.engine.open_settled(meta),
         };
-        // In place, `Rename` chose the name when it opened.
-        let path = match path {
-            Some(path) if self.in_place => path,
-            _ => destination,
-        };
-        if let Some(created) = &mut self.created_paths {
-            let staged = self.staged_paths.last().expect("staged above");
-            created.insert(stored.clone(), staged.clone());
-        }
-        self.outputs.push(ExtractedOutput {
-            name,
-            stored,
-            path,
-            meta: meta.clone(),
-            restore_metadata: true,
-        });
-        Ok(writer)
+        self.damaged.callback(opened)
     }
 
-    fn create_link(
+    fn settle(&mut self, outcome: Settled) -> rars::Result<()> {
+        // `--keep-broken` is what turns salvage on, so a member kept broken is kept.
+        let verified = outcome != Settled::Failed;
+        // A failed open ends the run once the members before it settle.
+        if self.damaged.callback(self.engine.settle(verified))? {
+            self.damaged.callback_failed.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn link(
         &mut self,
         meta: &rars::ExtractedEntryMeta,
         link: rars::ExtractedLink<'_>,
     ) -> rars::Result<()> {
-        if self.settling && !self.unsettled.is_empty() {
-            return Err(rars::Error::InvalidArgument(
-                "a link was reported before the members ahead of it settled",
-            ));
+        if let Some(kept) = self.damaged.keep_broken {
+            kept.close();
         }
-        self.publish_verified()?;
-        if self.unnamed(meta) {
-            return Ok(());
-        }
-        let (name, stored) = self.entry_path(meta)?;
-        let relative = self.output_relative(&stored);
-        let destination = output::checked_output_path(self.out_dir, &relative)
-            .map_err(|error| refused_output(error, &meta.name))?;
-        if self.passed_over(meta, &destination, None) {
-            return Ok(());
-        }
-        let Some(target) = rars::output_links::link_target(
-            self.out_dir,
-            &relative,
-            meta,
-            link,
-            self.family,
-            self.flatten,
-        )?
-        else {
-            eprintln!("{}", output::skipped_link_warning(&name, link.target()));
-            self.skipped_links += 1;
-            return Ok(());
-        };
-        self.claim_flat_name(&relative, &meta.name)?;
-        self.reserve_output_path(destination.clone())?;
-        self.prepare_staged_path(&destination, false, None)?;
-        let mut staging = self.staging_root().to_path_buf();
-        if self.staging_tree.is_some() {
-            staging.push(STAGED_LINKS);
-        }
-        self.created_paths();
-        let policy = self.staged_policy();
-        let created_paths = self.created_paths.as_mut().expect("built above");
-        let created = create_link_output(
-            &staging,
-            &relative,
-            &target,
-            link,
-            policy,
-            created_paths,
-            &mut self.renames,
-        );
-        if self.in_place {
-            // Made by path, which can remove a directory the walks hold.
-            if let Some(tree) = &mut self.out_tree {
-                tree.forget();
-            }
-        }
-        let (path, restore_metadata) = created?;
-        if matches!(link, rars::ExtractedLink::HardLink { .. }) {
-            let source = output::link_source_path(&target, created_paths)?;
-            self.hardlink_targets
-                .insert(path.clone(), source.to_path_buf());
-        }
-        created_paths.insert(stored.clone(), path.clone());
-        self.record_staged_path(&path, false)?;
-        self.staged_redirections.insert(path.clone());
-        self.outputs.push(ExtractedOutput {
-            name,
-            stored,
-            path: if self.in_place { path } else { destination },
-            meta: meta.clone(),
-            restore_metadata,
-        });
-        // The library reports a link once every member before it has settled.
-        if self.settling && self.unsettled.is_empty() {
-            self.settled = self.outputs.len();
-        }
-        Ok(())
+        self.damaged.callback(self.engine.create_link(meta, link))
     }
 
-    /// Whether a member has no name to write it under, as when its header's
-    /// name field starts with a NUL. Like UnRAR, extraction leaves it out;
-    /// its data is still decoded, so a solid stream stays in step.
-    fn unnamed(&mut self, meta: &rars::ExtractedEntryMeta) -> bool {
-        if !meta.name.is_empty() {
-            return false;
-        }
-        if self.settling {
-            // Warned about once it settles, in archive order.
-            return true;
-        }
-        eprintln!("warning: skipping a member with no name");
-        self.skipped_unnamed += 1;
-        true
+    fn can_open_ahead(&self) -> bool {
+        self.engine.can_open_ahead()
     }
 
-    fn output_relative<'p>(&self, stored: &'p Path) -> std::borrow::Cow<'p, Path> {
-        if self.flatten {
-            rars::output_staging::flat_relative(stored).into()
-        } else {
-            stored.into()
-        }
+    fn written_elsewhere(&mut self, elsewhere: bool) {
+        self.engine.written_elsewhere(elsewhere);
     }
 
-    /// Where outputs stage: the extraction storage, or in place the output directory.
-    fn staging_root(&self) -> &Path {
-        match &self.staging {
-            Some(staging) if !self.in_place => &staging.root,
-            _ => self.out_dir,
-        }
-    }
-
-    /// Builds [`Self::created_paths`] if nothing has needed it yet: each
-    /// stored path maps to where its latest output is now.
-    fn created_paths(&mut self) {
-        if self.created_paths.is_some() {
-            return;
-        }
-        let mut created = HashMap::new();
-        for (index, output) in self.outputs.iter().enumerate() {
-            let at = match self.staged_paths.get(index) {
-                Some(staged) if index >= self.published => staged,
-                _ => &output.path,
-            };
-            created.insert(output.stored.clone(), at.clone());
-        }
-        self.created_paths = Some(created);
-    }
-
-    fn claim_flat_name(&mut self, relative: &Path, member: &[u8]) -> rars::Result<()> {
-        if !self.flatten {
-            return Ok(());
-        }
-        self.flat_names
-            .claim(relative, member, self.overwrite)
-            .map_err(|error| refused_output(error, member))
-    }
-
-    /// Whether a later member may land where an earlier one did: beside it,
-    /// or over it when flattening or [`Self::overwrite_repeats`] allows.
-    fn repeats_allowed(&self) -> bool {
-        self.overwrite == OverwritePolicy::Rename
-            || ((self.flatten || self.overwrite_repeats)
-                && self.overwrite == OverwritePolicy::Always)
-    }
-
-    /// Where a member goes, refusing a symlink on the way. With the output
-    /// directory open by descriptor, also what is there now; except in a
-    /// directory this run made, where nothing was before it began. There a
-    /// path this run used already is caught as it is reserved, or as it is
-    /// published, which refuses anything else put there meanwhile.
-    fn checked_destination(
-        &mut self,
-        relative: &Path,
-    ) -> rars::Result<(PathBuf, Option<TreeEntry>)> {
-        if self.out_tree.is_none() {
-            self.out_tree = OutputTree::open(self.out_dir)?;
-        }
-        let Some(tree) = self.out_tree.as_mut() else {
-            return Ok((
-                rars::filename::checked_output_path(self.out_dir, relative)?,
-                None,
-            ));
-        };
-        // Skipping existing files needs to see this run's own directories.
-        let entry = if self.skip_existing {
-            tree.lstat(relative)?
-        } else {
-            tree.lstat_unless_created(relative)?
-        };
-        match entry {
-            TreeEntry::Symlink => Err(rars::Error::UnsafePath(
-                "unsafe archive path crosses symlink",
-            )),
-            entry => Ok((self.out_dir.join(relative), Some(entry))),
-        }
-    }
-
-    /// Whether a member is left unwritten: not selected, or kept out by an existing file,
-    /// including one an earlier member is writing.
-    fn passed_over(
-        &mut self,
-        meta: &rars::ExtractedEntryMeta,
-        destination: &Path,
-        existing: Option<&TreeEntry>,
-    ) -> bool {
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| !selected(meta))
-        {
-            return true;
-        }
-        let kept = self.skip_existing
-            && !meta.is_directory
-            && (self.planned_paths.contains(destination)
-                || match existing {
-                    Some(entry) => *entry != TreeEntry::Missing,
-                    None => fs::symlink_metadata(destination).is_ok(),
-                });
-        self.kept_existing += usize::from(kept);
-        kept
-    }
-
-    fn reserve_output_path(&mut self, path: PathBuf) -> rars::Result<()> {
-        if !self.planned_paths.insert(path)
-            && !((self.flatten || self.overwrite_repeats)
-                && self.overwrite != OverwritePolicy::Never)
-        {
-            return Err(rars::Error::InvalidHeader(
-                "multiple archive entries map to the same output path",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Checks a member may stage for `destination`, and readies the
-    /// [`Self::staging_root`] it stages under. `existing` is what the output
-    /// tree found at `destination`; without a tree, the checks go by path.
-    fn prepare_staged_path(
-        &mut self,
-        destination: &Path,
-        directory: bool,
-        existing: Option<&TreeEntry>,
-    ) -> rars::Result<()> {
-        if !directory
-            && self.overwrite == OverwritePolicy::Never
-            && match existing {
-                Some(entry) => *entry != TreeEntry::Missing,
-                None => fs::symlink_metadata(destination).is_ok(),
-            }
-        {
-            // As publishing it would find, if it opened before the
-            // directory there was made.
-            if let Some(TreeEntry::Directory(identity)) = existing {
-                if self.made_here(identity) {
-                    return Err(rars::Error::InvalidHeader(
-                        "multiple archive entries map to the same output path",
-                    ));
-                }
-            }
-            return Err(
-                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "File exists").into(),
-            );
-        }
-        if self.in_place {
-            // A collision would otherwise overwrite an earlier member before any check.
-            let ours = |identity: &FileIdentity| {
-                // A directory a walk made for an earlier member's path is
-                // the run's own, but a directory member may land on it.
-                if directory {
-                    self.published_identities.contains(identity)
-                } else {
-                    self.made_here(identity)
-                }
-            };
-            let ours = match existing {
-                Some(TreeEntry::Directory(identity) | TreeEntry::Other(identity)) => ours(identity),
-                Some(_) => false,
-                None => FileIdentity::of(destination).is_ok_and(|identity| ours(&identity)),
-            };
-            if ours && !self.repeats_allowed() {
-                return Err(rars::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
-            }
-            return Ok(());
-        }
-        if self.staging.is_none() {
-            let staging = ExtractionStaging::new(self.out_dir)?;
-            if self.out_tree.is_none() {
-                self.out_tree = OutputTree::open(self.out_dir)?;
-            }
-            if let Some(out_tree) = &mut self.out_tree {
-                self.staging_tree = OutputTree::open(&staging.root)?;
-                if let Some(staging_tree) = &self.staging_tree {
-                    out_tree.forbid(staging_tree.identity());
-                }
-            }
-            self.staging = Some(staging);
-        }
-        let root = &self.staging.as_ref().expect("staging exists").root;
-        // The output tree refused the storage on its walk to the destination.
-        if existing.is_none() {
-            self.staging
-                .as_ref()
-                .expect("staging exists")
-                .reject_alias(destination)?;
-        }
-        let relative = destination
-            .strip_prefix(self.out_dir)
-            .map_err(|_| rars::Error::InvalidHeader("unsafe archive path"))?;
-        if destination.starts_with(root) {
-            return Err(rars::Error::InvalidHeader(
-                "archive path conflicts with extraction storage",
-            ));
-        }
-        // With a staging tree nothing stages at its own path: publishing
-        // finds any collision.
-        if self.staging_tree.is_none() {
-            let staged = root.join(relative);
-            let collides = match fs::symlink_metadata(&staged) {
-                Ok(metadata) => {
-                    !metadata.is_dir()
-                        || !directory
-                        || self
-                            .staged_directories
-                            .contains(&FileIdentity::of(&staged)?)
-                }
-                Err(_) => false,
-            };
-            if collides {
-                return Err(rars::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether this run published or made the directory `identity`.
-    fn made_here(&self, identity: &FileIdentity) -> bool {
-        self.published_identities.contains(identity)
-            || self
-                .out_tree
-                .as_ref()
-                .is_some_and(|tree| tree.created(identity))
-    }
-
-    /// Whether members are written in place through [`Self::out_tree`],
-    /// creating the output directory and opening it if need be.
-    fn in_place_tree(&mut self) -> rars::Result<bool> {
-        if self.out_tree.is_none() && rars::output_tree::AVAILABLE {
-            fs::create_dir_all(self.out_dir)?;
-            self.out_tree = OutputTree::open(self.out_dir)?;
-        }
-        Ok(self.out_tree.is_some())
-    }
-
-    /// Opens a member at its destination, relative to the output directory
-    /// opened by descriptor, by the overwrite policy. Never follows a
-    /// symlink, and never writes through a hard link or anything but a
-    /// regular file. `existing` is what [`Self::checked_destination`] found
-    /// there. Returns where it was opened.
-    fn open_in_place(
-        &mut self,
-        relative: &Path,
-        destination: PathBuf,
-        meta: &rars::ExtractedEntryMeta,
-        existing: Option<&TreeEntry>,
-    ) -> rars::Result<(PathBuf, Box<dyn Write + Send>)> {
-        let tree = self.out_tree.as_mut().expect("opened by in_place_tree");
-        let refuse = |error| output::refused_path(error, &meta.name);
-        if meta.is_directory {
-            let identity = tree.create_dirs(relative).map_err(refuse)?;
-            self.staged_paths.push(destination.clone());
-            self.staged_files
-                .push(Some(Pending::InPlaceDirectory(identity)));
-            return Ok((destination, Box::new(std::io::sink())));
-        }
-        let (dir, dir_identity) = tree.parent_dir(relative).map_err(refuse)?;
-        // Nothing was in a directory this run made before it began: a name
-        // taken there was taken by this run, or by something racing it.
-        let fresh = tree.created(&dir_identity);
-        let name = relative.file_name().expect("output path has a name");
-        let mode = output::create_mode(meta);
-        let repeated =
-            || rars::Error::InvalidHeader("multiple archive entries map to the same output path");
-        // Only `Always` opens what is there, so only it needs to know which
-        // files this run wrote.
-        let tracked = self.overwrite == OverwritePolicy::Always && !self.repeats_allowed();
-        let (path, file, created_mode, identity) = match self.overwrite {
-            OverwritePolicy::Never => match dir.create_file(name, mode) {
-                Ok(file) => (destination, file, Some(mode), None),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // In a directory this run made, another member's
-                    // output, as publishing a staged file would say.
-                    // Elsewhere, what the checks before opening would have
-                    // said, had it been there then.
-                    if fresh {
-                        return Err(repeated());
-                    }
-                    return Err(match dir.entry(name)? {
-                        TreeEntry::Symlink => refuse(rars::Error::UnsafePath(
-                            "unsafe archive path crosses symlink",
-                        )),
-                        TreeEntry::Directory(identity) if self.made_here(&identity) => repeated(),
-                        _ => error.into(),
-                    });
-                }
-                Err(error) => return Err(error.into()),
-            },
-            OverwritePolicy::Rename => {
-                let (path, file) = dir.create_numbered(&destination, mode, &mut self.renames)?;
-                (path, file, Some(mode), None)
-            }
-            OverwritePolicy::Always => {
-                let created = match existing {
-                    Some(TreeEntry::Missing) => match dir.create_file(name, mode) {
-                        Ok(file) => Some(file),
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            if fresh && tracked {
-                                return Err(repeated());
-                            }
-                            None
-                        }
-                        Err(error) => return Err(error.into()),
-                    },
-                    _ => None,
-                };
-                match created {
-                    Some(file) => {
-                        let identity = tracked
-                            .then(|| rars::output_tree::file_identity(&file))
-                            .transpose()?;
-                        (destination, file, Some(mode), identity)
-                    }
-                    None => {
-                        let opened = dir.open_in_place(name, mode)?;
-                        if tracked && self.made_here(&opened.identity) {
-                            return Err(repeated());
-                        }
-                        if opened.len > 0 {
-                            opened.file.set_len(0)?;
-                        }
-                        (destination, opened.file, None, Some(opened.identity))
-                    }
-                }
-            }
-        };
-        let (writer, done) = rars::output_tree::HeldFile::new(file);
-        self.staged_paths.push(path.clone());
-        self.staged_files.push(Some(Pending::InPlace(InPlace {
-            file: done,
-            dir: dir_identity,
-            created_mode,
-            identity,
-        })));
-        Ok((path, Box::new(writer)))
-    }
-
-    /// Finishes a file written in place once it has verified: records its
-    /// identity and sets its time and mode through its descriptor. If it
-    /// can't, they wait for the end and are set by path.
-    fn finish_in_place(&mut self, pending: InPlace) {
-        let InPlace {
-            file,
-            dir,
-            created_mode,
-            identity,
-        } = pending;
-        if let Some(identity) = identity {
-            self.published_identities.insert(identity);
-        }
-        let output = &mut self.outputs[self.published];
-        // A writer the library still holds keeps the file to itself.
-        let (Some(file), Some((modified, mode))) =
-            (file.get(), output::early_file_metadata(output))
-        else {
-            return;
-        };
-        let modes = &mut self.in_place_modes;
-        let set = (|| {
-            if let Some(modified) = modified {
-                file.set_modified(modified)?;
-            }
-            if let Some(mode) = mode {
-                // Created with its mode, it keeps it unless the umask or the
-                // directory's default ACL cleared some.
-                let kept = created_mode == Some(mode)
-                    && *modes
-                        .entry((dir, mode))
-                        .or_insert_with(|| output::has_mode(file, mode));
-                if !kept {
-                    output::set_file_mode(file, mode)?;
-                }
-            }
-            std::io::Result::Ok(())
-        })();
-        output.restore_metadata &= set.is_err();
-    }
-
-    /// Staged outputs are always new files; in-place ones follow the caller's policy.
-    fn staged_policy(&self) -> OverwritePolicy {
-        if self.in_place {
-            self.overwrite
-        } else {
-            OverwritePolicy::Never
-        }
-    }
-
-    fn record_staged_path(&mut self, path: &Path, directory: bool) -> rars::Result<()> {
-        if directory {
-            self.staged_directories.insert(FileIdentity::of(path)?);
-        }
-        self.staged_paths.push(path.to_path_buf());
-        self.staged_files.push(None);
-        Ok(())
-    }
-
-    fn remember_directory_time(
-        &mut self,
-        destination: &Path,
-        meta: &rars::ExtractedEntryMeta,
-    ) -> rars::Result<()> {
-        if let Some(time) = directory_time(destination, meta)? {
-            self.directory_times.push(time);
-        }
-        Ok(())
-    }
-
-    /// Move every verified staged output to its destination. Unless members
-    /// settle explicitly, the library extracts them one at a time and verifies
-    /// each before asking for the next output, so everything staged before a
-    /// new callback has passed its checksum. Publishing here keeps verified
-    /// members when a later one fails and holds few members in staging.
-    fn publish_verified(&mut self) -> rars::Result<()> {
-        // Publish new inodes rather than truncating any existing hard-link target.
-        while self.published < self.verified_end() {
-            if self.in_place {
-                // Checked and written at its destination when it was opened.
-                match self.staged_files[self.published].take() {
-                    Some(Pending::InPlace(pending)) => self.finish_in_place(pending),
-                    Some(Pending::InPlaceDirectory(identity)) => {
-                        self.published_identities.insert(identity);
-                    }
-                    _ => {
-                        let staged = self.staged_paths[self.published].clone();
-                        self.record_identity(&staged)?;
-                    }
-                }
-                self.report_published();
-                self.published += 1;
-                continue;
-            }
-            // Never needed again once it is published.
-            let staged = std::mem::take(&mut self.staged_paths[self.published]);
-            if !self.publish_by_descriptor(&staged)? {
-                self.publish_by_path(&staged)?;
-            }
-            let output = &self.outputs[self.published];
-            // Later redirections resolve this entry at its published location.
-            if let Some(created) = &mut self.created_paths {
-                if created.get(&output.stored) == Some(&staged) {
-                    created.insert(output.stored.clone(), output.path.clone());
-                }
-            }
-            // A hard link staged before this was published finds it here.
-            if !self.hardlink_targets.is_empty() {
-                self.published_paths.insert(staged, output.path.clone());
-            }
-            self.report_published();
-            self.published += 1;
-        }
-        Ok(())
-    }
-
-    /// Publishes a staged file or directory relative to the open output
-    /// directories. `false` leaves it to [`Self::publish_by_path`]: there are
-    /// no open directories, it is a redirection, or the filesystem cannot
-    /// rename it into place.
-    fn publish_by_descriptor(&mut self, staged: &Path) -> rars::Result<bool> {
-        let repeats_allowed = self.repeats_allowed();
-        let (Some(out_tree), Some(_)) = (&mut self.out_tree, &self.staging_tree) else {
-            return Ok(false);
-        };
-        if self.staged_redirections.contains(staged) {
-            return Ok(false);
-        }
-        let output = &mut self.outputs[self.published];
-        let destination = &output.path;
-        let relative = destination
-            .strip_prefix(self.out_dir)
-            .map_err(|_| rars::Error::InvalidHeader("unsafe archive path"))?;
-        let name = &output.meta.name;
-        let refuse = |error| output::refused_path(error, name);
-        let directory = output.meta.is_directory;
-        // Under `Never` an existing file already stops the rename, so only
-        // `Always` needs to know which files this run wrote.
-        let tracked = !repeats_allowed && self.overwrite == OverwritePolicy::Always;
-        let repeated = || {
-            Err(rars::Error::InvalidHeader(
-                "multiple archive entries map to the same output path",
-            ))
-        };
-        if directory {
-            // Creating a directory already there changes nothing.
-            let identity = match out_tree.create_dirs(relative) {
-                Ok(identity) => identity,
-                Err(error) => {
-                    let ours = |identity| self.published_identities.contains(&identity);
-                    if !repeats_allowed
-                        && out_tree
-                            .identity_of(relative)
-                            .is_ok_and(|identity| identity.is_some_and(ours))
-                    {
-                        return repeated();
-                    }
-                    return Err(refuse(error));
-                }
-            };
-            if !self.published_identities.insert(identity) && !repeats_allowed {
-                return repeated();
-            }
-            return Ok(true);
-        }
-        if tracked {
-            if let Some(identity) = out_tree.identity_of(relative).map_err(refuse)? {
-                if self.published_identities.contains(&identity) || out_tree.created(&identity) {
-                    return repeated();
-                }
-            }
-        }
-        let Some(Pending::Staged(staged)) = &self.staged_files[self.published] else {
-            return Ok(false);
-        };
-        let early = output::early_file_metadata(output);
-        if let (Some((modified, mode)), false) = (early, staged.early_set.load(Ordering::Acquire)) {
-            staged.dir.set_metadata(&staged.name, modified, mode)?;
-        }
-        let published = staged
-            .dir
-            .publish(
-                &staged.name,
-                out_tree,
-                relative,
-                destination,
-                self.overwrite,
-                &mut self.renames,
-            )
-            .map_err(|error| match error {
-                // Opening it refused anything already there, so another
-                // member was published there since.
-                rars::Error::Io(error)
-                    if error.kind == std::io::ErrorKind::AlreadyExists
-                        && self.overwrite == OverwritePolicy::Never =>
-                {
-                    rars::Error::InvalidHeader(
-                        "multiple archive entries map to the same output path",
-                    )
-                }
-                error => refuse(error),
-            })?;
-        let Some(published) = published else {
-            return Ok(false);
-        };
-        if tracked {
-            if let Some(identity) = out_tree.identity_of(relative).map_err(refuse)? {
-                self.published_identities.insert(identity);
-            }
-        }
-        output.path = published;
-        // Set on the staged file, which keeps them through the rename.
-        output.restore_metadata &= early.is_none();
-        Ok(true)
-    }
-
-    fn publish_by_path(&mut self, staged: &Path) -> rars::Result<()> {
-        // Whatever this changes, the open directories no longer describe.
-        if let Some(tree) = &mut self.out_tree {
-            tree.forget();
-        }
-        let output = &self.outputs[self.published];
-        let name = &output.meta.name;
-        let relative = output
-            .path
-            .strip_prefix(self.out_dir)
-            .map_err(|_| rars::Error::InvalidHeader("unsafe archive path"))?;
-        let destination = output::checked_output_path(self.out_dir, relative)
-            .map_err(|error| refused_output(error, name))?;
-        // The alias check resolves the destination already when it exists.
-        let existing = match &self.staging {
-            Some(staging) => staging
-                .reject_alias(&destination)?
-                .and_then(|resolved| FileIdentity::resolved(resolved).ok()),
-            None => FileIdentity::of(&destination).ok(),
-        };
-        if let Some(identity) = existing {
-            if self.published_identities.contains(&identity) && !self.repeats_allowed() {
-                return Err(rars::Error::InvalidHeader(
-                    "multiple archive entries map to the same output path",
-                ));
-            }
-        }
-        if fs::symlink_metadata(staged)?.is_dir() {
-            fs::create_dir_all(&destination)?;
-        } else {
-            fs::create_dir_all(destination.parent().expect("validated path has parent"))?;
-            let output = &self.outputs[self.published];
-            let relative = output
-                .path
-                .strip_prefix(self.out_dir)
-                .map_err(|_| rars::Error::InvalidHeader("unsafe archive path"))?;
-            output::checked_output_path(self.out_dir, relative)
-                .map_err(|error| refused_output(error, &output.meta.name))?;
-            if self.overwrite == OverwritePolicy::Always
-                && self.staged_redirections.contains(staged)
-            {
-                match fs::symlink_metadata(&destination) {
-                    Ok(metadata) if metadata.is_dir() => fs::remove_dir(&destination)?,
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            // A hard link's target was published before the link was staged.
-            let hardlink_target = self
-                .hardlink_targets
-                .get(staged)
-                .map(|target| self.published_paths.get(target).unwrap_or(target).as_path());
-            let published = output::publish_verified_output(
-                staged,
-                &destination,
-                self.overwrite,
-                hardlink_target,
-                &mut self.renames,
-            )?;
-            self.outputs[self.published].path = published;
-        }
-        let destination = self.outputs[self.published].path.clone();
-        self.record_identity(&destination)
-    }
-
-    fn report_published(&mut self) {
-        if let Some(report) = &mut self.on_published {
-            report(&self.outputs[self.published]);
-        }
-    }
-
-    // Symlinks may be dangling; their destination entries were reserved on open.
-    fn record_identity(&mut self, destination: &Path) -> rars::Result<()> {
-        if let Ok(identity) = FileIdentity::of(destination) {
-            if !fs::symlink_metadata(destination)?.file_type().is_symlink() {
-                self.published_identities.insert(identity);
-            }
-        }
-        Ok(())
-    }
-
-    /// Drops the output of members the library failed on and went past. It
-    /// reports a failure before it opens the next output, so only the last
-    /// output staged can be such a member's. In place, what it wrote stays.
-    fn discard_failed(&mut self, failed: &[Vec<u8>]) {
-        if self.settling {
-            // Dropped as they settled.
-            return;
-        }
-        for name in failed {
-            if self.outputs.len() == self.published
-                || self.outputs.last().map(|output| &output.meta.name) != Some(name)
-            {
-                continue;
-            }
-            self.created_paths();
-            self.outputs.pop();
-            let staged = self
-                .staged_paths
-                .pop()
-                .expect("every output has a staged path");
-            self.staged_files.pop();
-            self.hardlink_targets.remove(&staged);
-            self.staged_redirections.remove(&staged);
-            if let Some(created) = &mut self.created_paths {
-                created.retain(|_, path| *path != staged);
-            }
-            if !self.in_place {
-                let _ = fs::remove_file(&staged);
-            }
-        }
-    }
-
-    /// Keep what verified before `error`. The library reports a failure before
-    /// asking for another output, so the last staged member is verified only
-    /// when the error names a different entry. Without a name it is discarded.
-    fn publish_before_failure(&mut self, error: &rars::Error) -> rars::Result<()> {
-        if self.settling {
-            while self.outputs.len() > self.settled {
-                self.discard_output(self.outputs.len() - 1);
-            }
-            return self.publish_verified();
-        }
-        let last_verified = matches!(
-            (
-                failed_entry_name(error),
-                self.outputs.last().map(|output| &output.meta.name)
-            ),
-            (Some(failed), Some(last)) if failed != last.as_slice()
-        );
-        if !last_verified && self.outputs.len() > self.published {
-            self.outputs.pop();
-        }
-        self.publish_verified()
-    }
-
-    /// Publish the final member once the whole extraction call has succeeded.
-    fn publish(mut self) -> rars::Result<Vec<ExtractedOutput>> {
-        self.publish_verified()?;
-        for (path, modified) in &self.directory_times {
-            rars::output_times::set_modified_time(path, *modified)?;
-        }
-        Ok(std::mem::take(&mut self.outputs))
+    fn opens_in_parallel(&mut self, parallel: bool) {
+        self.engine.opens_in_parallel(parallel);
     }
 }
 
-/// The time to restore on a directory member with none of its own: the one
-/// already at `destination`, before extraction changes it.
-fn directory_time(
-    destination: &Path,
-    meta: &rars::ExtractedEntryMeta,
-) -> rars::Result<Option<(PathBuf, std::time::SystemTime)>> {
-    if !meta.is_directory || meta.modified.is_some() {
-        return Ok(None);
-    }
-    match fs::metadata(destination) {
-        Ok(metadata) if metadata.is_dir() => {
-            Ok(Some((destination.to_path_buf(), metadata.modified()?)))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn extract_single_archive(
-    archive: &DetectedArchive,
-    options: ArchiveReadOptions<'_>,
-    state: &RefCell<ExtractOutputState<'_>>,
-    damaged: &DamagedMembers<'_>,
-) -> rars::Result<()> {
-    state.borrow_mut().legacy_name_encoding = options.legacy_name_encoding;
-    // In place, a member opened after a failure would already be at its
-    // destination. Flattened, a member can stage where an earlier one is
-    // still staged. Both keep opening each member once the last verified.
-    let one_at_a_time = state.borrow().in_place || state.borrow().flatten;
-    if let (DetectedArchive::Rar50Plus(archive), false) = (archive, one_at_a_time) {
-        // Members are written on workers, so each is verified only once the
-        // library settles it.
-        state.borrow_mut().settle_explicitly(true);
-        return rars::output_links::extract_rar50_settled_with_links(
-            archive,
-            options,
-            |meta| state.borrow_mut().open_settled(meta),
-            |meta, link| damaged.callback(state.borrow_mut().create_link(meta, link)),
-            |_, verified| {
-                // A failed open ends the run once the members before it settle.
-                if damaged.callback(state.borrow_mut().settle(verified))? {
-                    damaged.callback_failed.store(true, Ordering::Relaxed);
-                }
-                Ok(())
-            },
-        );
-    }
-    state.borrow_mut().settle_explicitly(false);
-    archive.extract_with_links(
-        options,
-        |meta| open_after_damage(state, damaged, meta),
-        |meta, link| link_after_damage(state, damaged, meta, link),
-    )
-}
-
-fn extract_volume_archives(
+fn extract_archives(
     archives: &[DetectedArchive],
     options: ArchiveReadOptions<'_>,
-    state: &RefCell<ExtractOutputState<'_>>,
+    engine: &mut ExtractEngine<'_>,
     damaged: &DamagedMembers<'_>,
 ) -> rars::Result<()> {
-    state.borrow_mut().legacy_name_encoding = options.legacy_name_encoding;
-    state.borrow_mut().settle_explicitly(false);
-    extract_volumes_with_links(
-        archives,
-        options,
-        |meta| open_after_damage(state, damaged, meta),
-        |meta, link| link_after_damage(state, damaged, meta, link),
-    )
-}
-
-/// Opens a member's output once any failed member before it is dropped.
-fn open_after_damage(
-    state: &RefCell<ExtractOutputState<'_>>,
-    damaged: &DamagedMembers<'_>,
-    meta: &rars::ExtractedEntryMeta,
-) -> rars::Result<Box<dyn Write>> {
-    let mut state = state.borrow_mut();
-    state.discard_failed(&damaged.take_failed());
-    let opened = match damaged.keep_broken {
-        Some(kept) => kept.open(&mut state, meta),
-        None => state.open_entry(meta),
-    };
-    damaged
-        .callback(opened)
-        .map(|writer| writer as Box<dyn Write>)
-}
-
-fn link_after_damage(
-    state: &RefCell<ExtractOutputState<'_>>,
-    damaged: &DamagedMembers<'_>,
-    meta: &rars::ExtractedEntryMeta,
-    link: rars::ExtractedLink<'_>,
-) -> rars::Result<()> {
-    let mut state = state.borrow_mut();
-    state.discard_failed(&damaged.take_failed());
-    if let Some(kept) = damaged.keep_broken {
-        kept.close();
+    engine.legacy_name_encoding(options.legacy_name_encoding);
+    let outputs = Mutex::new(RunOutputs { engine, damaged });
+    match archives {
+        [archive] => rars::extract_engine::extract_archive(archive, options, None, &outputs),
+        volumes => rars::extract_engine::extract_volumes(volumes, options, &outputs),
     }
-    damaged.callback(state.create_link(meta, link))
 }
 
 fn validate_extract_destination(out_dir: &Path) -> CliResult<()> {
@@ -2582,31 +1269,10 @@ fn looks_like_archive_path(path: &Path) -> CliResult<bool> {
     Ok(ArchiveReader::detect(&bytes).is_ok())
 }
 
-/// Which of the two in-memory legacy writers a target uses. RAR 5 and RAR 7
-/// return through the streaming engine before this is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddWritePlan {
-    Rar13,
-    Rar15To40,
-}
-
-impl AddWritePlan {
-    fn for_target(target: ArchiveVersion) -> CliResult<Self> {
-        match target {
-            ArchiveVersion::Rar14 => Ok(Self::Rar13),
-            ArchiveVersion::Rar15
-            | ArchiveVersion::Rar20
-            | ArchiveVersion::Rar29
-            | ArchiveVersion::Rar30
-            | ArchiveVersion::Rar40 => Ok(Self::Rar15To40),
-            _ => Err(format!("unsupported writer target: {target:?}").into()),
-        }
-    }
-}
-
 struct AddCommand {
     password: Option<Password>,
     target: ArchiveVersion,
+    format_asked: bool,
     store: bool,
     compression_level: Option<u8>,
     dictionary_size: Option<usize>,
@@ -2632,12 +1298,25 @@ struct AddCommand {
     no_filter: bool,
     ppmd: bool,
     archive_path: PathBuf,
+    base_dir: Option<PathBuf>,
+    archive_prefix: Option<PathBuf>,
+    legacy_name_encoding: Option<LegacyNameEncoding>,
     input_paths: Vec<PathBuf>,
 }
 
 fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
+    let stdin = Path::new("-");
+    if args.files_from.as_deref() == Some(stdin)
+        && args.password.password_file.as_deref() == Some(stdin)
+    {
+        return Err(CliError::usage(
+            "--files-from and --password-file cannot both read stdin",
+        ));
+    }
     let password = resolve_password_args(&args.password)?;
-    let target = args.format.archive_version();
+    let target = args
+        .format
+        .map_or(ArchiveVersion::Rar50, cli::TargetFormat::archive_version);
     let mut store = args.store;
     let compression_level = args.level;
     if let Some(level) = compression_level {
@@ -2658,6 +1337,10 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
     if args.solid && store {
         return Err(CliError::usage("solid output requires compression"));
     }
+    let mut input_paths = args.files;
+    if let Some(list) = &args.files_from {
+        input_paths.extend(input::read_files_from(list)?);
+    }
     let e8_filter = if args.e8e9_filter {
         Some(true)
     } else if args.e8_filter {
@@ -2668,6 +1351,7 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
     Ok(AddCommand {
         password,
         target,
+        format_asked: args.format.is_some(),
         store,
         compression_level,
         dictionary_size: args.dict_size,
@@ -2693,14 +1377,20 @@ fn build_add_command(args: AddArgs) -> CliResult<AddCommand> {
         no_filter: args.no_filter,
         ppmd: args.ppmd,
         archive_path: args.archive,
-        input_paths: args.files,
+        base_dir: args.base_dir,
+        archive_prefix: args.archive_prefix,
+        legacy_name_encoding: args.legacy_name_encoding,
+        input_paths,
     })
 }
 
+const RAR13_VOLUME_INPUTS: &str = "RAR 1.3 volume sets hold one regular input file";
+
 fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
     let AddCommand {
-        password,
+        mut password,
         target,
+        format_asked,
         store,
         compression_level,
         dictionary_size,
@@ -2726,17 +1416,49 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
         no_filter,
         ppmd,
         archive_path,
+        base_dir,
+        archive_prefix,
+        legacy_name_encoding,
         input_paths,
     } = build_add_command(args)?;
-    if max_memory.is_some() && target.family() != rars::ArchiveFamily::Rar50Plus {
-        return Err(CliError::usage(
-            "--max-memory is supported only for RAR5/7 writers",
-        ));
-    }
     let input_paths = input_paths.as_slice();
+    let base_dir = base_dir.as_deref();
     let compress = !store;
 
     validate_archive_output_path(&archive_path)?;
+
+    let appending = append::exists(&archive_path)?;
+    if appending {
+        append::reject_settings(&[
+            ("--encrypt-headers", header_encryption),
+            ("--blake2sp", blake2sp),
+            ("--archive-name", archive_name.is_some()),
+            ("--volume-size", volume_size.is_some()),
+        ])?;
+    }
+    let (existing, kept_builder) = if appending {
+        // Turning an archive solid codes its kept members again; otherwise
+        // they keep their packed data where they can.
+        let (existing, builder) = append::open(&archive_path, &mut password, !solid, "add to")?;
+        (Some(existing), Some(builder))
+    } else {
+        (None, None)
+    };
+    // The archive keeps its own format. Within a family the version is the
+    // one its members need, so --format rar40 adds to an archive read as rar29.
+    let target = match &kept_builder {
+        Some(builder) => {
+            let kept = builder.format();
+            if format_asked && kept.family() != target.family() {
+                return Err(CliError::usage(format!(
+                    "--format {target} cannot be used to add to '{}', which is {kept}",
+                    archive_path.display()
+                )));
+            }
+            kept
+        }
+        None => target,
+    };
 
     // Everything the chosen format cannot do is refused here, before a single
     // input is read, and named by the flag that asked for it.
@@ -2793,6 +1515,7 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             (rars::WriterOption::ArchiveMetadata, archive_name.is_some()),
             (rars::WriterOption::Password, password.is_some()),
             (rars::WriterOption::MemoryLimit, memory_limit.is_some()),
+            (rars::WriterOption::MaxMemory, max_memory.is_some()),
             (rars::WriterOption::TempDir, temp_dir.is_some()),
         ],
     )?;
@@ -2812,220 +1535,184 @@ fn cmd_add(args: AddArgs, progress: CliProgress) -> CliResult<()> {
             "--encrypt-headers needs a --password to encrypt them with",
         ));
     }
+    let family = target.family();
     // The RAR 1.3 writer splits a single packed payload, so its sets hold one member.
-    if matches!(AddWritePlan::for_target(target), Ok(AddWritePlan::Rar13))
-        && volume_size.is_some()
-        && input_paths.len() != 1
-    {
+    let rar13_volumes = family == rars::ArchiveFamily::Rar13 && volume_size.is_some();
+    if rar13_volumes && input_paths.len() != 1 {
         return Err(RAR13_VOLUME_INPUTS.into());
     }
-    if matches!(target, ArchiveVersion::Rar50 | ArchiveVersion::Rar70) {
-        // Quick-open indexes plaintext headers, so the two cannot combine.
-        if quick_open && header_encryption {
-            return Err("RAR 5 quick-open cannot be combined with header encryption".into());
-        }
-        return write_plain_rar50_streaming(
-            input_paths,
-            &archive_path,
-            target,
-            if store { Some(0) } else { compression_level },
-            dictionary_size,
-            memory_limit,
-            max_memory,
-            temp_dir.as_deref(),
-            password_bytes(&password),
-            solid,
-            header_encryption,
-            recovery_percent,
-            rar50_filter_policy(no_filter, store, delta_filter, e8_filter, arm_filter),
-            quick_open,
-            blake2sp,
-            archive_comment.as_deref(),
-            file_comment.as_deref(),
-            archive_name.as_deref(),
-            volume_size.map(|size| size as u64),
-            &progress,
-        );
-    }
-    let write_plan = AddWritePlan::for_target(target)?;
 
-    // A large member written to a pipe, or into a RAR 1.3 set, is spooled;
-    // like RAR 5, beside the archive.
-    let default_temp = archive_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let temp_dir = temp_dir.as_deref().or(default_temp);
-    // Every legacy set is written a volume at a time.
-    if let Some(volume_size) = volume_size {
-        let resources = match temp_dir {
-            Some(directory) => rars::WriterResources::default().with_temp_dir(directory),
-            None => rars::WriterResources::default(),
-        };
-        return write_legacy_volumes(
-            LegacyVolumeWrite {
-                write_plan,
-                input_paths,
-                archive_path: &archive_path,
-                target,
-                compression_level,
-                dictionary_size,
-                password: password_bytes(&password),
-                solid,
-                header_encryption,
-                archive_comment: archive_comment.as_deref(),
-                file_comment: file_comment.as_deref(),
-                volume_size,
-                compress,
-                resources,
-            },
-            &progress,
-        );
+    if rar13_volumes {
+        let input = &input_paths[0];
+        let input = base_dir.map_or_else(|| input.clone(), |base| base.join(input));
+        if fs::symlink_metadata(&input).is_ok_and(|meta| !meta.is_file()) {
+            return Err(RAR13_VOLUME_INPUTS.into());
+        }
     }
 
     progress.spinner("Scanning inputs");
-    let inputs = collect_inputs(input_paths)?;
-    let total: u64 = inputs.iter().map(|entry| entry.size).sum();
-    progress.finish(format!(
-        "Found {} entries ({})",
-        inputs.len(),
-        indicatif::HumanBytes(total)
-    ));
-    progress.spinner(if compress {
-        "Preparing compression"
-    } else {
-        "Preparing archive"
+    // Only what was asked for is set on a kept archive's builder: the rest
+    // carries its own settings.
+    let kept_builder = kept_builder.map(|mut builder| {
+        if solid {
+            builder = builder.solid(true);
+        }
+        if quick_open {
+            builder = builder.quick_open(true);
+        }
+        if archive_comment.is_some() {
+            builder = builder.comment(archive_comment.clone());
+        }
+        if recovery_percent.is_some() {
+            builder = builder.recovery_percent(recovery_percent);
+        }
+        builder
     });
+    let mut builder = kept_builder.unwrap_or_else(|| {
+        rars::Builder::new(target)
+            .solid(solid)
+            .header_encryption(header_encryption)
+            .blake2sp(blake2sp)
+            .quick_open(quick_open)
+            .comment(archive_comment)
+            .archive_name(archive_name)
+            .recovery_percent(recovery_percent)
+            .volume_size(volume_size)
+    });
+    if compression_level.is_some() {
+        builder = builder.compression_level(compression_level);
+    }
+    if store {
+        builder = builder.store(true);
+    }
+    if let Some(size) = dictionary_size {
+        builder = builder.dictionary_size(Some(size as u64));
+    }
+    if let Some(password) = &password {
+        // A kept member's own encryption is set on it, so this reaches only
+        // the members added now.
+        builder = builder.password(Some(password.to_vec()));
+    }
+    let kept = builder.len();
+    let mut builder = builder
+        .filter_policy(filter_policy(
+            auto_filter,
+            no_filter,
+            delta_filter,
+            e8_filter,
+            itanium_filter,
+            rgb_filter,
+            audio_filter,
+            arm_filter,
+        ))
+        .compression_method(ppmd.then_some(rars::rar15_40::Rar29Method::Ppmd))
+        // add_inputs refuses duplicate names in one pass at the end; the
+        // builder's own check scans the queue for every member.
+        .allow_duplicate_names(true);
+    add_inputs(
+        &mut builder,
+        input_paths,
+        base_dir,
+        archive_prefix.as_deref(),
+    )?;
+    progress.finish(match builder.len() - kept {
+        1 => "Found 1 entry".to_owned(),
+        count => format!("Found {count} entries"),
+    });
+    if let Some(comment) = file_comment {
+        let password = password_bytes(&password);
+        let ids: Vec<_> = builder.member_ids().skip(kept).collect();
+        for id in ids {
+            builder.set_file_comment_by_id(id, Some(comment.clone()))?;
+            if family == rars::ArchiveFamily::Rar50Plus && password.is_some() {
+                // The member's data is encrypted; its comment stays readable.
+                builder.set_entry_encryption_by_id(id, password.map(<[u8]>::to_vec), None)?;
+            }
+        }
+    }
 
-    let coding = if store {
-        MemberCoding::Stored
-    } else if let Some(policy) = legacy_filter_policy(
-        target,
-        auto_filter,
-        no_filter,
-        delta_filter,
-        e8_filter,
-        itanium_filter,
-        rgb_filter,
-        audio_filter,
-    ) {
-        MemberCoding::Filtered(policy)
-    } else {
-        MemberCoding::Compressed
-    };
-    let mut features = FeatureSet::store_only();
-    features.solid = solid;
-    features.header_encryption = header_encryption;
-    let password = password_bytes(&password);
-    let mut resources = writer_resources(memory_limit);
-    if let Some(directory) = temp_dir {
+    // Spooling goes beside the archive unless --temp-dir says otherwise.
+    let default_temp = archive_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let mut resources = rars::WriterResources::default();
+    if let Some(limit) = memory_limit {
+        // Raising the limit only lets more jobs run at once; each job stays
+        // planned within the default, so the archive does not change.
+        resources = resources.with_memory_limit(limit as u64);
+    }
+    if let Some(limit) = max_memory {
+        resources = resources.with_max_memory_bytes(limit as u64);
+    }
+    if let Some(directory) = temp_dir.as_deref().or(default_temp) {
         resources = resources.with_temp_dir(directory);
     }
-    progress.bar("Compressing archive", total);
+    let rar50 = family == rars::ArchiveFamily::Rar50Plus;
+    if rar50 && recovery_percent.is_some() {
+        eprintln!("{RAR50_STRUCTURAL_RR_WARNING}");
+    }
+    // The writer's progress events carry the byte totals from here on.
+    progress.spinner(match (volume_size.is_some() && !rar50, compress) {
+        (true, true) => "Compressing volumes",
+        (true, false) => "Writing volumes",
+        (false, true) => "Preparing compression",
+        (false, false) => "Preparing archive",
+    });
 
-    write_archive_streaming(&archive_path, |output| {
-        let written = match write_plan {
-            AddWritePlan::Rar15To40 => {
-                let entries: Vec<_> = inputs
-                    .iter()
-                    .map(|input| rar15_streaming_entry(input, file_comment.as_deref(), password))
-                    .collect();
-                let mut options = Rar15WriterOptions::new(target, features);
-                if let Some(level) = compression_level {
-                    options = options.with_compression_level(level);
+    if let Some(mut existing) = existing {
+        existing.replace_same_named(&mut builder, legacy_name_encoding)?;
+        existing.write_over(
+            builder,
+            &archive_path,
+            password_bytes(&password),
+            temp_dir
+                .as_deref()
+                .or(default_temp)
+                .unwrap_or(Path::new(".")),
+            |builder, path| builder.write_to_path_with_resources(path, &resources, Some(&progress)),
+            |error| match error {
+                rars::Error::UnsupportedWriterOption { .. } => {
+                    add_plan::map_write_error(error, shape, &asked_filters)
                 }
-                if let Some(size) = dictionary_size {
-                    options = options.with_dictionary_size(size);
-                }
-                options = options.with_method(if ppmd {
-                    rars::rar15_40::Rar29Method::Ppmd
-                } else if coding.is_filtered() && !auto_filter && !no_filter {
-                    // A named filter is a request for that filter, not an
-                    // invitation to weigh it against another engine.
-                    rars::rar15_40::Rar29Method::Lz
-                } else {
-                    rars::rar15_40::Rar29Method::Auto
-                });
-                match output {
-                    ArchiveDestination::File(file) => rars::rar15_40::write_seekable_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        file,
-                    ),
-                    ArchiveDestination::Pipe(pipe) => rars::rar15_40::write_streaming_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        pipe,
-                    ),
-                }
-            }
-            AddWritePlan::Rar13 => {
-                let entries: Vec<_> = inputs
-                    .iter()
-                    .map(|input| {
-                        let entry =
-                            rars::rar13::StreamingEntry::new(input.name.clone(), input.source())
-                                .with_file_time(input.dos_time())
-                                .with_file_attr(input.file_attr);
-                        let entry = match file_comment.as_deref() {
-                            Some(comment) => entry.with_file_comment(comment.to_vec()),
-                            None => entry,
-                        };
-                        match password {
-                            Some(password) => entry.with_password(password.to_vec()),
-                            None => entry,
-                        }
-                    })
-                    .collect();
-                let mut options = Rar13WriterOptions::new(target, features);
-                if let Some(level) = compression_level {
-                    options = options.with_compression_level(level);
-                }
-                match output {
-                    ArchiveDestination::File(file) => rars::rar13::write_seekable_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        file,
-                    ),
-                    ArchiveDestination::Pipe(pipe) => rars::rar13::write_streaming_archive_to(
-                        &entries,
-                        options,
-                        coding.clone(),
-                        archive_comment.as_deref(),
-                        &resources,
-                        Some(&progress),
-                        pipe,
-                    ),
-                }
-            }
-        };
-        written.map_err(|error| add_plan::map_write_error(error, shape, &asked_filters))
-    })?;
-    progress.finish("100%");
+                other => other.into(),
+            },
+        )?;
+        progress.finish("Archive written");
+        eprintln!("updated {}", archive_path.display());
+        return Ok(());
+    }
+    let to_stdout = archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout");
+    if volume_size.is_some() {
+        if to_stdout {
+            return Err("volume sets cannot be written to stdout".into());
+        }
+        let paths =
+            builder.write_volumes_to_path(&archive_path, true, &resources, Some(&progress))?;
+        progress.finish("Volumes written");
+        print_created_volumes(&paths);
+        return Ok(());
+    }
+    let written = if to_stdout {
+        builder.write_to(&mut std::io::stdout(), &resources, Some(&progress))
+    } else {
+        builder.write_to_path_with_resources(&archive_path, &resources, Some(&progress))
+    };
+    if rar50 {
+        written?;
+        progress.finish("Archive written");
+    } else {
+        written.map_err(|error| add_plan::map_write_error(error, shape, &asked_filters))?;
+        progress.finish("100%");
+    }
     eprintln!("created {}", archive_path.display());
     Ok(())
 }
 
 /// The filter policy the flags ask for, or `None` when nothing filter-related
-/// was asked and the writer should choose for itself.
-///
-/// `--no-filter` only becomes a policy where there is a search to turn off. On
-/// RAR 1.3 to 2.0 there is none, so the flag asks for what already happens and
-/// passes without comment.
+/// was asked and the writer should choose for itself. Flags a format cannot
+/// honour have been refused already.
 #[allow(clippy::too_many_arguments)]
-fn legacy_filter_policy(
-    target: ArchiveVersion,
+fn filter_policy(
     auto_filter: bool,
     no_filter: bool,
     delta_filter: Option<usize>,
@@ -3033,629 +1720,34 @@ fn legacy_filter_policy(
     itanium_filter: bool,
     rgb_filter: Option<usize>,
     audio_filter: Option<usize>,
+    arm_filter: bool,
 ) -> Option<rars::FilterPolicy> {
-    use rars::{FilterKind, FilterSpec};
+    use rars::{FilterKind, FilterPolicy};
 
     let kind = if let Some(channels) = delta_filter {
         FilterKind::Delta { channels }
-    } else if e8_filter == Some(true) {
-        FilterKind::E8E9
-    } else if e8_filter == Some(false) {
-        FilterKind::E8
+    } else if let Some(include_e9) = e8_filter {
+        if include_e9 {
+            FilterKind::E8E9
+        } else {
+            FilterKind::E8
+        }
     } else if itanium_filter {
         FilterKind::Itanium
     } else if let Some(width) = rgb_filter {
         FilterKind::Rgb { width, pos_r: 0 }
     } else if let Some(channels) = audio_filter {
         FilterKind::Audio { channels }
+    } else if arm_filter {
+        FilterKind::Arm
     } else if auto_filter {
-        return Some(rars::FilterPolicy::Auto);
-    } else if no_filter
-        && rars::supports(
-            target,
-            rars::WriterOption::Filter,
-            rars::PlanShape::new().compressed(true),
-        )
-    {
-        return Some(rars::FilterPolicy::None);
+        return Some(FilterPolicy::Auto);
+    } else if no_filter {
+        return Some(FilterPolicy::None);
     } else {
         return None;
     };
-    Some(rars::FilterPolicy::Explicit(FilterSpec::whole(kind)))
-}
-
-const RAR13_VOLUME_INPUTS: &str = "RAR 1.3 volume sets hold one regular input file";
-
-/// What a legacy volume set needs.
-struct LegacyVolumeWrite<'a> {
-    write_plan: AddWritePlan,
-    input_paths: &'a [PathBuf],
-    archive_path: &'a Path,
-    target: ArchiveVersion,
-    compression_level: Option<u8>,
-    dictionary_size: Option<usize>,
-    password: Option<&'a [u8]>,
-    solid: bool,
-    header_encryption: bool,
-    archive_comment: Option<&'a [u8]>,
-    file_comment: Option<&'a [u8]>,
-    volume_size: usize,
-    compress: bool,
-    /// Where a large compressed RAR 1.3 member is packed before it is split.
-    resources: rars::WriterResources,
-}
-
-/// Every legacy set is written a volume at a time; members are read from
-/// their files as they are packed.
-fn write_legacy_volumes(plan: LegacyVolumeWrite<'_>, progress: &CliProgress) -> CliResult<()> {
-    progress.spinner("Scanning inputs");
-    let inputs = collect_inputs(plan.input_paths)?;
-    if matches!(plan.write_plan, AddWritePlan::Rar15To40) {
-        return write_rar15_legacy_volumes(&plan, &inputs, progress);
-    }
-    let [input] = inputs.as_slice() else {
-        return Err(RAR13_VOLUME_INPUTS.into());
-    };
-    if input.is_directory {
-        return Err(RAR13_VOLUME_INPUTS.into());
-    }
-    progress.finish(format!(
-        "Found 1 entry ({})",
-        indicatif::HumanBytes(input.size)
-    ));
-    let entry = rar13::StreamingEntry::new(input.name.clone(), input.source())
-        .with_file_time(input.dos_time())
-        .with_file_attr(input.file_attr);
-    // The plan has already refused both of these for a RAR 1.3 set; passing
-    // them on leaves the writer's own refusal as the backstop.
-    let entry = match plan.file_comment {
-        Some(comment) => entry.with_file_comment(comment.to_vec()),
-        None => entry,
-    };
-    let entry = match plan.password {
-        Some(password) => entry.with_password(password.to_vec()),
-        None => entry,
-    };
-    let mut options = Rar13WriterOptions::new(plan.target, plan.features());
-    if let Some(level) = plan.compression_level {
-        options = options.with_compression_level(level);
-    }
-    plan.write_volume_set(progress, input.size, |sink| {
-        rar13::write_volumes_to(
-            &entry,
-            options,
-            plan.coding(),
-            plan.volume_size,
-            sink,
-            &plan.resources,
-            Some(progress),
-        )
-    })
-}
-
-/// Stored members copy straight from their sources; a compressed one is held only while it is coded.
-fn write_rar15_legacy_volumes(
-    plan: &LegacyVolumeWrite<'_>,
-    inputs: &[input::LazyInput],
-    progress: &CliProgress,
-) -> CliResult<()> {
-    let total: u64 = inputs.iter().map(|input| input.size).sum();
-    progress.finish(format!(
-        "Found {} entries ({})",
-        inputs.len(),
-        indicatif::HumanBytes(total)
-    ));
-    let entries: Vec<_> = inputs
-        .iter()
-        .map(|input| rar15_streaming_entry(input, plan.file_comment, plan.password))
-        .collect();
-    let mut options = Rar15WriterOptions::new(plan.target, plan.features());
-    if let Some(level) = plan.compression_level {
-        options = options.with_compression_level(level);
-    }
-    if let Some(size) = plan.dictionary_size {
-        options = options.with_dictionary_size(size);
-    }
-    plan.write_volume_set(progress, total, |sink| {
-        rars::rar15_40::write_volumes_with_comment_to(
-            &entries,
-            options,
-            plan.coding(),
-            plan.archive_comment,
-            plan.volume_size,
-            sink,
-            &plan.resources,
-            Some(progress),
-        )
-    })
-}
-
-fn rar15_streaming_entry(
-    input: &input::LazyInput,
-    file_comment: Option<&[u8]>,
-    password: Option<&[u8]>,
-) -> rars::rar15_40::StreamingEntry {
-    let entry = rars::rar15_40::StreamingEntry::new(input.name.clone(), input.source())
-        .with_file_time(input.dos_time())
-        .with_file_attr(rar15_file_attr(input.unix_mode, input.file_attr))
-        .with_host_os(RAR15_HOST_NATIVE);
-    let entry = match file_comment {
-        Some(comment) => entry.with_file_comment(comment.to_vec()),
-        None => entry,
-    };
-    match password {
-        Some(password) => entry.with_password(password.to_vec()),
-        None => entry,
-    }
-}
-
-impl LegacyVolumeWrite<'_> {
-    fn features(&self) -> FeatureSet {
-        let mut features = FeatureSet::store_only();
-        features.solid = self.solid;
-        features.header_encryption = self.header_encryption;
-        features
-    }
-
-    fn coding(&self) -> MemberCoding {
-        if self.compress {
-            MemberCoding::Compressed
-        } else {
-            MemberCoding::Stored
-        }
-    }
-
-    /// Hands volumes to disk as `write` finishes each one, and names the set
-    /// once it is complete.
-    fn write_volume_set(
-        &self,
-        progress: &CliProgress,
-        total: u64,
-        write: impl FnOnce(&mut CliVolumeSink<'_>) -> rars::Result<()>,
-    ) -> CliResult<()> {
-        progress.bar(
-            if self.compress {
-                "Compressing volumes"
-            } else {
-                "Writing volumes"
-            },
-            total,
-        );
-        let mut sink = CliVolumeSink::new(self.archive_path, |first, index, _| {
-            volume_part_path(first, index)
-        });
-        let result = write(&mut sink);
-        let paths = sink.finish(result)?;
-        progress.finish("Volumes written");
-        print_created_volumes(&paths);
-        Ok(())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_plain_rar50_streaming(
-    input_paths: &[PathBuf],
-    archive_path: &Path,
-    target: ArchiveVersion,
-    compression_level: Option<u8>,
-    dictionary_size: Option<usize>,
-    memory_limit: Option<usize>,
-    max_memory: Option<usize>,
-    temp_dir: Option<&Path>,
-    password: Option<&[u8]>,
-    solid: bool,
-    header_encryption: bool,
-    recovery_percent: Option<u64>,
-    filter_policy: rars::rar50::FilterPolicy,
-    quick_open: bool,
-    blake2sp: bool,
-    archive_comment: Option<&[u8]>,
-    file_comment: Option<&[u8]>,
-    archive_name: Option<&[u8]>,
-    volume_size: Option<u64>,
-    progress: &CliProgress,
-) -> CliResult<()> {
-    progress.spinner("Scanning inputs");
-    let inputs = collect_inputs(input_paths)?;
-    let total: u64 = inputs.iter().map(|entry| entry.size).sum();
-    progress.finish(format!(
-        "Found {} entries ({})",
-        inputs.len(),
-        indicatif::HumanBytes(total)
-    ));
-    let entries: Vec<_> = inputs
-        .into_iter()
-        .map(|entry| {
-            let source = entry.source();
-            let mtime = entry.unix_seconds();
-            let name = if cfg!(unix) {
-                rars::filename::encode_rar50(&entry.name).into_owned()
-            } else {
-                entry.name
-            };
-            let entry = rars::rar50::ArchiveEntry::new(name, source)
-                .with_directory(entry.is_directory)
-                .with_mtime(mtime)
-                .with_attributes(u64::from(
-                    entry
-                        .unix_mode
-                        .unwrap_or_else(|| u32::from(entry.file_attr)),
-                ))
-                .with_host_os(RAR50_HOST_NATIVE);
-            let entry = match file_comment {
-                Some(comment) => entry.with_service(rars::rar50::ServiceEntry::new(
-                    b"CMT".to_vec(),
-                    comment.to_vec(),
-                )),
-                None => entry,
-            };
-            match password {
-                Some(password) => entry.with_password(password.to_vec()),
-                None => entry,
-            }
-        })
-        .collect();
-    let mut features = FeatureSet::store_only();
-    features.header_encryption = header_encryption;
-    features.solid = solid;
-    features.quick_open = quick_open;
-    features.blake2sp = blake2sp;
-    let mut options = rars::rar50::WriterOptions::new(target, features);
-    if let Some(level) = compression_level {
-        options = options.with_compression_level(level);
-    }
-    if let Some(size) = dictionary_size {
-        options = options.with_dictionary_size(size as u64);
-    }
-    let default_temp = archive_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let mut resources = writer_resources(memory_limit);
-    if let Some(limit) = max_memory {
-        resources = resources.with_max_memory_bytes(limit as u64);
-    }
-    if let Some(directory) = temp_dir.or(default_temp) {
-        resources = resources.with_temp_dir(directory);
-    }
-    if recovery_percent.is_some() {
-        eprintln!("{RAR50_STRUCTURAL_RR_WARNING}");
-    }
-    let metadata = archive_name.map(|name| rars::rar50::ArchiveMetadataEntry {
-        name: Some(name),
-        creation_time: Some(current_filetime()),
-    });
-    let extras = streaming_extras(recovery_percent, filter_policy, archive_comment, metadata);
-    progress.spinner("Preparing compression");
-    progress.bar("Compressing archive", total);
-    if let Some(volume_size) = volume_size {
-        if archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout") {
-            return Err("volume sets cannot be written to stdout".into());
-        }
-        let mut sink = CliVolumeSink::new(archive_path, rar50_volume_part_path);
-        let result = rars::rar50::write_streaming_volumes_with_progress(
-            &entries,
-            options,
-            extras,
-            volume_size,
-            &mut sink,
-            &resources,
-            Some(progress),
-        );
-        let paths = sink.finish(result)?;
-        progress.finish("Volumes written");
-        print_created_volumes(&paths);
-        return Ok(());
-    }
-    write_archive_streaming(archive_path, |output| {
-        match output {
-            ArchiveDestination::File(file) => rars::rar50::write_seekable_archive_with_progress(
-                &entries,
-                options,
-                extras.clone(),
-                &resources,
-                Some(progress),
-                file,
-            ),
-            ArchiveDestination::Pipe(pipe) => rars::rar50::write_streaming_archive_with_progress(
-                &entries,
-                options,
-                extras.clone(),
-                &resources,
-                Some(progress),
-                pipe,
-            ),
-        }?;
-        Ok(())
-    })?;
-    progress.finish("Archive written");
-    eprintln!("created {}", archive_path.display());
-    Ok(())
-}
-
-/// Writes each volume to a temporary file, then renames the set once the
-/// number of volumes is known, since that decides how the parts are numbered.
-/// Only a volume that replaces an existing file is synced.
-struct CliVolumeSink<'a> {
-    first_path: &'a Path,
-    temporaries: Vec<PathBuf>,
-    /// Names part `index` of a set of `total`.
-    part_path: fn(&Path, usize, usize) -> CliResult<PathBuf>,
-}
-
-impl<'a> CliVolumeSink<'a> {
-    fn new(first_path: &'a Path, part_path: fn(&Path, usize, usize) -> CliResult<PathBuf>) -> Self {
-        Self {
-            first_path,
-            temporaries: Vec::new(),
-            part_path,
-        }
-    }
-
-    fn finish(self, result: rars::Result<()>) -> CliResult<Vec<PathBuf>> {
-        self.finish_with_rename(result, |source, destination| {
-            fs::rename(source, destination)
-        })
-    }
-
-    fn finish_with_rename(
-        self,
-        result: rars::Result<()>,
-        mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-    ) -> CliResult<Vec<PathBuf>> {
-        result?;
-        let paths = (0..self.temporaries.len())
-            .map(|index| (self.part_path)(self.first_path, index, self.temporaries.len()))
-            .collect::<CliResult<Vec<_>>>()?;
-        // Check every destination before moving any existing archive out of the way.
-        for path in &paths {
-            match fs::symlink_metadata(path) {
-                Ok(meta) if meta.is_dir() => {
-                    return Err(
-                        format!("volume destination '{}' is a directory", path.display()).into(),
-                    )
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        // A volume that replaces an existing one is synced first, as a single
-        // archive is; a new one is not.
-        for (temporary, path) in self.temporaries.iter().zip(&paths) {
-            rars::publish::sync_staged_if_replacing(temporary, path)?;
-        }
-        let mut backups = Vec::new();
-        let mut published = 0;
-        let publication = (|| -> CliResult<()> {
-            for path in &paths {
-                match fs::symlink_metadata(path) {
-                    Ok(_) => {
-                        let (backup, file) = create_streaming_archive_temp(path)?;
-                        drop(file);
-                        if let Err(error) = fs::rename(path, &backup) {
-                            let _ = fs::remove_file(&backup);
-                            return Err(error.into());
-                        }
-                        backups.push((path.clone(), backup));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            for (temporary, path) in self.temporaries.iter().zip(&paths) {
-                rename(temporary, path)?;
-                published += 1;
-            }
-            Ok(())
-        })();
-        if let Err(error) = publication {
-            // A volume set cannot be published atomically. Recover from ordinary
-            // rename failures; if recovery itself fails, retain backups and report
-            // their locations instead of deleting the user's previous archives.
-            let mut failures = Vec::new();
-            for path in paths[..published].iter().rev() {
-                if let Err(error) = fs::remove_file(path) {
-                    failures.push(format!("cannot remove '{}': {error}", path.display()));
-                }
-            }
-            for (path, backup) in backups.iter().rev() {
-                if let Err(error) = fs::rename(backup, path) {
-                    failures.push(format!(
-                        "cannot restore '{}': {error}; backup retained at '{}'",
-                        path.display(),
-                        backup.display()
-                    ));
-                }
-            }
-            if failures.is_empty() {
-                return Err(error);
-            }
-            return Err(format!(
-                "{error}; volume rollback incomplete: {}",
-                failures.join("; ")
-            )
-            .into());
-        }
-        let mut cleanup_errors = Vec::new();
-        for (_, backup) in backups {
-            if let Err(error) = fs::remove_file(&backup) {
-                cleanup_errors.push(format!("'{}': {error}", backup.display()));
-            }
-        }
-        if !cleanup_errors.is_empty() {
-            return Err(format!(
-                "volumes published, but cannot remove backups: {}",
-                cleanup_errors.join("; ")
-            )
-            .into());
-        }
-        Ok(paths)
-    }
-}
-
-impl Drop for CliVolumeSink<'_> {
-    fn drop(&mut self) {
-        for temporary in &self.temporaries {
-            let _ = fs::remove_file(temporary);
-        }
-    }
-}
-
-impl rars::rar50::VolumeSink for CliVolumeSink<'_> {
-    fn expect_volumes(&mut self, total: u64) -> rars::Result<()> {
-        // Names only get harder to form as the index grows.
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
-        for index in [0, total.saturating_sub(1)] {
-            (self.part_path)(self.first_path, index, total)
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn start_volume(&mut self, index: u64) -> rars::Result<Box<dyn rars::rar50::VolumeOutput>> {
-        // Refuse a name that cannot exist before writing a volume that would need it.
-        let part = usize::try_from(index).unwrap_or(usize::MAX);
-        (self.part_path)(self.first_path, part, part.saturating_add(1))
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let base = self
-            .first_path
-            .with_file_name(format!("rars-volume-{index:06}"));
-        // Exclusive creation prevents concurrent writers from sharing or
-        // truncating each other's staging files, even within one process.
-        let (temporary, file) = create_streaming_archive_temp(&base)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        self.temporaries.push(temporary);
-        Ok(Box::new(file))
-    }
-}
-
-/// Archive-level options for a streaming write.
-/// RAR 5 looks for a data filter by default, because it usually pays and the
-/// cost is compression time rather than memory. That holds for solid archives
-/// too, which choose filters run by run. Stored members are not compressed at
-/// all, so they take none.
-fn rar50_filter_policy(
-    no_filter: bool,
-    store: bool,
-    delta_filter: Option<usize>,
-    e8_filter: Option<bool>,
-    arm_filter: bool,
-) -> rars::rar50::FilterPolicy {
-    use rars::rar50::{FilterKind, FilterPolicy};
-    if let Some(channels) = delta_filter {
-        return FilterPolicy::explicit(FilterKind::Delta { channels });
-    }
-    if let Some(include_e9) = e8_filter {
-        return FilterPolicy::explicit(if include_e9 {
-            FilterKind::E8E9
-        } else {
-            FilterKind::E8
-        });
-    }
-    if arm_filter {
-        return FilterPolicy::explicit(FilterKind::Arm);
-    }
-    if no_filter || store {
-        return FilterPolicy::None;
-    }
-    FilterPolicy::Auto
-}
-
-/// Quick open is deliberately absent: it rides on the feature set, which is
-/// what `validate_plan` reads, and saying it twice is how the streaming writer
-/// came to accept it in one place and drop it in the other.
-fn streaming_extras<'a>(
-    recovery_percent: Option<u64>,
-    filter_policy: rars::rar50::FilterPolicy,
-    comment: Option<&'a [u8]>,
-    metadata: Option<rars::rar50::ArchiveMetadataEntry<'a>>,
-) -> rars::rar50::ArchiveExtras<'a> {
-    let mut extras = rars::rar50::ArchiveExtras::default()
-        .with_recovery_percent(recovery_percent)
-        .with_filter_policy(filter_policy);
-    if let Some(comment) = comment {
-        extras = extras.with_comment(comment);
-    }
-    if let Some(metadata) = metadata {
-        extras = extras.with_metadata(metadata);
-    }
-    extras
-}
-
-/// Writes an archive to its final path through a temporary file, so a write
-/// that fails part way leaves no half-finished archive behind. `-` and
-/// `/dev/stdout` go straight out, where there is nothing to rename.
-fn write_archive_streaming(
-    archive_path: &Path,
-    write: impl FnOnce(ArchiveDestination<'_>) -> CliResult<()>,
-) -> CliResult<()> {
-    if archive_path == Path::new("-") || archive_path == Path::new("/dev/stdout") {
-        return write(ArchiveDestination::Pipe(&mut std::io::stdout()));
-    }
-    write_archive_file(archive_path, |file| write(ArchiveDestination::File(file)))
-}
-
-/// Where an archive goes: a file a writer can go back in to finish a header, or
-/// a pipe it cannot.
-enum ArchiveDestination<'a> {
-    File(&'a mut fs::File),
-    Pipe(&'a mut dyn Write),
-}
-
-/// Replaces the destination entry only after writing succeeds. The archive is
-/// synced first when it replaces an existing one, which a crash could
-/// otherwise lose along with the new copy; a new archive is not synced.
-/// Existing symlinks and hard links are replaced rather than written through.
-fn write_archive_file<T>(
-    archive_path: &Path,
-    write: impl FnOnce(&mut fs::File) -> CliResult<T>,
-) -> CliResult<T> {
-    let (temporary, mut output) = create_streaming_archive_temp(archive_path)?;
-    let result = (|| -> CliResult<T> {
-        let value = write(&mut output)?;
-        rars::publish::sync_if_replacing(&output, archive_path)?;
-        Ok(value)
-    })();
-    drop(output);
-    let result = result.and_then(|value| {
-        fs::rename(&temporary, archive_path)?;
-        Ok(value)
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn create_streaming_archive_temp(archive_path: &Path) -> CliResult<(PathBuf, fs::File)> {
-    let file_name = archive_path
-        .file_name()
-        .ok_or("archive output path has no file name")?;
-    for sequence in 0..128u8 {
-        let mut name = std::ffi::OsString::from(".");
-        name.push(file_name);
-        name.push(format!(
-            ".rars-writing-{}-{sequence:02x}",
-            std::process::id()
-        ));
-        let temporary = archive_path.with_file_name(name);
-        match fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "failed to create temporary archive '{}': {error}",
-                    temporary.display()
-                )
-                .into())
-            }
-        }
-    }
-    Err("could not allocate a unique temporary archive file".into())
+    Some(FilterPolicy::explicit(kind))
 }
 
 fn validate_archive_output_path(path: &Path) -> CliResult<()> {
@@ -3736,21 +1828,6 @@ pub(crate) fn resolve_password_args(args: &PasswordArgs) -> CliResult<Option<Pas
     resolve_password(args.password.as_deref(), args.password_file.as_deref())
 }
 
-/// The writer's resources under `--memory-limit`, which sets working memory.
-///
-/// Each job stays planned within the default limit, or within `limit` when
-/// that is lower, so raising it only lets more jobs run at once and never
-/// changes the archive. Planning a member within a raised limit codes it
-/// whole: on 256 MiB of binaries at level 5 that was 6.4% smaller but took
-/// 4.6 times as long, and at level 3 it was no smaller (#316).
-fn writer_resources(memory_limit: Option<usize>) -> rars::WriterResources {
-    let resources = rars::WriterResources::default();
-    match memory_limit {
-        Some(limit) => resources.with_memory_limit(limit as u64),
-        None => resources,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3804,23 +1881,6 @@ mod tests {
         assert_eq!((0..16usize).into_par_iter().sum::<usize>(), 120);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn volume_preflight_reports_parent_symlink_loops_and_cleans_staging() {
-        let root = crate::scratch::case("volume-preflight-symlink-loop");
-        let first = root.join("archive.rar");
-        let blocked = root.join("loop/archive.rar");
-        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
-        let mut sink = stage_two_volumes(&first);
-        sink.first_path = &blocked;
-        let error = sink.finish(Ok(())).unwrap_err();
-        assert_eq!(error.exit_code(), 1);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        assert!(std::fs::symlink_metadata(root.join("loop"))
-            .unwrap()
-            .is_symlink());
-    }
-
     fn append_rar50_test_header(bytes: &mut Vec<u8>, body: &[u8]) {
         assert!(body.len() < 128);
         let mut encoded = vec![body.len() as u8];
@@ -3838,13 +1898,19 @@ mod tests {
         append_rar50_test_header(&mut bytes, b"\x03\0\0\0\0\0\0\x05OTHER");
         append_rar50_test_header(&mut bytes, b"\x03\0\0\0\0\0\0\x03CMT");
         append_rar50_test_header(&mut bytes, &[5, 0, 0]);
-        let archive = rars::rar50::Archive::parse(&bytes).unwrap();
+        let archive =
+            rars::rar50::Archive::parse_with_options(&bytes, rars::ArchiveReadOptions::default())
+                .unwrap();
         assert_eq!(archive.services().count(), 2);
         assert_eq!(archive.archive_comment().unwrap(), Some(Vec::new()));
         super::info_rar50_verbose("services.rar", &archive, super::ArchiveReadOptions::new())
             .unwrap();
-        super::info_rar50_terse("services.rar", &archive, super::ArchiveReadOptions::new())
-            .unwrap();
+        super::info_terse(
+            "services.rar",
+            &rars::Archive::Rar50Plus(archive),
+            super::ArchiveReadOptions::new(),
+        )
+        .unwrap();
     }
 
     #[cfg(unix)]
@@ -3853,23 +1919,26 @@ mod tests {
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
         let root = crate::scratch::case("collection-extract-redirections");
-        let archive =
-            rars::rar50::Archive::parse_path(fixtures.join("rar50/wild/symlink.rar")).unwrap();
-        let state = std::cell::RefCell::new(super::ExtractOutputState::new(
+        let archive = rars::rar50::Archive::parse_path_with_options(
+            fixtures.join("rar50/wild/symlink.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
+        let mut engine = super::ExtractEngine::new(
             &root,
             super::OverwritePolicy::Never,
             false,
             false,
             rars::ArchiveFamily::Rar50Plus,
-        ));
-        super::extract_volume_archives(
+        );
+        super::extract_archives(
             &[super::DetectedArchive::Rar50Plus(archive)],
             super::ArchiveReadOptions::new(),
-            &state,
+            &mut engine,
             &super::DamagedMembers::new(&root),
         )
         .unwrap();
-        state.into_inner().publish().unwrap();
+        engine.publish().unwrap();
         assert_eq!(
             std::fs::read_link(root.join("symlink.txt")).unwrap(),
             std::path::PathBuf::from("file.txt")
@@ -3882,19 +1951,22 @@ mod tests {
 
         let root = crate::scratch::case("collection-redirection-refusal");
         std::fs::write(root.join("symlink.txt"), b"existing destination").unwrap();
-        let archive =
-            rars::rar50::Archive::parse_path(fixtures.join("rar50/wild/symlink.rar")).unwrap();
-        let state = std::cell::RefCell::new(super::ExtractOutputState::new(
+        let archive = rars::rar50::Archive::parse_path_with_options(
+            fixtures.join("rar50/wild/symlink.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
+        let mut engine = super::ExtractEngine::new(
             &root,
             super::OverwritePolicy::Never,
             false,
             false,
             rars::ArchiveFamily::Rar50Plus,
-        ));
-        assert!(super::extract_volume_archives(
+        );
+        assert!(super::extract_archives(
             &[super::DetectedArchive::Rar50Plus(archive)],
             super::ArchiveReadOptions::new(),
-            &state,
+            &mut engine,
             &super::DamagedMembers::new(&root),
         )
         .is_err());
@@ -3904,27 +1976,28 @@ mod tests {
         );
 
         let root = crate::scratch::case("collection-extract-unicode");
-        let archive = rars::rar15_40::Archive::parse_path(
+        let archive = rars::rar15_40::Archive::parse_path_with_options(
             fixtures.join("rar15_40/encrypted/rar4_unicode_name_encrypted.rar"),
+            rars::ArchiveReadOptions::default(),
         )
         .unwrap();
-        let state = std::cell::RefCell::new(super::ExtractOutputState::new(
+        let mut engine = super::ExtractEngine::new(
             &root,
             super::OverwritePolicy::Never,
             false,
             false,
             rars::ArchiveFamily::Rar15To40,
-        ));
+        );
         let mut options = super::ArchiveReadOptions::with_optional_password(Some(b"test"));
         options.legacy_name_encoding = Some(rars::filename::LegacyNameEncoding::Cp850);
-        super::extract_volume_archives(
+        super::extract_archives(
             &[super::DetectedArchive::Rar15To40(archive)],
             options,
-            &state,
+            &mut engine,
             &super::DamagedMembers::new(&root),
         )
         .unwrap();
-        state.into_inner().publish().unwrap();
+        engine.publish().unwrap();
         assert_eq!(
             std::fs::read(root.join("新建文本文档.txt")).unwrap(),
             b"aaaaaaaaaa"
@@ -3985,24 +2058,36 @@ mod tests {
             let mut bytes = b"Rar!\x1a\x07\x01\x00".to_vec();
             append_rar50_test_header(&mut bytes, &main);
             append_rar50_test_header(&mut bytes, &[5, 0, 0]); // end header with no flags
-            let archive = rars::rar50::Archive::parse(&bytes).unwrap();
+            let archive = rars::rar50::Archive::parse_with_options(
+                &bytes,
+                rars::ArchiveReadOptions::default(),
+            )
+            .unwrap();
             let metadata = archive.main.archive_metadata().unwrap();
             assert_eq!(
                 metadata.name.as_deref(),
                 (flags & 1 != 0).then_some(b"name.rar".as_slice())
             );
             assert_eq!(metadata.creation_time.is_some(), flags & 2 != 0);
-            super::info_rar50_terse("metadata.rar", &archive, super::ArchiveReadOptions::new())
-                .unwrap();
             super::info_rar50_verbose("metadata.rar", &archive, super::ArchiveReadOptions::new())
                 .unwrap();
+            super::info_terse(
+                "metadata.rar",
+                &rars::Archive::Rar50Plus(archive),
+                super::ArchiveReadOptions::new(),
+            )
+            .unwrap();
         }
     }
 
     #[test]
     fn verbose_info_reports_lazy_comment_and_compression_errors() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rars/tests/fixtures");
-        let mut legacy = rars::rar13::Archive::parse_path(root.join("rar13/FCOMM.RAR")).unwrap();
+        let mut legacy = rars::rar13::Archive::parse_path_with_options(
+            root.join("rar13/FCOMM.RAR"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let entry = legacy
             .entries
             .iter_mut()
@@ -4016,9 +2101,11 @@ mod tests {
         assert!(error.contains("failed to decode file comment"));
         assert!(error.contains("broken13.rar"));
 
-        let mut authenticity =
-            rars::rar13::Archive::parse_path(root.join("rar13/rar140_av/rar140_av_patched.rar"))
-                .unwrap();
+        let mut authenticity = rars::rar13::Archive::parse_path_with_options(
+            root.join("rar13/rar140_av/rar140_av_patched.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         authenticity.main.extra.clear();
         let error = super::info_rar13_verbose(
             "broken-av.rar",
@@ -4030,9 +2117,11 @@ mod tests {
         assert!(error.contains("failed to parse authenticity verification"));
         assert!(error.contains("broken-av.rar"));
 
-        let mut legacy15 =
-            rars::rar15_40::Archive::parse_path(root.join("rar15_40/rars_generated/comments.rar"))
-                .unwrap();
+        let mut legacy15 = rars::rar15_40::Archive::parse_path_with_options(
+            root.join("rar15_40/rars_generated/comments.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let file = legacy15
             .blocks
             .iter_mut()
@@ -4052,8 +2141,11 @@ mod tests {
         assert!(error.contains("failed to decode file comment"));
         assert!(error.contains("broken15.rar"));
 
-        let mut modern =
-            rars::rar50::Archive::parse_path(root.join("rar50/with_all_services.rar")).unwrap();
+        let mut modern = rars::rar50::Archive::parse_path_with_options(
+            root.join("rar50/with_all_services.rar"),
+            rars::ArchiveReadOptions::default(),
+        )
+        .unwrap();
         let file = modern
             .blocks
             .iter_mut()
@@ -4069,41 +2161,6 @@ mod tests {
                 .to_string();
         assert!(error.contains("failed to decode RAR 5 compression info"));
         assert!(error.contains("hello.txt"));
-    }
-
-    #[test]
-    fn volume_publication_reports_backup_cleanup_failure_after_success() {
-        let root = crate::scratch::case("volume-backup-cleanup-failure");
-        let first = root.join("archive.rar");
-        let paths: Vec<_> = (0..2)
-            .map(|i| super::rar50_volume_part_path(&first, i, 2).unwrap())
-            .collect();
-        std::fs::write(&paths[0], b"old archive").unwrap();
-        let retained = root.join("retained-original");
-        let mut blocked_backup = None;
-        let error = stage_two_volumes(&first)
-            .finish_with_rename(Ok(()), |source, destination| {
-                if blocked_backup.is_none() {
-                    let backup = std::fs::read_dir(&root)?
-                        .map(|entry| entry.unwrap().path())
-                        .find(|path| std::fs::read(path).is_ok_and(|bytes| bytes == b"old archive"))
-                        .unwrap();
-                    // Simulate an external replacement after backup creation. The
-                    // real cleanup must report its error without undoing publication.
-                    std::fs::rename(&backup, &retained)?;
-                    std::fs::create_dir(&backup)?;
-                    blocked_backup = Some(backup);
-                }
-                std::fs::rename(source, destination)
-            })
-            .unwrap_err();
-        let error = error.to_string();
-        assert!(error.contains("volumes published, but cannot remove backups"));
-        assert!(error.contains(&blocked_backup.unwrap().display().to_string()));
-        assert_eq!(std::fs::read(retained).unwrap(), b"old archive");
-        for (i, path) in paths.iter().enumerate() {
-            assert_eq!(std::fs::read(path).unwrap(), format!("new {i}").as_bytes());
-        }
     }
 
     #[test]
@@ -4144,26 +2201,22 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("solid output requires compression"));
-        for target in [
-            super::ArchiveVersion::Rar13,
-            super::ArchiveVersion::Rar50,
-            super::ArchiveVersion::Rar70,
-        ] {
-            assert!(super::AddWritePlan::for_target(target).is_err());
-        }
-        use rars::rar50::FilterPolicy;
-        assert!(matches!(
-            super::rar50_filter_policy(false, false, None, None, false),
-            FilterPolicy::Auto
-        ));
-        assert!(matches!(
-            super::rar50_filter_policy(true, false, None, None, false),
-            FilterPolicy::None
-        ));
-        assert!(matches!(
-            super::rar50_filter_policy(false, true, None, None, false),
-            FilterPolicy::None
-        ));
+        use rars::{FilterKind, FilterPolicy};
+        let none = super::filter_policy(false, false, None, None, false, None, None, false);
+        assert_eq!(none, None, "nothing asked leaves the writer's choice");
+        assert_eq!(
+            super::filter_policy(false, true, None, None, false, None, None, false),
+            Some(FilterPolicy::None)
+        );
+        assert_eq!(
+            super::filter_policy(true, false, None, None, false, None, None, false),
+            Some(FilterPolicy::Auto)
+        );
+        // A named filter wins over --no-filter.
+        assert_eq!(
+            super::filter_policy(false, true, Some(2), None, false, None, None, false),
+            Some(FilterPolicy::explicit(FilterKind::Delta { channels: 2 }))
+        );
     }
 
     #[test]
@@ -4181,20 +2234,6 @@ mod tests {
         assert!(!super::looks_like_archive_path(&root).unwrap());
         assert!(!super::looks_like_archive_path(&root.join("missing")).unwrap());
         assert!(super::reject_ambiguous_extract_target(&[]).is_ok());
-        let mut state = super::ExtractOutputState::new(
-            &root,
-            super::OverwritePolicy::Always,
-            false,
-            false,
-            rars::ArchiveFamily::Rar50Plus,
-        );
-        state.reserve_output_path(file.clone()).unwrap();
-        assert!(matches!(
-            state.reserve_output_path(file),
-            Err(rars::Error::InvalidHeader(
-                "multiple archive entries map to the same output path"
-            ))
-        ));
         #[cfg(unix)]
         {
             let loop_path = root.join("loop");
@@ -4231,61 +2270,6 @@ mod tests {
         ] {
             assert_eq!(super::service_label(name), label);
         }
-    }
-
-    #[test]
-    fn archive_publication_failures_preserve_destinations_and_clean_staging() {
-        use std::io::Write;
-
-        let root = crate::scratch::case("archive-publication-errors");
-        let archive = root.join("archive.rar");
-        std::fs::write(&archive, b"original").unwrap();
-        let error = super::write_archive_file(&archive, |output| {
-            output.write_all(b"partial")?;
-            Err::<(), _>(super::CliError::general("injected writer failure"))
-        })
-        .unwrap_err();
-        assert_eq!(error.to_string(), "injected writer failure");
-        assert_eq!(std::fs::read(&archive).unwrap(), b"original");
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-
-        let directory = root.join("directory.rar");
-        std::fs::create_dir(&directory).unwrap();
-        assert!(super::write_archive_file(&directory, |output| {
-            output.write_all(b"new")?;
-            Ok(())
-        })
-        .is_err());
-        assert!(directory.is_dir());
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
-        assert!(super::create_streaming_archive_temp(std::path::Path::new("/")).is_err());
-        assert!(super::create_streaming_archive_temp(&root.join("missing/archive.rar")).is_err());
-
-        // Every name is owned by this test's private directory. A collision must
-        // never truncate an existing staging file, including after exhaustion.
-        for sequence in 0..128u8 {
-            let temporary = root.join(format!(
-                ".archive.rar.rars-writing-{}-{sequence:02x}",
-                std::process::id()
-            ));
-            std::fs::write(temporary, b"occupied").unwrap();
-        }
-        assert_eq!(
-            super::create_streaming_archive_temp(&archive)
-                .unwrap_err()
-                .to_string(),
-            "could not allocate a unique temporary archive file"
-        );
-        let first = root.join(format!(
-            ".archive.rar.rars-writing-{}-00",
-            std::process::id()
-        ));
-        assert_eq!(std::fs::read(&first).unwrap(), b"occupied");
-        std::fs::remove_file(&first).unwrap();
-        let (temporary, output) = super::create_streaming_archive_temp(&archive).unwrap();
-        assert_eq!(temporary, first);
-        drop(output);
-        std::fs::remove_file(temporary).unwrap();
     }
 
     #[test]
@@ -4335,134 +2319,10 @@ mod tests {
         }
     }
 
-    fn stage_two_volumes(first_path: &std::path::Path) -> super::CliVolumeSink<'_> {
-        use rars::rar50::VolumeSink;
-        use std::io::Write;
-        let mut sink = super::CliVolumeSink::new(first_path, super::rar50_volume_part_path);
-        for index in 0..2 {
-            sink.start_volume(index)
-                .unwrap()
-                .write_all(format!("new {index}").as_bytes())
-                .unwrap();
-        }
-        sink
-    }
-
-    #[test]
-    fn volume_publication_rolls_back_after_a_later_rename_fails() {
-        use std::fs;
-        for second_exists in [false, true] {
-            let root = crate::scratch::case("volume-rollback");
-            let first = root.join("archive.rar");
-            let paths: Vec<_> = (0..2)
-                .map(|i| rar50_volume_part_path(&first, i, 2).unwrap())
-                .collect();
-            fs::write(&paths[0], b"old 0").unwrap();
-            if second_exists {
-                fs::write(&paths[1], b"old 1").unwrap();
-            }
-            let result =
-                stage_two_volumes(&first).finish_with_rename(Ok(()), |source, destination| {
-                    if destination == paths[1] {
-                        return Err(std::io::Error::other("injected publication failure"));
-                    }
-                    fs::rename(source, destination)
-                });
-            assert!(result.is_err());
-            assert_eq!(fs::read(&paths[0]).unwrap(), b"old 0");
-            if second_exists {
-                assert_eq!(fs::read(&paths[1]).unwrap(), b"old 1");
-            } else {
-                assert!(!paths[1].exists());
-            }
-            assert_eq!(
-                fs::read_dir(&root).unwrap().count(),
-                1 + usize::from(second_exists)
-            );
-        }
-    }
-
-    #[test]
-    fn volume_publication_checks_destinations_before_replacing_any() {
-        use std::fs;
-        let root = crate::scratch::case("volume-preflight");
-        let first = root.join("archive.rar");
-        let paths: Vec<_> = (0..2)
-            .map(|i| rar50_volume_part_path(&first, i, 2).unwrap())
-            .collect();
-        fs::write(&paths[0], b"old").unwrap();
-        fs::create_dir(&paths[1]).unwrap();
-        assert!(stage_two_volumes(&first).finish(Ok(())).is_err());
-        assert_eq!(fs::read(&paths[0]).unwrap(), b"old");
-        assert!(paths[1].is_dir());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn failed_volume_rollback_retains_and_reports_the_old_archive_backup() {
-        use std::fs;
-        let root = crate::scratch::case("volume-rollback-failure");
-        let first = root.join("archive.rar");
-        let paths: Vec<_> = (0..2)
-            .map(|i| rar50_volume_part_path(&first, i, 2).unwrap())
-            .collect();
-        fs::write(&paths[0], b"old archive").unwrap();
-        let error = stage_two_volumes(&first)
-            .finish_with_rename(Ok(()), |source, destination| {
-                if destination == paths[1] {
-                    // Simulate an external change that prevents rollback too.
-                    fs::remove_file(&paths[0])?;
-                    fs::create_dir(&paths[0])?;
-                    return Err(std::io::Error::other("injected publication failure"));
-                }
-                fs::rename(source, destination)
-            })
-            .unwrap_err();
-        let remaining: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(remaining.len(), 2);
-        let backup = remaining.iter().find(|path| path.is_file()).unwrap();
-        assert_eq!(fs::read(backup).unwrap(), b"old archive");
-        assert!(error.to_string().contains("rollback incomplete"));
-        assert!(error.to_string().contains(&backup.display().to_string()));
-    }
-
-    #[test]
-    fn volume_staging_is_exclusive_and_cleaned_on_failure_or_drop() {
-        let root = crate::scratch::case("volume-cleanup");
-        let first = root.join("archive.rar");
-        let one = stage_two_volumes(&first);
-        let two = stage_two_volumes(&first);
-        assert!(one
-            .temporaries
-            .iter()
-            .all(|path| !two.temporaries.contains(path)));
-        assert!(one.finish(Err(Error::Cancelled)).is_err());
-        drop(two);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn volume_publication_replaces_existing_set_and_removes_backups() {
-        use std::fs;
-        let root = crate::scratch::case("volume-success");
-        let first = root.join("archive.rar");
-        for index in 0..2 {
-            fs::write(rar50_volume_part_path(&first, index, 2).unwrap(), b"old").unwrap();
-        }
-        let paths = stage_two_volumes(&first).finish(Ok(())).unwrap();
-        for (index, path) in paths.iter().enumerate() {
-            assert_eq!(fs::read(path).unwrap(), format!("new {index}").as_bytes());
-        }
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
-    }
-
     use super::{display_text, parse_size, retry_hint};
-    use crate::output::{checked_output_path, output_relative_path, redirection_warning};
+    use crate::output::redirection_warning;
     use crate::password::{error_needs_password, should_prompt_password};
-    use crate::volumes::{infer_part_index, rar50_volume_part_path, volume_part_path};
+    use crate::volumes::{infer_part_index, volume_part_path};
     use rars::Error;
     use std::path::{Path, PathBuf};
 
@@ -4545,389 +2405,25 @@ mod tests {
 
         assert_eq!(
             retry_hint(&error),
-            "\nhint: retry with --rar50-buffered-decode-limit 943718400 if you trust this archive and have enough memory"
+            "\nhint: retry with --max-rar50-buffered-member-bytes 943718400 if you trust this archive and have enough memory"
         );
         let offset_context = Error::AtArchiveOffset {
             offset: 123,
             source: Box::new(error),
         };
-        assert_eq!(
-            super::find_rar50_buffered_decode_limit_error(&offset_context),
-            Some((512 * 1024 * 1024, 900 * 1024 * 1024))
-        );
         assert!(retry_hint(&offset_context).contains("943718400"));
+        // A member split across volumes fails inside the volume it ends in.
+        let in_volume = Error::InVolume {
+            index: 2,
+            source: Box::new(offset_context),
+        };
+        assert!(retry_hint(&in_volume).contains("943718400"));
     }
 
     #[test]
     fn password_prompt_is_gated_on_terminal_stdin() {
         assert!(!should_prompt_password(false));
         assert!(should_prompt_password(true));
-    }
-
-    #[test]
-    fn output_relative_path_accepts_plain_nested_names() {
-        assert_eq!(
-            output_relative_path(b"dir\\subdir/file.txt").unwrap(),
-            Path::new("dir").join("subdir").join("file.txt")
-        );
-    }
-
-    #[test]
-    fn output_relative_path_rejects_traversal_and_absolute_names() {
-        for name in [
-            b"../evil.txt".as_slice(),
-            b"safe/../../evil.txt",
-            b"/tmp/evil.txt",
-            b"//server/share/evil.txt",
-            b"\\server\\share\\evil.txt",
-            b"C:/evil.txt",
-            b"C:evil.txt",
-            b"",
-            b".",
-            b"./.",
-            b"bad\0name.txt",
-        ] {
-            assert!(output_relative_path(name).is_err(), "{name:?}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_relative_path_preserves_non_utf8_archive_names() {
-        use std::os::unix::ffi::OsStrExt;
-        let path = output_relative_path(b"legacy-\xff-name.txt").unwrap();
-        assert_eq!(path.as_os_str().as_bytes(), b"legacy-\xff-name.txt");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_output_writer_rejects_existing_symlink_components() {
-        let scratch = crate::scratch::case("rars-symlink-output");
-        let root = scratch.join("root");
-        let outside = scratch.join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(&root).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-        assert!(matches!(
-            checked_output_path(&root, Path::new("link").join("escape.txt").as_path()),
-            Err(Error::InvalidHeader("unsafe archive path crosses symlink"))
-        ));
-        assert!(!outside.join("escape.txt").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_swapped_for_a_symlink_mid_extraction_is_never_written_through() {
-        use std::io::Write;
-        let policies = [
-            super::OverwritePolicy::Never,
-            super::OverwritePolicy::Always,
-            super::OverwritePolicy::Rename,
-        ];
-        for planted in ["a", "a/b"] {
-            for overwrite in policies {
-                let scratch = crate::scratch::case("rars-planted-symlink");
-                let root = scratch.join("out");
-                let outside = scratch.join("outside");
-                std::fs::create_dir_all(&outside).unwrap();
-                let mut state = super::ExtractOutputState::new(
-                    &root,
-                    overwrite,
-                    false,
-                    false,
-                    rars::ArchiveFamily::Rar50Plus,
-                );
-                let meta = |name: &str| {
-                    rars::ExtractedEntryMeta::new(name.as_bytes().to_vec(), None, 0, false)
-                };
-                for name in ["a/b/one", "a/b/two"] {
-                    let mut writer = state.open_entry(&meta(name)).unwrap();
-                    writer.write_all(name.as_bytes()).unwrap();
-                }
-                // `one` is in place and `two` is staged when the directory is swapped.
-                let moved = root.join("moved");
-                std::fs::rename(root.join(planted), &moved).unwrap();
-                std::os::unix::fs::symlink(&outside, root.join(planted)).unwrap();
-                let finished = state
-                    .open_entry(&meta("a/b/three"))
-                    .and_then(|mut writer| Ok(writer.write_all(b"a/b/three")?))
-                    .and_then(|()| state.publish().map(drop));
-
-                let escaped: Vec<_> = std::fs::read_dir(&outside)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().file_name())
-                    .collect();
-                assert!(escaped.is_empty(), "{planted} {overwrite:?}: {escaped:?}");
-                if finished.is_ok() {
-                    // Written into the directory the extraction opened, wherever it went.
-                    let moved = if planted == "a" {
-                        moved.join("b")
-                    } else {
-                        moved
-                    };
-                    for name in ["one", "two", "three"] {
-                        assert_eq!(
-                            std::fs::read(moved.join(name)).unwrap(),
-                            format!("a/b/{name}").into_bytes()
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// In place, each member is opened at its destination through the
-    /// directories the run opened. A directory swapped for a symlink
-    /// partway through is never written through: later members, in it or in
-    /// a new directory below it, land in the directory the run opened,
-    /// wherever it went.
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_swapped_for_a_symlink_mid_extraction_in_place_is_never_written_through() {
-        use std::io::Write;
-        let policies = [
-            super::OverwritePolicy::Never,
-            super::OverwritePolicy::Always,
-            super::OverwritePolicy::Rename,
-        ];
-        for planted in ["a", "a/b"] {
-            for overwrite in policies {
-                let scratch = crate::scratch::case("rars-planted-symlink-in-place");
-                let root = scratch.join("out");
-                let outside = scratch.join("outside");
-                std::fs::create_dir_all(&outside).unwrap();
-                let mut state = super::ExtractOutputState::new(
-                    &root,
-                    overwrite,
-                    true,
-                    false,
-                    rars::ArchiveFamily::Rar50Plus,
-                );
-                let meta = |name: &str| {
-                    rars::ExtractedEntryMeta::new(name.as_bytes().to_vec(), None, 0, false)
-                };
-                let write = |state: &mut super::ExtractOutputState, name: &str| {
-                    let mut writer = state.open_entry(&meta(name))?;
-                    writer.write_all(name.as_bytes())?;
-                    rars::Result::Ok(())
-                };
-                write(&mut state, "a/b/one").unwrap();
-                write(&mut state, "a/b/two").unwrap();
-                // Both are at their destinations when the directory is swapped.
-                assert_eq!(std::fs::read(root.join("a/b/one")).unwrap(), b"a/b/one");
-                let moved = root.join("moved");
-                std::fs::rename(root.join(planted), &moved).unwrap();
-                std::os::unix::fs::symlink(&outside, root.join(planted)).unwrap();
-                let finished = write(&mut state, "a/b/three")
-                    .and_then(|()| write(&mut state, "a/b/c/four"))
-                    .and_then(|()| state.publish().map(drop));
-
-                let context = format!("{planted} {overwrite:?}: {finished:?}");
-                let escaped: Vec<_> = std::fs::read_dir(&outside)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().file_name())
-                    .collect();
-                assert!(escaped.is_empty(), "{context}: {escaped:?}");
-                assert!(finished.is_ok(), "{context}");
-                let moved = if planted == "a" {
-                    moved.join("b")
-                } else {
-                    moved
-                };
-                for name in ["one", "two", "three", "c/four"] {
-                    assert_eq!(
-                        std::fs::read(moved.join(name)).unwrap(),
-                        format!("a/b/{name}").into_bytes(),
-                        "{context}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// In place, a member in a directory this run made is opened without
-    /// looking at its destination first. Something planted there after the
-    /// directory was made is never written through or over: `Never` and
-    /// `Always` refuse it as another member's output, `Rename` goes beside it.
-    #[cfg(unix)]
-    #[test]
-    fn an_entry_planted_where_a_member_goes_in_place_is_never_written_through() {
-        use std::io::Write;
-        let policies = [
-            super::OverwritePolicy::Never,
-            super::OverwritePolicy::Always,
-            super::OverwritePolicy::Rename,
-        ];
-        for plant in ["symlink", "hard link", "file"] {
-            for overwrite in policies {
-                let scratch = crate::scratch::case("rars-planted-in-place");
-                let root = scratch.join("out");
-                let outside = scratch.join("outside");
-                std::fs::create_dir_all(&outside).unwrap();
-                std::fs::write(outside.join("target"), b"outside").unwrap();
-                let mut state = super::ExtractOutputState::new(
-                    &root,
-                    overwrite,
-                    true,
-                    false,
-                    rars::ArchiveFamily::Rar50Plus,
-                );
-                let meta = |name: &str| {
-                    rars::ExtractedEntryMeta::new(name.as_bytes().to_vec(), None, 0, false)
-                };
-                let write = |state: &mut super::ExtractOutputState, name: &str| {
-                    let mut writer = state.open_entry(&meta(name))?;
-                    writer.write_all(name.as_bytes())?;
-                    rars::Result::Ok(())
-                };
-                write(&mut state, "d/one").unwrap();
-                let planted = root.join("d/two");
-                match plant {
-                    "symlink" => {
-                        std::os::unix::fs::symlink(outside.join("target"), &planted).unwrap()
-                    }
-                    "hard link" => std::fs::hard_link(outside.join("target"), &planted).unwrap(),
-                    _ => std::fs::write(&planted, b"planted").unwrap(),
-                }
-                let finished = write(&mut state, "d/two").and_then(|()| state.publish().map(drop));
-
-                let context = format!("{plant} {overwrite:?}: {finished:?}");
-                assert_eq!(
-                    std::fs::read(outside.join("target")).unwrap(),
-                    b"outside",
-                    "{context}"
-                );
-                assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{context}");
-                let found = std::fs::symlink_metadata(&planted).unwrap();
-                assert_eq!(found.file_type().is_symlink(), plant == "symlink");
-                if plant == "file" {
-                    assert_eq!(std::fs::read(&planted).unwrap(), b"planted", "{context}");
-                }
-                if overwrite == super::OverwritePolicy::Rename {
-                    assert!(finished.is_ok(), "{context}");
-                    assert_eq!(std::fs::read(root.join("d/two(1)")).unwrap(), b"d/two");
-                } else {
-                    assert!(
-                        matches!(
-                            &finished,
-                            Err(Error::InvalidHeader(
-                                "multiple archive entries map to the same output path"
-                            ))
-                        ),
-                        "{context}"
-                    );
-                    assert_eq!(std::fs::read_dir(root.join("d")).unwrap().count(), 2);
-                }
-                assert_eq!(std::fs::read(root.join("d/one")).unwrap(), b"d/one");
-            }
-        }
-    }
-
-    /// A member in a directory this run made is opened without looking at
-    /// its destination. Something planted there after the directory was made
-    /// is still never written through, and only `Always` replaces it.
-    #[cfg(unix)]
-    #[test]
-    fn an_entry_planted_in_a_directory_made_by_the_run_is_never_written_through() {
-        use std::io::Write;
-        let policies = [
-            super::OverwritePolicy::Never,
-            super::OverwritePolicy::Always,
-            super::OverwritePolicy::Rename,
-        ];
-        for plant in ["symlink", "file"] {
-            for overwrite in policies {
-                let scratch = crate::scratch::case("rars-planted-in-made-directory");
-                let root = scratch.join("out");
-                let outside = scratch.join("outside");
-                std::fs::create_dir_all(&outside).unwrap();
-                std::fs::write(outside.join("target"), b"outside").unwrap();
-                let mut state = super::ExtractOutputState::new(
-                    &root,
-                    overwrite,
-                    false,
-                    false,
-                    rars::ArchiveFamily::Rar50Plus,
-                );
-                let meta = |name: &str| {
-                    rars::ExtractedEntryMeta::new(name.as_bytes().to_vec(), None, 0, false)
-                };
-                let write = |state: &mut super::ExtractOutputState, name: &str| {
-                    let mut writer = state.open_entry(&meta(name))?;
-                    writer.write_all(name.as_bytes())?;
-                    rars::Result::Ok(())
-                };
-                // Opening `other` publishes `one`, which makes `d`.
-                write(&mut state, "d/one").unwrap();
-                write(&mut state, "d/other").unwrap();
-                assert_eq!(std::fs::read(root.join("d/one")).unwrap(), b"d/one");
-                let planted = root.join("d/two");
-                if plant == "symlink" {
-                    std::os::unix::fs::symlink(outside.join("target"), &planted).unwrap();
-                } else {
-                    std::fs::write(&planted, b"planted").unwrap();
-                }
-                let finished = write(&mut state, "d/two").and_then(|()| state.publish().map(drop));
-
-                let context = format!("{plant} {overwrite:?}: {finished:?}");
-                assert_eq!(
-                    std::fs::read(outside.join("target")).unwrap(),
-                    b"outside",
-                    "{context}"
-                );
-                assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "{context}");
-                let found = std::fs::symlink_metadata(&planted).unwrap();
-                match overwrite {
-                    super::OverwritePolicy::Never => {
-                        assert!(
-                            matches!(
-                                &finished,
-                                Err(Error::InvalidHeader(
-                                    "multiple archive entries map to the same output path"
-                                ))
-                            ),
-                            "{context}"
-                        );
-                        assert_eq!(found.file_type().is_symlink(), plant == "symlink");
-                        assert_eq!(std::fs::read_dir(root.join("d")).unwrap().count(), 3);
-                    }
-                    super::OverwritePolicy::Always => {
-                        assert!(finished.is_ok(), "{context}");
-                        assert!(found.file_type().is_file(), "{context}");
-                        assert_eq!(std::fs::read(&planted).unwrap(), b"d/two");
-                    }
-                    super::OverwritePolicy::Rename => {
-                        assert!(finished.is_ok(), "{context}");
-                        assert_eq!(found.file_type().is_symlink(), plant == "symlink");
-                        let renamed: Vec<_> = std::fs::read_dir(root.join("d"))
-                            .unwrap()
-                            .map(|entry| entry.unwrap().file_name())
-                            .filter(|name| name.to_string_lossy().starts_with("two"))
-                            .collect();
-                        assert_eq!(renamed.len(), 2, "{context}: {renamed:?}");
-                        let ours = renamed.iter().find(|name| *name != "two").unwrap();
-                        assert_eq!(std::fs::read(root.join("d").join(ours)).unwrap(), b"d/two");
-                    }
-                }
-                assert_eq!(std::fs::read(root.join("d/other")).unwrap(), b"d/other");
-            }
-        }
-    }
-
-    #[test]
-    fn rar50_volume_part_path_does_not_duplicate_existing_part_suffix() {
-        assert_eq!(
-            rar50_volume_part_path(Path::new("archive.part01.rar"), 0, 20).unwrap(),
-            PathBuf::from("archive.part01.rar")
-        );
-        assert_eq!(
-            rar50_volume_part_path(Path::new("archive.part01.rar"), 1, 20).unwrap(),
-            PathBuf::from("archive.part02.rar")
-        );
-        assert_eq!(
-            rar50_volume_part_path(Path::new("archive.rar"), 0, 20).unwrap(),
-            PathBuf::from("archive.part01.rar")
-        );
     }
 
     #[test]

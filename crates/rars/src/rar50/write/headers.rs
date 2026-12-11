@@ -13,10 +13,10 @@ use crate::crypto::rar50::Rar50Cipher;
 use crate::crypto::rar50::{Rar50Keys, WRITE_KDF_COUNT_LOG};
 use crate::rar50::framing::{checked_image_len, image_size_error, HeaderImage, HeaderScratch};
 use crate::rar50::{
-    FHEXTRA_CRYPT, FHEXTRA_HASH, FHFL_CRC32, FHFL_DIRECTORY, FHFL_MTIME, HEAD_CRYPT, HEAD_END,
-    HEAD_MAIN, HFL_EXTRA, MHEXTRA_ARCHIVE_METADATA, MHEXTRA_ARCHIVE_METADATA_NAME,
-    MHEXTRA_ARCHIVE_METADATA_TIME, MHEXTRA_LOCATOR, MHEXTRA_LOCATOR_QUICK_OPEN,
-    MHEXTRA_LOCATOR_RECOVERY,
+    FHEXTRA_CRYPT, FHEXTRA_HASH, FHEXTRA_SUBDATA, FHFL_CRC32, FHFL_DIRECTORY, FHFL_MTIME,
+    HEAD_CRYPT, HEAD_END, HEAD_MAIN, HFL_EXTRA, MHEXTRA_ARCHIVE_METADATA,
+    MHEXTRA_ARCHIVE_METADATA_NAME, MHEXTRA_ARCHIVE_METADATA_TIME, MHEXTRA_LOCATOR,
+    MHEXTRA_LOCATOR_QUICK_OPEN, MHEXTRA_LOCATOR_RECOVERY,
 };
 use crate::streaming::preparation::Bytes;
 use crate::WriterResources;
@@ -103,6 +103,39 @@ pub(super) fn write_file_encryption_record(
     write_extra_record(out, FHEXTRA_CRYPT, record.as_slice())?;
 
     Ok(())
+}
+
+/// How quick-open data is encrypted when the headers are: with the header
+/// key's salt and password check value and an IV of its own.
+#[derive(Clone, Copy)]
+pub(super) struct QuickOpenEncryption {
+    pub(super) salt: [u8; 16],
+    pub(super) iv: [u8; 16],
+    pub(super) check_value: [u8; 12],
+}
+
+/// The type-specific fields and extra area of a quick-open service header for
+/// `data_len` bytes of data. Encrypted data carries an encryption record, and
+/// its CRC32 is a MAC.
+pub(super) fn quick_open_parts(
+    data_len: u64,
+    data_crc32: u32,
+    encryption: Option<QuickOpenEncryption>,
+    resources: &WriterResources,
+) -> Result<(Bytes, Bytes)> {
+    let mut extra = Bytes::new(resources);
+    write_extra_record(&mut extra, FHEXTRA_SUBDATA, &[])?;
+    if let Some(encryption) = encryption {
+        write_file_encryption_record(
+            &mut extra,
+            encryption.salt,
+            encryption.iv,
+            encryption.check_value,
+            true,
+        )?;
+    }
+    let specific = stored_file_specific(b"QO", data_len, data_crc32, 0, None, 0, resources)?;
+    Ok((specific, extra))
 }
 
 fn join_record(parts: &[&[u8]], resources: &WriterResources) -> Result<Bytes> {
@@ -288,10 +321,40 @@ pub(super) fn file_specific(
     is_directory: bool,
     resources: &WriterResources,
 ) -> Result<Bytes> {
+    file_specific_with_crc(
+        name,
+        unpacked_size,
+        Some(data_crc32),
+        attributes,
+        mtime,
+        compression_info,
+        host_os,
+        is_directory,
+        resources,
+    )
+}
+
+/// As [`file_specific`], leaving the CRC32 out when there is none, as a
+/// member checked by its BLAKE2sp hash alone has.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn file_specific_with_crc(
+    name: &[u8],
+    unpacked_size: u64,
+    data_crc32: Option<u32>,
+    attributes: u64,
+    mtime: Option<u32>,
+    compression_info: u64,
+    host_os: u64,
+    is_directory: bool,
+    resources: &WriterResources,
+) -> Result<Bytes> {
     if name.is_empty() {
         return Err(Error::InvalidArgument("RAR 5 file name is empty"));
     }
-    let mut file_flags = FHFL_CRC32;
+    let mut file_flags = 0;
+    if data_crc32.is_some() {
+        file_flags |= FHFL_CRC32;
+    }
     if is_directory {
         file_flags |= FHFL_DIRECTORY;
     }
@@ -306,7 +369,9 @@ pub(super) fn file_specific(
     if let Some(mtime) = mtime {
         specific.extend_from_slice(&mtime.to_le_bytes());
     }
-    specific.extend_from_slice(&data_crc32.to_le_bytes());
+    if let Some(data_crc32) = data_crc32 {
+        specific.extend_from_slice(&data_crc32.to_le_bytes());
+    }
     specific.vint(compression_info);
     specific.vint(host_os);
     specific.vint(name.len() as u64);

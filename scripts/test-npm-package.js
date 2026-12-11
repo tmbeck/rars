@@ -5,12 +5,16 @@ import "./test-npm-errors.mjs";
 import "./test-npm-client.mjs";
 import "./test-npm-node.mjs";
 import "./test-npm-salvage.mjs";
+import "./test-npm-extract-modes.mjs";
+import "./test-npm-extract-behaviour.mjs";
+import "./test-npm-extract-stopped.mjs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { lstat, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import assert from "node:assert/strict";
+import { withSymlinkRecord } from "./npm-test-headers.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -43,7 +47,8 @@ await check("CommonJS and ESM expose the same async API", async () => {
   assert.throws(() => new RarWriter({ version: "RAR50" }), /unknown RAR version/);
   for (const settings of [
     { level: -1 }, { level: 6 }, { recoveryPercent: 0 }, { recoveryPercent: 101 },
-    { version: "rar29", recoveryPercent: 5 }, { encryptHeaders: true },
+    { version: "rar15", recoveryPercent: 5 },
+    { version: "rar40", recoveryPercent: 5, volumeSize: 65536 }, { encryptHeaders: true },
     { version: "rar20", password: "pw", encryptHeaders: true }, { volumeSize: 0 },
     { comment: "note", volumeSize: 4096 },
   ]) {
@@ -244,8 +249,9 @@ await check("RarWriter.fromArchive carries members over, and edits before writin
   const whole = await RarArchive.open(joined);
   assert.deepEqual(whole.entries.map((entry) => entry.name), ["big.bin", "small.txt"]);
   assert.deepEqual(await whole.get("big.bin").bytes(), big);
-  // Too small a staging limit refuses the write.
-  const capped = await RarWriter.fromArchive(archive, { maxStagedBytes: 1 });
+  // Too small a staging limit refuses the write. Preserved, these members would keep
+  // their packed data and stage nothing.
+  const capped = await RarWriter.fromArchive(archive, { maxStagedBytes: 1, preserve: false });
   await assert.rejects(capped.bytes(), (error) => error.code === "RESOURCE_LIMIT");
 });
 
@@ -469,6 +475,30 @@ await check("progress reports the engine's stages in bytes", async () => {
   }
 });
 
+await check("a redirection that stores data reads the same with progress", async () => {
+  const writer = new RarWriter({ version: "rar50" }).add("large.txt", LARGE).add("hello.txt", HELLO);
+  const archive = await RarArchive.open(withSymlinkRecord(await writer.bytes(), "large.txt", "target"));
+  const entry = archive.get("large.txt");
+  assert.equal(entry.isLink, true);
+  assert.equal(decode(await entry.readLink()), "target");
+  assert.deepEqual(await entry.bytes(), LARGE);
+  assert.deepEqual(await entry.bytes({ onProgress: () => {} }), LARGE);
+  assert.deepEqual(await archive.readMany(["hello.txt", "large.txt"], { onProgress: () => {} }), [HELLO, LARGE]);
+  // The engine's own events; the last one counts what the call returned, nothing for a test.
+  const tested = [];
+  await archive.test({ onProgress: (event) => tested.push(event) });
+  const both = LARGE.length + HELLO.length;
+  assert.ok(tested.some((event) => event.total === both && event.completed === both));
+  // Extraction makes a link and never reads the data, which its checksum covers.
+  const directory = await mkdtemp(path.join(os.tmpdir(), "rars-data-link-"));
+  try {
+    await assert.rejects(archive.extractAll(directory), (error) => error.code === "CHECKSUM_MISMATCH");
+    await assert.rejects(lstat(path.join(directory, "large.txt")));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 await check("codec work leaves the Node event loop responsive", async () => {
   const writer = new RarWriter({ version: "rar50", level: 5 });
   writer.add("large.txt", new Uint8Array(4_000_000).fill(120));
@@ -647,6 +677,39 @@ await check("a missing volume rejects with MISSING_VOLUME, its index and, by pat
   }
 });
 
+await check("a later volume with a damaged header is named by index and, read from a file, path", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "rars-damaged-"));
+  try {
+    for (const version of ["rar29", "rar50"]) {
+      const writer = new RarWriter({ version, level: 0, volumeSize: 4096 })
+        .add("large.bin", new Uint8Array(30000).map((_, at) => (at * 31) & 255));
+      const name = version === "rar50" ? `${version}.part1.rar` : `${version}.rar`;
+      const paths = await writer.writeTo(path.join(directory, name));
+      assert.ok(paths.length > 3);
+      const parts = await Promise.all(paths.map(async (file) => new Uint8Array(await readFile(file))));
+      parts[2][8] ^= 0xff;
+      await writeFile(paths[2], parts[2]);
+      const named = (label, file) => (error) => {
+        assert.ok(error instanceof RarError, label);
+        assert.equal(error.details.volumeIndex, 2, `${label}: ${error.message}`);
+        assert.equal(error.details.path, file, label);
+        assert.ok(error.message.startsWith("in volume 3: "), `${label}: ${error.message}`);
+        return true;
+      };
+      await assert.rejects(RarArchive.open(paths[0]), named(`${version} by path`, paths[2]));
+      await assert.rejects(RarArchive.open(parts), named(`${version} as bytes`, undefined));
+      const first = await RarArchive.open(parts[0]);
+      await assert.rejects(first.test({ volumes: paths.slice(1) }), named(`${version} test`, paths[2]));
+      await assert.rejects(first.extractAll(path.join(directory, `${version}-out`), { volumes: paths.slice(1) }),
+        named(`${version} extractAll`, paths[2]));
+      await assert.rejects(first.test({ volumes: parts.slice(1) }), named(`${version} arriving bytes`, undefined));
+      first.close();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 await check("volumes out of order reject with VOLUME_ORDER and the volume's index", async () => {
   const payload = new Uint8Array(180000).fill(5);
   const outOfOrder = (error) => error instanceof RarError && error.code === "VOLUME_ORDER"
@@ -675,11 +738,12 @@ await check("volumes out of order reject with VOLUME_ORDER and the volume's inde
       await assert.rejects(archive.extractAll(path.join(directory, `${version}-out`)), outOfOrder);
       archive.close();
     }
-    // RAR 2.0 volumes record no number, so a swap shows only as damage.
+    // RAR 2.0 volumes record no number, so a swap shows only as a broken split member.
     const parts = await new RarWriter({ version: "rar20", level: 0, volumeSize: 64 * 1024 })
       .add("large.bin", payload).volumes();
-    const unnumbered = await RarArchive.open([parts[0], parts[2], parts[1], ...parts.slice(3)]);
-    await assert.rejects(unnumbered.entries[0].bytes(), (error) => error.code === "INVALID_ARCHIVE");
+    await assert.rejects(RarArchive.open([parts[0], parts[2], parts[1], ...parts.slice(3)]),
+      (error) => error.code === "INVALID_ARCHIVE"
+        && error.details.contexts.some((context) => context.kind === "volume"));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -702,11 +766,15 @@ await check("RAR5 decoder and volume budgets reach WASM", async () => {
     if (modern) writer.add("b.txt", SECOND);
     const parts = await writer.volumes();
     const volumes = await RarArchive.open(parts);
-    await assert.rejects(volumes.entries[0].bytes({ maxTotalOutputBytes: payload.length - (modern ? 0 : 1) }), limited);
+    await assert.rejects(volumes.entries[0].bytes({ maxTotalOutputBytes: payload.length - 1 }), limited);
     await assert.rejects(volumes.test({ maxMemberOutputBytes: payload.length - 1 }), limited);
-    assert.deepEqual(await volumes.entries[0].bytes({ maxTotalOutputBytes: payload.length + SECOND.length }), payload);
+    assert.deepEqual(await volumes.entries[0].bytes({ maxTotalOutputBytes: payload.length }), payload);
     // b.txt starts after a.bin has filled the first volumes.
-    if (modern) assert.equal(volumes.get("b.txt").volumeIndex, parts.length - 1);
+    if (modern) {
+      const last = volumes.get("b.txt");
+      assert.equal(last.volumeIndex, parts.length - 1);
+      assert.deepEqual(await last.bytes({ maxTotalOutputBytes: SECOND.length }), SECOND);
+    }
   }
 });
 
@@ -726,13 +794,52 @@ await check("legacy filename views preserve bytes and Unicode names", async () =
     .add(new Uint8Array([129]), HELLO).bytes();
   await assert.rejects(RarArchive.open(bytes, { legacyNameEncoding: "windows-1252" }),
     (error) => error.code === "INVALID_OPTION");
-  await assert.rejects(RarArchive.open(bytes, { legacyNameEncoding: "auto" }),
+  await assert.rejects(RarArchive.open(bytes, { legacyNameEncoding: "bogus" }),
     (error) => error.code === "INVALID_OPTION");
   const parts = await new RarWriter({ version: "rar29", level: 0, volumeSize: 64000 })
     .add(raw, new Uint8Array(180000).fill(9)).volumes();
   const archive = await RarArchive.open(parts, { legacyNameEncoding: "cp850" });
   assert.equal(archive.entries[0].name, "café.txt");
   assert.equal((await archive.get("café.txt").bytes()).length, 180000);
+});
+
+
+await check("detect resolves legacy filenames across a volume set", async () => {
+  const writer = new RarWriter({ version: "rar29", level: 0, volumeSize: 64000 });
+  writer.add("cover.jpg", new Uint8Array(66000));
+  const names = ["cover.jpg"];
+  // "漫画/第1話/ページ" in CP932.
+  const prefix = [0x96, 0x9f, 0x89, 0xe6, 0x2f, 0x91, 0xe6, 0x31,
+    0x98, 0x62, 0x2f, 0x83, 0x79, 0x81, 0x5b, 0x83, 0x57];
+  for (let index = 1; index <= 20; index++) {
+    const suffix = `${String(index).padStart(2, "0")}.jpg`;
+    names.push(`漫画/第1話/ページ${suffix}`);
+    writer.add(new Uint8Array([...prefix, ...text.encode(suffix)]), new Uint8Array(10000).fill(index));
+  }
+  const parts = await writer.volumes();
+  assert.ok(parts.length > 1);
+  const first = await RarArchive.open(parts[0], { legacyNameEncoding: "detect" });
+  assert.equal(first.legacyNameEncoding, null);
+  const archive = await RarArchive.open(parts, { legacyNameEncoding: "detect" });
+  assert.equal(archive.legacyNameEncoding, "cp932");
+  assert.deepEqual(archive.entries.map((entry) => entry.name), names);
+  assert.equal((await archive.get(names.at(-1)).bytes())[0], 20);
+
+  const directory = await mkdtemp(path.join(os.tmpdir(), "rars-detect-"));
+  try {
+    await archive.extractAll(directory);
+    assert.equal((await readFile(path.join(directory, names.at(-1))))[0], 20);
+    const streamed = path.join(directory, "streamed");
+    await first.extractAll(streamed, { volumes: parts.slice(1) });
+    assert.equal((await readFile(path.join(streamed, names.at(-1))))[0], 20);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+
+  const ascii = await new RarWriter({ version: "rar29", level: 0 }).add("page.jpg", HELLO).bytes();
+  const asciiArchive = await RarArchive.open(ascii, { legacyNameEncoding: "detect" });
+  assert.equal(asciiArchive.legacyNameEncoding, null);
+  assert.equal(asciiArchive.entries[0].name, "page.jpg");
 });
 
 

@@ -1,157 +1,60 @@
 use super::*;
-use crate::extraction_control::{finish_member, finish_split_member, Resume};
 use crate::output_limit::OutputBudget;
 use crate::source::RangeReader;
-use crate::volume_extract::{FragmentWalk, LazyChain, VolumeEnd, VolumeFeed};
+use crate::volume_extract::{
+    settle_split, FragmentWalk, LazyChain, SplitFailure, VolumeEnd, VolumeFeed,
+};
 
-pub(super) fn extract<F, B: Budget>(
-    feed: &mut VolumeFeed<'_, '_, Archive>,
-    options: crate::ArchiveReadOptions<'_>,
-    mut open: F,
-    allowance: &B,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
-    options.check_cancelled()?;
-    let Some(mut volume) = feed.next()? else {
-        return Err(Error::InvalidHeader("RAR 1.3 volume set is empty"));
-    };
-    let password = options.password;
-    let mut budget = OutputBudget::new(options);
-    let mut unpack15 = Decoder15::with_allowance(allowance);
-    unpack15.read_control = budget.control.clone();
-    let mut extracted_count = 0usize;
-    let mut skip = 0;
+impl crate::volume_extract::VolumeFamily for Archive {
+    const EMPTY: &'static str = "RAR 1.3 volume set is empty";
+    const SPLIT_BEFORE: &'static str = "RAR 1.3 split entry flags are inconsistent";
+    const INTERRUPTED: &'static str = "RAR 1.3 split entry is interrupted by a regular entry";
 
-    loop {
-        let mut resume = None;
-        let count = volume.entries.len();
-        for (index, entry) in volume.entries.iter().enumerate().skip(skip) {
-            options.check_cancelled()?;
-            let solid = volume.main.is_solid() && extracted_count != 0;
-            if entry.is_split_before() {
-                return Err(Error::InvalidHeader(
-                    "RAR 1.3 split entry flags are inconsistent",
-                ));
-            }
-            if entry.is_split_after() {
-                if index + 1 != count {
-                    return Err(Error::InvalidHeader(
-                        "RAR 1.3 split entry is interrupted by a regular entry",
-                    ));
-                }
-                let last = match extract_split(
-                    &volume,
-                    entry,
-                    feed,
-                    &mut budget,
-                    &mut unpack15,
-                    solid,
-                    &mut open,
-                ) {
-                    Ok(last) => {
-                        extracted_count += 1;
-                        last
-                    }
-                    Err(SplitFailure { error, last: None }) => return Err(error),
-                    // The member's last volume is in hand, so a member error
-                    // handler can carry on past it, as for any other member.
-                    Err(SplitFailure {
-                        error,
-                        last: Some(last),
-                    }) => {
-                        match finish_split_member(
-                            &mut None,
-                            options,
-                            || crate::rar13_member(entry),
-                            volume.main.is_solid(),
-                            error,
-                        )? {
-                            Resume::Fresh => {
-                                unpack15.reset();
-                                unpack15.read_control = budget.control.clone();
-                                extracted_count = 0;
-                            }
-                            Resume::Solid => extracted_count += 1,
-                        }
-                        *last
-                    }
-                };
-                resume = Some(last);
-                break;
-            }
-            let meta = entry.metadata();
-            if meta.is_directory {
-                options.check_cancelled()?;
-                let _ = open(&meta)?;
-                options.check_cancelled()?;
-                extracted_count += 1;
-                continue;
-            }
-            options.check_cancelled()?;
-            let result = (|| {
-                budget.check(u64::from(entry.header.unp_size), &meta.name)?;
-                let mut writer = open(&meta)?;
-                options.check_cancelled()?;
-                budget.run(&meta.name, &mut writer, |mut writer| {
-                    entry
-                        .write_compressed_to(&volume, password, &mut unpack15, solid, &mut writer)
-                        .map_err(|error| entry.entry_error("extracting", error))?;
-                    options.check_cancelled()?;
-                    Ok(())
-                })
-            })();
-            let archive_solid = volume.main.is_solid();
-            match finish_member(
-                &mut None,
-                options,
-                || crate::rar13_member(entry),
-                archive_solid,
-                result,
-            )? {
-                Some(Resume::Fresh) => {
-                    unpack15.reset();
-                    unpack15.read_control = budget.control.clone();
-                    extracted_count = 0;
-                }
-                Some(Resume::Solid) | None => extracted_count += 1,
-            }
-        }
-        if let Some(last) = resume {
-            // A continuation is always the first entry of its volume.
-            volume = last;
-            skip = 1;
-            continue;
-        }
-        let end = if volume.main.is_volume() {
-            VolumeEnd::Unknown
-        } else {
-            VolumeEnd::Last
-        };
-        match feed.after(end)? {
-            Some(next) => {
-                volume = next;
-                skip = 0;
-            }
-            None => break,
+    fn of(archive: crate::Archive) -> Option<Self> {
+        match archive {
+            crate::Archive::Rar13(archive) => Some(archive),
+            _ => None,
         }
     }
 
-    options.check_cancelled()?;
-    Ok(())
-}
+    fn split_before(entry: &Entry) -> bool {
+        entry.is_split_before()
+    }
 
-/// A split member that failed, and the volume holding its end when the walk
-/// could still read that far.
-struct SplitFailure {
-    error: Error,
-    last: Option<Box<Archive>>,
-}
+    fn split_after(entry: &Entry) -> bool {
+        entry.is_split_after()
+    }
 
-impl From<Error> for SplitFailure {
-    fn from(error: Error) -> Self {
-        Self { error, last: None }
+    fn solid_member(&self, _: &Entry) -> bool {
+        self.main.is_solid()
+    }
+
+    fn volume_end(&self) -> VolumeEnd {
+        VolumeEnd::of(self.main.is_volume(), None)
+    }
+
+    fn extract_split<'o>(
+        &self,
+        first: &Entry,
+        feed: &mut VolumeFeed<'_, 'o, Self>,
+        session: &mut <Self as crate::member_batches::Sequential>::Session<'o>,
+        budget: &mut OutputBudget,
+        open: &mut crate::member_batches::OpenOn<'_, ExtractedEntryMeta>,
+        _: &mut crate::extraction_links::Links<'_>,
+        has_on_error: bool,
+    ) -> std::result::Result<Self, SplitFailure<Self>> {
+        // Until a compressed member has decoded there is no history to carry on from.
+        let solid = session.solid && session.decoder.state.is_some();
+        extract_split(
+            self,
+            first,
+            feed,
+            budget,
+            &mut session.decoder,
+            solid,
+            open,
+            has_on_error,
+        )
     }
 }
 
@@ -162,18 +65,17 @@ impl From<Error> for SplitFailure {
 /// RAR 1.5 and later, a fragment's header gives no checksum of its own
 /// packed data (RAR 1.402 writes a running checksum of the input there), so
 /// the damaged volume isn't named.
-fn extract_split<F, B: Budget>(
+#[allow(clippy::too_many_arguments)]
+fn extract_split(
     volume: &Archive,
     first: &Entry,
     feed: &mut VolumeFeed<'_, '_, Archive>,
     budget: &mut OutputBudget,
-    unpack15: &mut Decoder15<B>,
+    unpack15: &mut Decoder15,
     solid: bool,
-    open: &mut F,
-) -> std::result::Result<Archive, SplitFailure>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
+    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    has_on_error: bool,
+) -> std::result::Result<Archive, SplitFailure<Archive>> {
     let options = feed.options();
     options.check_cancelled()?;
     budget.check(u64::from(first.header.unp_size), &first.name)?;
@@ -182,39 +84,27 @@ where
         options.password.ok_or(Error::NeedPassword)?;
     }
     let mut walk = SplitWalk::new(feed, first, &unpack15.allowance)?;
-    match extract_split_walk(volume, first, &mut walk, budget, unpack15, solid, open) {
-        Ok(()) => Ok(walk.into_last_volume()?),
-        Err(error)
-            if options.member_errors.is_none()
-                || matches!(
-                    error.kind(),
-                    crate::ErrorKind::Cancelled
-                        | crate::ErrorKind::Io
-                        | crate::ErrorKind::ResourceLimit
-                ) =>
-        {
-            Err(error.into())
-        }
-        Err(error) => Err(SplitFailure {
-            error,
-            last: walk.into_last_volume().ok().map(Box::new),
-        }),
-    }
+    let walked = extract_split_walk(volume, first, &mut walk, budget, unpack15, solid, open);
+    settle_split(
+        walked.map(Some),
+        move || walk.into_last_volume(),
+        &options,
+        has_on_error,
+        &budget.control,
+        &first.name,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_split_walk<F, B: Budget>(
+fn extract_split_walk(
     volume: &Archive,
     first: &Entry,
-    walk: &mut SplitWalk<'_, '_, '_, B>,
+    walk: &mut SplitWalk<'_, '_, '_>,
     budget: &mut OutputBudget,
-    unpack15: &mut Decoder15<B>,
+    unpack15: &mut Decoder15,
     solid: bool,
-    open: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
-{
+    open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+) -> Result<Box<dyn Write>> {
     let options = walk.options;
     let first_reader = volume
         .source
@@ -279,14 +169,15 @@ where
             options.check_cancelled()
         })
         .map_err(|error| first.entry_error("extracting", error))
-        .map_err(|error| walk.failure.take().unwrap_or(error))
+        .map_err(|error| walk.failure.take().unwrap_or(error))?;
+    Ok(writer)
 }
 
-fn packed_reader<R: Read>(
-    chain: R,
+fn packed_reader<'a>(
+    chain: LazyChain<'a>,
     encrypted: bool,
     password: Option<&[u8]>,
-) -> Result<PackedReader<R>> {
+) -> Result<PackedReader<'a>> {
     if !encrypted {
         return Ok(PackedReader::Plain(chain));
     }
@@ -301,23 +192,23 @@ fn packed_reader<R: Read>(
 }
 
 /// Fetches a split member's later volumes as its reader reaches each fragment's end.
-struct SplitWalk<'f, 'p, 'o, B: Budget> {
+struct SplitWalk<'f, 'p, 'o> {
     feed: &'f mut VolumeFeed<'p, 'o, Archive>,
     options: crate::ArchiveReadOptions<'o>,
     first: Entry,
     split_after: bool,
     last: Option<Archive>,
     /// The volume of each fragment, charged to the reader workspace.
-    fragments: Buffer<usize, B>,
+    fragments: Buffer<usize>,
     /// A refused or missing volume, reported as itself rather than as a decode failure.
     failure: Option<Error>,
 }
 
-impl<'f, 'p, 'o, B: Budget> SplitWalk<'f, 'p, 'o, B> {
+impl<'f, 'p, 'o> SplitWalk<'f, 'p, 'o> {
     fn new(
         feed: &'f mut VolumeFeed<'p, 'o, Archive>,
         first: &Entry,
-        allowance: &B,
+        allowance: &Allowance,
     ) -> Result<Self> {
         Ok(Self {
             fragments: Buffer::copied(&[feed.current_index()], allowance)?,
@@ -405,7 +296,7 @@ impl<'f, 'p, 'o, B: Budget> SplitWalk<'f, 'p, 'o, B> {
     }
 }
 
-impl<B: Budget> FragmentWalk for SplitWalk<'_, '_, '_, B> {
+impl FragmentWalk for SplitWalk<'_, '_, '_> {
     fn next_fragment(&mut self) -> Result<Option<RangeReader<'static>>> {
         let error = match &self.failure {
             Some(error) => error.clone(),

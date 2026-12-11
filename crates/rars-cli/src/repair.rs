@@ -1,14 +1,12 @@
 use crate::cli::RepairArgs;
-use crate::password::read_archive_path_prompting;
+use crate::password::{classify_rars_error, error_needs_password, prompt_password_if_tty};
 use crate::volumes::{infer_part_index, parse_rar3_rev_volume, path_has_extension};
 use crate::{resolve_password_args, CliError, CliResult};
 use rars::crc32::crc32;
+use rars::volume_name::{self, VolumeNaming};
 use rars::Error;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-
-const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 
 pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
     let mut password = resolve_password_args(&args.password)?;
@@ -19,50 +17,37 @@ pub(crate) fn cmd_repair(args: RepairArgs) -> CliResult<()> {
         }
         return cmd_repair_volumes(&paths);
     }
-    let archive = read_archive_path_prompting(&paths[0], &mut password);
-    match archive {
-        Ok(archive) => {
-            let report = crate::write_archive_file(&paths[1], |output| {
-                archive
-                    .repair_recovery_to_with_report(
-                        output,
-                        crate::password::password_bytes(&password),
-                    )
-                    .map_err(|err| {
-                        CliError::general(format!(
-                            "failed to repair archive '{}': {err}",
-                            paths[0].display()
-                        ))
-                    })
-            })?;
-            print_repair_report(&paths[1], report);
-        }
-        Err(parse_error) => {
-            if !path_starts_with(&paths[0], RAR50_SIGNATURE)? {
-                return Err(parse_error);
+    let report = loop {
+        let options = match crate::password::password_bytes(&password) {
+            Some(password) => rars::ArchiveReadOptions::with_password(password),
+            None => rars::ArchiveReadOptions::new(),
+        };
+        match rars::ArchiveReader::repair_path_to_path_with_options(&paths[0], &paths[1], options) {
+            Ok(report) => break report,
+            Err(error) if password.is_none() && error_needs_password(&error) => {
+                match prompt_password_if_tty()? {
+                    Some(prompted) => password = Some(prompted),
+                    None => return Err(repair_error(&paths[0], error)),
+                }
             }
-            let options = match crate::password::password_bytes(&password) {
-                Some(password) => rars::ArchiveReadOptions::with_password(password),
-                None => rars::ArchiveReadOptions::new(),
-            };
-            // Read as needed and published only once the repair parses.
-            let report = rars::rar50::repair_inline_recovery_to_path_with_options(
-                fs::File::open(&paths[0])?,
-                &paths[1],
-                options,
-            )
-            .map_err(|repair_error| {
-                format!(
-                    "failed to parse archive '{}': {}; raw inline recovery repair also failed: {}",
-                    paths[0].display(),
-                    parse_error,
-                    repair_error
-                )
-            })?;
-            print_repair_report(&paths[1], report);
+            Err(error) => return Err(repair_error(&paths[0], error)),
         }
-    }
+    };
+    print_repair_report(&paths[1], report);
     Ok(())
+}
+
+fn repair_error(path: &Path, error: Error) -> CliError {
+    let path = path.display();
+    classify_rars_error(error, |error| {
+        match error.root_cause() {
+        Error::UnsupportedSignature => format!("failed to identify archive '{path}': {error}"),
+        Error::RepairFallbackFailed { parse, repair } => format!(
+            "failed to parse archive '{path}': {parse}; raw inline recovery repair also failed: {repair}"
+        ),
+        _ => format!("failed to repair archive '{path}': {error}"),
+    }
+    })
 }
 
 fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
@@ -82,13 +67,6 @@ fn print_repair_report(path: &Path, report: rars::RecoveryRepairReport) {
     } else {
         println!("{}; wrote {path}", actions.join(", "));
     }
-}
-
-fn path_starts_with(path: &Path, prefix: &[u8]) -> CliResult<bool> {
-    let mut file = fs::File::open(path)?;
-    let mut buf = vec![0; prefix.len()];
-    let read = std::io::Read::read(&mut file, &mut buf)?;
-    Ok(read == prefix.len() && buf == prefix)
 }
 
 fn cmd_repair_volumes(paths: &[PathBuf]) -> CliResult<()> {
@@ -145,7 +123,7 @@ fn cmd_repair_rev5(paths: &[PathBuf]) -> CliResult<()> {
     rars::rar50::repair_rev5_volumes_to(&slots, &recovery, |index, bytes| {
         let path =
             repaired_volume_path(&out_dir, &data_inputs, index, usize::from(first.data_count));
-        write_repaired_volume(&path, bytes)?;
+        rars::publish::write_file(&path, bytes)?;
         println!("repaired {}", path.display());
         Ok(())
     })
@@ -198,20 +176,12 @@ fn cmd_repair_rev3(paths: &[PathBuf]) -> CliResult<()> {
         .collect();
     rars::rar15_40::repair_rev3_volumes_to(&slots, recovery_count, &recovery, |index, bytes| {
         let path = repaired_volume_path(&out_dir, &data_inputs, index, data_count);
-        write_repaired_volume(&path, bytes)?;
+        rars::publish::write_file(&path, bytes)?;
         println!("repaired {}", path.display());
         Ok(())
     })
     .map_err(|err| CliError::general(format!("failed to repair RAR 3 REV volume set: {err}")))?;
     Ok(())
-}
-
-fn write_repaired_volume(path: &Path, bytes: &[u8]) -> rars::Result<()> {
-    crate::write_archive_file(path, |output| {
-        output.write_all(bytes)?;
-        Ok(())
-    })
-    .map_err(|error| Error::from(std::io::Error::other(error)))
 }
 
 fn repaired_volume_path(
@@ -220,47 +190,43 @@ fn repaired_volume_path(
     index: usize,
     data_count: usize,
 ) -> PathBuf {
-    let Some(first_path) = data_inputs.first().map(|(path, _)| path) else {
-        return out_dir.join(format!("repaired.part{}.rar", index + 1));
+    let fallback = || out_dir.join(format!("repaired.part{}.rar", index + 1));
+    let Some(file_name) = data_inputs
+        .first()
+        .and_then(|(path, _)| path.file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return fallback();
     };
-    let Some(file_name) = first_path.file_name().and_then(|name| name.to_str()) else {
-        return out_dir.join(format!("repaired.part{}.rar", index + 1));
-    };
-    let lower = file_name.to_ascii_lowercase();
-    if let Some(part_pos) = lower.rfind(".part") {
-        if lower.ends_with(".rar") {
-            let digits = &file_name[part_pos + ".part".len()..file_name.len() - 4];
-            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                let width = digits.len().max(data_count.to_string().len());
-                return out_dir.join(format!(
-                    "{}.part{:0width$}.rar",
-                    &file_name[..part_pos],
-                    index + 1,
-                    width = width
-                ));
-            }
+    let name = volume_name::parse(Path::new(file_name)).filter(|name| !name.self_extracting);
+    match name {
+        // Lower case throughout, unlike the `.RAR` the writers keep.
+        Some(name) if name.naming == VolumeNaming::Part => {
+            let width = name.width.max(data_count.to_string().len());
+            out_dir.join(format!(
+                "{}.part{:0width$}.rar",
+                &file_name[..name.base.len()],
+                index + 1,
+            ))
         }
+        Some(_) => {
+            let first_out = out_dir.join(file_name);
+            let first_out = if file_name.to_ascii_lowercase().ends_with(".rar") {
+                first_out
+            } else {
+                first_out.with_extension("rar")
+            };
+            crate::volumes::volume_part_path(&first_out, index).unwrap_or_else(|_| fallback())
+        }
+        None => fallback(),
     }
-    if lower.ends_with(".rar")
-        || lower
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| crate::volumes::old_style_index(ext.as_bytes()).is_some())
-    {
-        let first_out = out_dir.join(file_name);
-        let first_out = if lower.ends_with(".rar") {
-            first_out
-        } else {
-            first_out.with_extension("rar")
-        };
-        return crate::volumes::volume_part_path(&first_out, index)
-            .unwrap_or_else(|_| out_dir.join(format!("repaired.part{}.rar", index + 1)));
-    }
-    out_dir.join(format!("repaired.part{}.rar", index + 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RAR50_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 
     fn fixture(family: &str, name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -487,14 +453,20 @@ mod tests {
                 .add_bytes(b"file".to_vec(), vec![b'p'; 4096], None, None)
                 .unwrap();
             let original = builder.to_bytes().unwrap();
-            let raw = rars::rar50::Archive::parse_with_password(
+            let raw = rars::rar50::Archive::parse_with_options(
                 &original,
-                encrypted.then_some(b"secret".as_slice()),
+                rars::ArchiveReadOptions::with_optional_password(
+                    encrypted.then_some(b"secret".as_slice()),
+                ),
             )
             .unwrap();
             let mut damaged = original.clone();
             damaged[raw.files().next().unwrap().block.offset] ^= 0xff;
-            assert!(rars::rar50::Archive::parse(&damaged).is_err());
+            assert!(rars::rar50::Archive::parse_with_options(
+                &damaged,
+                rars::ArchiveReadOptions::default()
+            )
+            .is_err());
             let input = root.join("input.rar");
             let output = root.join("output.rar");
             fs::write(&input, &damaged).unwrap();
@@ -575,13 +547,14 @@ mod tests {
             .add_bytes(b"file".to_vec(), vec![b'p'; 4096], None, None)
             .unwrap();
         let mut damaged = builder.to_bytes().unwrap();
-        let offset = rars::rar50::Archive::parse(&damaged)
-            .unwrap()
-            .files()
-            .next()
-            .unwrap()
-            .block
-            .offset;
+        let offset =
+            rars::rar50::Archive::parse_with_options(&damaged, rars::ArchiveReadOptions::default())
+                .unwrap()
+                .files()
+                .next()
+                .unwrap()
+                .block
+                .offset;
         damaged[offset] ^= 0xff;
         let input = root.join("input.rar");
         fs::write(&input, &damaged).unwrap();

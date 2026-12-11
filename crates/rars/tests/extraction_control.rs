@@ -1,5 +1,10 @@
 #![cfg(feature = "write")]
 
+use crate::data;
+use crate::sinks;
+use data::xorshift;
+use sinks::Capture;
+
 use rars::{
     Archive, ArchiveReadOptions, ArchiveReader, ArchiveVersion, Builder, Error,
     ExtractionDecision as Decision, ExtractionOutcome as Outcome,
@@ -18,16 +23,6 @@ const VERSIONS: [ArchiveVersion; 8] = [
     ArchiveVersion::Rar70,
 ];
 
-struct Capture(Rc<RefCell<Vec<u8>>>);
-impl Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 fn archive(version: ArchiveVersion, solid: bool, encrypted: bool) -> Archive {
     let mut builder = Builder::new(version)
         .solid(solid)
@@ -195,7 +190,7 @@ fn volume_api_member_handler_can_continue_after_a_dictionary_limit() {
     rars::extract_volumes_to_with_options(
         std::slice::from_ref(&archive),
         ArchiveReadOptions::new()
-            .with_rar50_dictionary_size_limit(0)
+            .with_max_rar50_dictionary_bytes(0)
             .with_member_error_handler(&handler),
         |_| {
             opened += 1;
@@ -872,7 +867,7 @@ fn skipping_a_bad_checksum_continues_but_extracting_it_stops() {
             let result = archive.extract_with_control_and_errors(
                 ArchiveReadOptions::new()
                     .with_max_total_output_bytes(limit)
-                    .with_rar50_buffered_decode_limit(0),
+                    .with_max_rar50_buffered_member_bytes(0),
                 |member| {
                     Ok(Decision::Extract(if member.meta.name == b"first" {
                         Box::new(io::sink()) as Box<dyn Write>
@@ -1081,15 +1076,7 @@ fn controlled_directory_extraction_selects_a_writer_without_spending_output_quot
 
 #[test]
 fn a_solid_skip_budget_decodes_a_skipped_member_and_delivers_the_ones_after_it() {
-    let mut state = 0x9e37_79b9u32;
-    let middle: Vec<u8> = (0..8192)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let middle = xorshift(8192, 0x9e37_79b9);
     let first = b"before the large member".to_vec();
     // Only the skipped member's history can produce this one.
     let last = middle[1000..1300].to_vec();

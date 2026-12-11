@@ -10,7 +10,20 @@ mod block_ops;
 mod blocks_ahead;
 #[cfg(feature = "write")]
 mod encoder;
+#[cfg(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod members_ahead;
+#[cfg(all(
+    feature = "parallel",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+pub(crate) use members_ahead::{Claimed, MembersAhead, Offered};
 mod filter_thread;
+mod one_pass;
+#[cfg(all(test, feature = "write", feature = "parallel"))]
+pub(crate) use encoder::adopted_trees;
 #[cfg(feature = "write")]
 pub use encoder::{
     encode_compressed_block, encode_literal_only, encode_lz_member, encode_lz_member_with_history,
@@ -19,11 +32,13 @@ pub use encoder::{
 };
 #[cfg(feature = "write")]
 pub(crate) use encoder::{
-    encode_filtered_run, encode_owned_member, filter_run_in_place,
-    filter_streaming_blocks_in_place, filtered_owned_member, filtered_run_bytes, packed_index_fits,
-    packed_most, searches_tree, streaming_blocks_in_window, streaming_blocks_with_finder,
-    BlockSplitter, EncodeFilter, FilteredRunBlocks, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS,
-    MAX_LZ_BLOCK_SIZE,
+    encode_filtered_run, encode_filtered_run_on, encode_owned_member, filter_run_in_place,
+    filter_streaming_blocks_in_place, filtered_owned_member, filtered_run_bytes, filtered_run_cuts,
+    hand_on_workspace, lazy_parse_workspace, packed_index_fits, packed_most, run_trees_workspace,
+    searches_tree, seed_chain, seed_chains, seed_run_tree, single_pass_tree_workspace,
+    streaming_blocks_handing_on, streaming_blocks_in_window, streaming_blocks_with_finder,
+    streaming_blocks_with_tree, tree_link_bytes, BlockSplitter, EncodeFilter, FilteredRunBlocks,
+    HandedTree, RunFinder, LZ_BLOCK_SIZE, MAX_DELTA_CHANNELS, MAX_LZ_BLOCK_SIZE,
 };
 #[cfg(all(test, feature = "write"))]
 pub(crate) use encoder::{
@@ -31,11 +46,13 @@ pub(crate) use encoder::{
 };
 pub(crate) use filter_thread::FILTER_THREAD_BYTES;
 
+use super::cached_bits::CachedBits as BitReader;
 use super::filters::{self, DeltaErrorMessages};
-use super::workspace::{Allowance, Budget, Buffer};
+use super::workspace::{Allowance, Buffer};
 use super::{Error, Result};
 use std::io::Read;
 use std::ops::Range;
+use std::sync::Arc;
 
 pub const LEVEL_TABLE_SIZE: usize = 20;
 pub const MAIN_TABLE_SIZE: usize = 306;
@@ -46,6 +63,8 @@ pub const LENGTH_TABLE_SIZE: usize = 44;
 const DEFAULT_DICTIONARY_SIZE: usize = 4 * 1024 * 1024;
 const MAX_INITIAL_OUTPUT_CAPACITY: usize = 1024 * 1024;
 const STREAM_FLUSH_THRESHOLD: usize = 64 * 1024;
+// Output a buffered member's one-pass region zeroes and fills at a time.
+const ONE_PASS_FLAT_BYTES: usize = 16 * 1024;
 // Literals decoded per burst before the loop polls again.
 const LITERAL_BURST: usize = 256;
 /// The longest filter the streaming decoder holds back to apply in place:
@@ -74,9 +93,9 @@ pub struct CompressedBlockHeader {
     pub payload_bits: usize,
 }
 
-struct OwnedCompressedBlock<B: Budget = Allowance> {
+struct OwnedCompressedBlock {
     header: CompressedBlockHeader,
-    payload: Buffer<u8, B>,
+    payload: Buffer<u8>,
 }
 
 #[derive(Debug)]
@@ -108,11 +127,11 @@ pub struct TableLengths {
     pub length: Vec<u8>,
 }
 
-struct OwnedLengths<B: Budget = Allowance> {
-    main: Buffer<u8, B>,
-    distance: Buffer<u8, B>,
-    align: Buffer<u8, B>,
-    length: Buffer<u8, B>,
+struct OwnedLengths {
+    main: Buffer<u8>,
+    distance: Buffer<u8>,
+    align: Buffer<u8>,
+    length: Buffer<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,34 +266,54 @@ pub fn read_level_lengths(input: &[u8]) -> Result<([u8; LEVEL_TABLE_SIZE], usize
 }
 
 #[derive(Debug)]
-struct ReaderTables<B: Budget> {
-    main: HuffmanState<B>,
-    distance: HuffmanState<B>,
-    align: HuffmanState<B>,
-    length: HuffmanState<B>,
+struct ReaderTables {
+    main: HuffmanState,
+    distance: HuffmanState,
+    align: HuffmanState,
+    length: HuffmanState,
     align_mode: bool,
 }
-impl<B: Budget> ReaderTables<B> {
-    fn from_lengths(lengths: &OwnedLengths<B>, allowance: &B) -> Result<Self> {
-        Ok(Self {
-            main: HuffmanState::from_lengths(&lengths.main, allowance)?,
-            distance: HuffmanState::from_lengths(&lengths.distance, allowance)?,
-            align: HuffmanState::from_lengths(&lengths.align, allowance)?,
-            length: HuffmanState::from_lengths(&lengths.length, allowance)?,
-            align_mode: lengths
-                .align
-                .iter()
-                .any(|&length| length != 0 && length != 4),
-        })
+impl ReaderTables {
+    /// Lengths are checked for all four tables before any changes.
+    fn assign(&mut self, lengths: &OwnedLengths) -> Result<()> {
+        let main = huffman_counts(&lengths.main)?;
+        let distance = huffman_counts(&lengths.distance)?;
+        let align = huffman_counts(&lengths.align)?;
+        let length = huffman_counts(&lengths.length)?;
+        self.main.assign_counted(&lengths.main, main)?;
+        self.distance.assign_counted(&lengths.distance, distance)?;
+        self.align.assign_counted(&lengths.align, align)?;
+        self.length.assign_counted(&lengths.length, length)?;
+        self.align_mode = lengths
+            .align
+            .iter()
+            .any(|&length| length != 0 && length != 4);
+        Ok(())
     }
-    fn try_clone(&self) -> Result<Self> {
-        Ok(Self {
-            main: self.main.try_clone()?,
-            distance: self.distance.try_clone()?,
-            align: self.align.try_clone()?,
-            length: self.length.try_clone()?,
-            align_mode: self.align_mode,
-        })
+
+    fn from_lengths(lengths: &OwnedLengths, allowance: &Allowance) -> Result<Self> {
+        let mut tables = Self {
+            main: HuffmanState::with_allowance(allowance),
+            distance: HuffmanState::with_allowance(allowance),
+            align: HuffmanState::with_allowance(allowance),
+            length: HuffmanState::with_allowance(allowance),
+            align_mode: false,
+        };
+        tables.assign(lengths)?;
+        Ok(tables)
+    }
+
+    /// In place when no one else holds them.
+    fn assign_into(
+        slot: &mut Option<Arc<Self>>,
+        lengths: &OwnedLengths,
+        allowance: &Allowance,
+    ) -> Result<()> {
+        if let Some(tables) = slot.as_mut().and_then(Arc::get_mut) {
+            return tables.assign(lengths);
+        }
+        *slot = Some(Arc::new(Self::from_lengths(lengths, allowance)?));
+        Ok(())
     }
 }
 
@@ -304,11 +343,11 @@ pub fn read_table_lengths(input: &[u8], algorithm_version: u8) -> Result<(TableL
     )
 }
 
-fn read_table_lengths_with_allowance<B: Budget>(
+fn read_table_lengths_with_allowance(
     input: &[u8],
     algorithm_version: u8,
-    allowance: &B,
-) -> Result<(OwnedLengths<B>, usize)> {
+    allowance: &Allowance,
+) -> Result<(OwnedLengths, usize)> {
     let table_size = table_length_count(algorithm_version)?;
     let (level_lengths, level_bits) = read_level_lengths(input)?;
     let level_decoder = HuffmanState::from_lengths(&level_lengths, allowance)?;
@@ -430,7 +469,7 @@ impl TryFrom<crate::FilterKind> for Rar50Filter {
 #[derive(Debug)]
 pub struct Unpack50Decoder {
     pub(crate) read_control: crate::read_control::ReadControl,
-    state: ReaderState<Allowance>,
+    state: ReaderState,
 }
 impl Clone for Unpack50Decoder {
     fn clone(&self) -> Self {
@@ -613,14 +652,14 @@ pub(crate) enum HistoryRetention {
 }
 
 #[derive(Debug)]
-pub(crate) struct ReaderState<B: Budget> {
+pub(crate) struct ReaderState {
     pub(crate) read_control: crate::read_control::ReadControl,
-    tables: Option<ReaderTables<B>>,
+    tables: Option<Arc<ReaderTables>>,
     reps: [usize; 4],
     last_length: usize,
-    history: Buffer<u8, B>,
+    history: Buffer<u8>,
     // A streamed member's history, kept as is so the next stream reuses it.
-    streamed_history: Option<StreamedHistory<B>>,
+    streamed_history: Option<StreamedHistory>,
     // Only this tail is reachable. Older bytes may remain as physical slack.
     history_window: usize,
     // Set when the last member's final block ended before its declared size,
@@ -632,14 +671,30 @@ pub(crate) struct ReaderState<B: Budget> {
     ran_past: bool,
     // Under salvage: what a buffered member that failed decoded before the
     // failure, up to the first filter it couldn't apply.
-    salvaged: Option<Buffer<u8, B>>,
+    salvaged: Option<Buffer<u8>>,
+    // The next buffered member's blocks, decoded ahead on the pool.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    claimed: Option<Claimed>,
+    // Whether the last claimed member replayed to its final block.
+    #[cfg(all(
+        feature = "parallel",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
+    replayed_whole: bool,
 }
 
-impl<B: Budget> ReaderState<B> {
-    pub(crate) fn allowance(&self) -> B {
+impl ReaderState {
+    pub(crate) fn allowance(&self) -> Allowance {
         self.history.allowance()
     }
-    pub(crate) fn new(allowance: &B) -> Self {
+    /// Whether this decoder's workspace has a ceiling.
+    pub(crate) fn is_limited(&self) -> bool {
+        self.history.is_limited()
+    }
+    pub(crate) fn new(allowance: &Allowance) -> Self {
         Self {
             read_control: crate::read_control::ReadControl::default(),
             tables: None,
@@ -651,7 +706,31 @@ impl<B: Budget> ReaderState<B> {
             ended_early: None,
             ran_past: false,
             salvaged: None,
+            #[cfg(all(
+                feature = "parallel",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            claimed: None,
+            #[cfg(all(
+                feature = "parallel",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            replayed_whole: false,
         }
+    }
+
+    /// Whether the next buffered member's blocks were decoded ahead.
+    pub(crate) fn has_claimed(&self) -> bool {
+        #[cfg(all(
+            feature = "parallel",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ))]
+        return self.claimed.is_some() && !self.is_limited();
+        #[cfg(not(all(
+            feature = "parallel",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        )))]
+        false
     }
 
     /// The length the last member decoded to, if its stream ended before its
@@ -667,7 +746,7 @@ impl<B: Budget> ReaderState<B> {
     }
 
     /// What a buffered member that failed under salvage decoded first.
-    pub(crate) fn take_salvaged(&mut self) -> Option<Buffer<u8, B>> {
+    pub(crate) fn take_salvaged(&mut self) -> Option<Buffer<u8>> {
         self.salvaged.take()
     }
 
@@ -683,12 +762,44 @@ impl<B: Budget> ReaderState<B> {
         }
     }
 
+    /// From `bit_pos` in `block`, where the declared size was reached: later blocks may set a solid successor's tables.
+    fn read_blocks_past_declared(
+        &mut self,
+        mut block: OwnedCompressedBlock,
+        mut bit_pos: usize,
+        input: &mut impl Read,
+        algorithm_version: u8,
+        allowance: &Allowance,
+    ) -> Result<Option<Resume>> {
+        loop {
+            if self.ran_past {
+                return Ok(Some(Resume { block, bit_pos }));
+            }
+            if block.header.is_last {
+                return Ok(None);
+            }
+            block = match read_compressed_block_salvaging(input, allowance, false) {
+                Ok(block) => block,
+                Err(error) => return end_past_declared(error).map(|()| None),
+            };
+            let tables;
+            (tables, bit_pos) = enter(&block, algorithm_version, self.tables.as_ref())?;
+            let bits = BitReader::at(&block.payload, bit_pos);
+            let past = refuse_stream_past_declared(&tables, bits, block.header.payload_bits);
+            // A refused block leaves no tables, as a failure among symbols does.
+            self.tables = None;
+            self.note_past_declared(past)?;
+            self.tables = Some(tables);
+        }
+    }
+
     fn flatten_streamed_history(&mut self, dictionary_size: usize) -> Result<()> {
         if let Some(history) = self.streamed_history.take() {
             self.history = history.into_buffer()?;
             // Bounded readers give back the ring's flush slack.
-            let limit = reader_history_limit::<B>(dictionary_size).max(self.history.len());
-            if B::LIMITED && self.history.capacity() > limit {
+            let limited = self.is_limited();
+            let limit = reader_history_limit(limited, dictionary_size).max(self.history.len());
+            if limited && self.history.capacity() > limit {
                 self.history.shrink_to(limit)?;
             }
         }
@@ -717,7 +828,7 @@ impl<B: Budget> ReaderState<B> {
     }
 
     #[cfg(test)]
-    fn with_history(history: Buffer<u8, B>) -> Self {
+    fn with_history(history: Buffer<u8>) -> Self {
         let mut state = Self::new(&history.allowance());
         state.history_window = history.len();
         state.history = history;
@@ -727,11 +838,7 @@ impl<B: Budget> ReaderState<B> {
     pub(crate) fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             read_control: self.read_control.clone(),
-            tables: self
-                .tables
-                .as_ref()
-                .map(ReaderTables::try_clone)
-                .transpose()?,
+            tables: self.tables.clone(),
             reps: self.reps,
             last_length: self.last_length,
             history_window: self.history_window,
@@ -741,8 +848,8 @@ impl<B: Budget> ReaderState<B> {
                     let mut history =
                         Buffer::with_capacity(streamed.window(), &streamed.allowance())?;
                     history.resize(streamed.zeros, 0)?;
-                    history.extend_from_slice(front).map_err(Into::into)?;
-                    history.extend_from_slice(back).map_err(Into::into)?;
+                    history.extend_from_slice(front)?;
+                    history.extend_from_slice(back)?;
                     history
                 }
                 // Slack is not reachable history and need not be copied.
@@ -752,6 +859,16 @@ impl<B: Budget> ReaderState<B> {
             ended_early: self.ended_early,
             ran_past: self.ran_past,
             salvaged: None,
+            #[cfg(all(
+                feature = "parallel",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            claimed: None,
+            #[cfg(all(
+                feature = "parallel",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            replayed_whole: false,
         })
     }
 
@@ -762,18 +879,38 @@ impl<B: Budget> ReaderState<B> {
         if solid {
             return std::mem::replace(self, decoder);
         }
-        if !B::LIMITED {
-            // An independent member needs no old bytes. Reusing the allocation
-            // keeps allocators from retaining a freed window per member.
-            let mut history = match self.streamed_history.take() {
-                Some(ring) => ring.bytes,
-                None => std::mem::replace(&mut self.history, Buffer::new(&decoder.allowance())),
-            };
-            history.clear();
-            self.history_window = 0;
-            decoder.history = history;
+        // An independent member needs no old bytes. Reusing the allocation
+        // keeps allocators from retaining a freed window per member. Under a
+        // limit it would carry one member's charge into the next.
+        if !self.is_limited() {
+            decoder.history = self.take_allocation();
         }
         decoder
+    }
+
+    pub(crate) fn take_allocation(&mut self) -> Buffer<u8> {
+        let empty = Buffer::new(&self.allowance());
+        let mut history = match self.streamed_history.take() {
+            Some(ring) => ring.bytes,
+            None => std::mem::replace(&mut self.history, empty),
+        };
+        history.clear();
+        self.history_window = 0;
+        history
+    }
+
+    pub(crate) fn holds_no_allocation(&self) -> bool {
+        self.history.capacity() == 0
+            && self
+                .streamed_history
+                .as_ref()
+                .is_none_or(|ring| ring.allocated() == 0)
+    }
+
+    pub(crate) fn reuse_allocation(&mut self, mut allocation: Buffer<u8>) {
+        debug_assert!(self.history.is_empty() && self.streamed_history.is_none());
+        allocation.clear();
+        self.history = allocation;
     }
 
     pub fn decode_member(
@@ -783,7 +920,7 @@ impl<B: Budget> ReaderState<B> {
         output_size: usize,
         solid: bool,
         mode: DecodeMode,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         self.read_control.check_codec()?;
         self.decode_member_with_dictionary(
             input,
@@ -803,7 +940,7 @@ impl<B: Budget> ReaderState<B> {
         dictionary_size: usize,
         solid: bool,
         mode: DecodeMode,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         self.decode_member_with_dictionary_and_history(
             input,
             algorithm_version,
@@ -825,9 +962,9 @@ impl<B: Budget> ReaderState<B> {
         solid: bool,
         mode: DecodeMode,
         history: HistoryRetention,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         self.read_control.check_codec()?;
-        let mut input = std::io::Cursor::new(input);
+        let mut input = crate::rar50::packed_bytes(input);
         self.decode_member_from_reader_with_dictionary_and_history(
             &mut input,
             algorithm_version,
@@ -846,7 +983,7 @@ impl<B: Budget> ReaderState<B> {
         output_size: usize,
         solid: bool,
         mode: DecodeMode,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         self.read_control.check_codec()?;
         let control = self.read_control.clone();
         let input = &mut control.reader(input);
@@ -868,7 +1005,7 @@ impl<B: Budget> ReaderState<B> {
         dictionary_size: usize,
         solid: bool,
         mode: DecodeMode,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         self.decode_member_from_reader_with_dictionary_and_history(
             input,
             algorithm_version,
@@ -890,7 +1027,7 @@ impl<B: Budget> ReaderState<B> {
         solid: bool,
         mode: DecodeMode,
         history: HistoryRetention,
-    ) -> Result<Buffer<u8, B>> {
+    ) -> Result<Buffer<u8>> {
         self.ended_early = None;
         self.ran_past = false;
         self.salvaged = None;
@@ -906,14 +1043,42 @@ impl<B: Budget> ReaderState<B> {
         self.flatten_streamed_history(dictionary_size)?;
 
         let allowance = self.history.allowance();
-        let mut output =
-            Buffer::with_capacity(output_size.min(MAX_INITIAL_OUTPUT_CAPACITY), &allowance)?;
+        let retain_history = self.is_limited() || solid || history == HistoryRetention::Retain;
+        // Nothing reads an independent member's history, so its allocation can hold the output.
+        let mut output = if retain_history {
+            Buffer::new(&allowance)
+        } else {
+            self.take_allocation()
+        };
+        if output.capacity() == 0 {
+            output =
+                Buffer::with_capacity(output_size.min(MAX_INITIAL_OUTPUT_CAPACITY), &allowance)?;
+        }
         let mut filters = Buffer::new(&allowance);
         let mut literals = [0; LITERAL_BURST];
         let mut overrun = None;
         let mut resume = None;
+        #[cfg(all(
+            feature = "parallel",
+            not(all(target_arch = "wasm32", target_os = "unknown"))
+        ))]
+        let claimed = self.take_claimed(mode);
 
         let blocks = (|| -> Result<()> {
+            #[cfg(all(
+                feature = "parallel",
+                not(all(target_arch = "wasm32", target_os = "unknown"))
+            ))]
+            if let Some(claimed) = claimed {
+                let mut flat = block_ops::Flat {
+                    output: &mut output,
+                    filters: &mut filters,
+                    output_size,
+                    dictionary_size,
+                    overrun: &mut overrun,
+                };
+                return self.replay_claimed(claimed, &mut flat);
+            }
             loop {
                 let block = read_compressed_block_salvaging(
                     input,
@@ -928,10 +1093,11 @@ impl<B: Budget> ReaderState<B> {
                         algorithm_version,
                         &block.payload.allowance(),
                     )?;
-                    self.tables = Some(ReaderTables::from_lengths(
+                    ReaderTables::assign_into(
+                        &mut self.tables,
                         &lengths,
                         &block.payload.allowance(),
-                    )?);
+                    )?;
                     payload_bit_pos = table_bits;
                 }
                 let tables = self
@@ -942,7 +1108,26 @@ impl<B: Budget> ReaderState<B> {
                 let payload_bits = block.header.payload_bits;
 
                 let mut poller = self.read_control.poller();
+                let fast_end = if mode.uses_lz() {
+                    one_pass::fast_end(&bits, payload_bits)
+                } else {
+                    0
+                };
                 while bits.position() < payload_bits && output.len() < output_size {
+                    if bits.byte_pos() < fast_end {
+                        self.one_pass(
+                            &tables,
+                            &mut bits,
+                            fast_end,
+                            payload_bits,
+                            &mut output,
+                            output_size,
+                            dictionary_size,
+                        );
+                        if bits.position() >= payload_bits || output.len() >= output_size {
+                            break;
+                        }
+                    }
                     poller.check_codec(output.len())?;
                     let symbol = tables.main.decode(&mut bits)?;
                     match symbol {
@@ -955,9 +1140,7 @@ impl<B: Budget> ReaderState<B> {
                                 &mut literals[..room],
                             );
                             if count != 0 {
-                                output
-                                    .extend_from_slice(&literals[..count])
-                                    .map_err(Into::into)?;
+                                output.extend_from_slice(&literals[..count])?;
                             }
                         }
                         256 if mode.uses_lz() => {
@@ -1047,8 +1230,15 @@ impl<B: Budget> ReaderState<B> {
                     let past = refuse_stream_past_declared(&tables, bits, payload_bits);
                     self.note_past_declared(past)?;
                     self.tables = Some(tables);
-                    if self.ran_past && mode == DecodeMode::Lz {
-                        resume = Some(Resume { block, bit_pos });
+                    let ran_past = self.read_blocks_past_declared(
+                        block,
+                        bit_pos,
+                        input,
+                        algorithm_version,
+                        &self.history.allowance(),
+                    )?;
+                    if mode == DecodeMode::Lz {
+                        resume = ran_past;
                     }
                     break;
                 }
@@ -1093,7 +1283,6 @@ impl<B: Budget> ReaderState<B> {
             }
             self.ended_early = Some(output.len());
         }
-        let retain_history = B::LIMITED || solid || history == HistoryRetention::Retain;
         let history_output = if retain_history && mode.applies_filters() && !filters.is_empty() {
             Some(Buffer::copied(
                 &output[output.len().saturating_sub(dictionary_size)..],
@@ -1136,7 +1325,7 @@ impl<B: Budget> ReaderState<B> {
         algorithm_version: u8,
         declared: usize,
         dictionary_size: usize,
-        resume: Resume<B>,
+        resume: Resume,
     ) {
         let retained = self.history_window.min(dictionary_size);
         self.history.discard_prefix(self.history.len() - retained);
@@ -1262,7 +1451,7 @@ impl<B: Budget> ReaderState<B> {
             not(all(target_arch = "wasm32", target_os = "unknown"))
         ))]
         // A bounded reader's peak charge must not depend on thread timing.
-        if !B::LIMITED && output_size != 0 {
+        if !self.is_limited() && output_size != 0 {
             let workers = crate::parallel::block_decode_workers(self.read_control.decode_workers());
             if workers != 0 {
                 self.decode_blocks_ahead(
@@ -1305,7 +1494,7 @@ impl<B: Budget> ReaderState<B> {
 
     fn finish_stream<E>(
         &mut self,
-        mut output: StreamingOutput<B>,
+        mut output: StreamingOutput,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), StreamDecodeError<E>> {
         // Decoding stops at the declared size or at the stream's last block.
@@ -1331,11 +1520,11 @@ impl<B: Budget> ReaderState<B> {
         &mut self,
         input: &mut impl Read,
         algorithm_version: u8,
-        output: &mut StreamingOutput<B>,
+        output: &mut StreamingOutput,
         sink: &mut impl FnMut(DecodedChunk<'_>) -> std::result::Result<(), E>,
         filters: &mut Option<&mut dyn FnMut(PendingFilter) -> std::result::Result<(), E>>,
-        mut resume: Option<Resume<B>>,
-    ) -> std::result::Result<Option<Resume<B>>, StreamDecodeError<E>> {
+        mut resume: Option<Resume>,
+    ) -> std::result::Result<Option<Resume>, StreamDecodeError<E>> {
         let output_size = output.output_limit;
         let mut literals = [0; LITERAL_BURST];
 
@@ -1359,10 +1548,7 @@ impl<B: Budget> ReaderState<B> {
                     algorithm_version,
                     &block.payload.allowance(),
                 )?;
-                self.tables = Some(ReaderTables::from_lengths(
-                    &lengths,
-                    &block.payload.allowance(),
-                )?);
+                ReaderTables::assign_into(&mut self.tables, &lengths, &block.payload.allowance())?;
                 payload_bit_pos = table_bits;
             }
             let tables = self
@@ -1373,7 +1559,21 @@ impl<B: Budget> ReaderState<B> {
             let payload_bits = block.header.payload_bits;
 
             let mut poller = self.read_control.poller();
+            let fast_end = one_pass::fast_end(&bits, payload_bits);
             while bits.position() < payload_bits && output.written() < output_size {
+                if bits.byte_pos() < fast_end {
+                    output.one_pass(
+                        &tables,
+                        &mut bits,
+                        fast_end,
+                        payload_bits,
+                        &mut self.reps,
+                        &mut self.last_length,
+                    );
+                    if bits.position() >= payload_bits || output.written() >= output_size {
+                        break;
+                    }
+                }
                 poller.check_codec(output.written())?;
                 let symbol = tables.main.decode(&mut bits)?;
                 match symbol {
@@ -1450,7 +1650,13 @@ impl<B: Budget> ReaderState<B> {
                 let past = refuse_stream_past_declared(&tables, bits, payload_bits);
                 self.note_past_declared(past)?;
                 self.tables = Some(tables);
-                return Ok(self.ran_past.then_some(Resume { block, bit_pos }));
+                return Ok(self.read_blocks_past_declared(
+                    block,
+                    bit_pos,
+                    input,
+                    algorithm_version,
+                    &output.ring.allowance(),
+                )?);
             }
             self.tables = Some(tables);
             if block.header.is_last {
@@ -1470,8 +1676,8 @@ impl<B: Budget> ReaderState<B> {
         &mut self,
         input: &mut impl Read,
         algorithm_version: u8,
-        output: &mut StreamingOutput<B>,
-        resume: Resume<B>,
+        output: &mut StreamingOutput,
+        resume: Resume,
     ) {
         let declared = output.output_limit;
         debug_assert_eq!(output.written, declared);
@@ -1501,38 +1707,43 @@ impl<B: Budget> ReaderState<B> {
         let incoming = &output[output.len().saturating_sub(dictionary_size)..];
         let keep = self.history_window.min(dictionary_size - incoming.len());
         let required = keep + incoming.len();
-        let limit = reader_history_limit::<B>(dictionary_size);
+        let limited = self.is_limited();
+        let limit = reader_history_limit(limited, dictionary_size);
         let capacity = self.history.capacity();
 
         // Unlimited readers amortize moves across small members. Bounded
         // readers retain the original exact-window growth and peak charge.
-        if !B::LIMITED
+        if !limited
             && incoming.len() < dictionary_size
             && capacity <= limit
             && self.history.len() + incoming.len() <= capacity
         {
-            self.history
-                .extend_from_slice(incoming)
-                .map_err(Into::into)?;
+            self.history.extend_from_slice(incoming)?;
         } else if capacity <= limit
             && capacity >= required
-            && (B::LIMITED || capacity == limit || incoming.len() == dictionary_size)
+            && (limited || capacity == limit || incoming.len() == dictionary_size)
         {
             // Compact a full slack buffer in place. A full incoming dictionary
             // replaces every old byte, including any discontinuous prefix.
             self.history.discard_prefix(self.history.len() - keep);
-            self.history
-                .extend_from_slice(incoming)
-                .map_err(Into::into)?;
+            self.history.extend_from_slice(incoming)?;
+        } else if !limited
+            && reader_history_capacity(limited, capacity, required, dictionary_size)
+                >= (self.history.len() + incoming.len()).max(capacity + 1)
+        {
+            // Grown where it lies, so the allocator can remap rather than
+            // hold the old window and its copy at once.
+            let capacity = reader_history_capacity(limited, capacity, required, dictionary_size);
+            self.history.grow_in_place(capacity)?;
+            self.history.discard_prefix(self.history.len() - keep);
+            self.history.extend_from_slice(incoming)?;
         } else {
             // Admit the replacement before touching the old window. Growing
             // toward the slack limit avoids moving a full dictionary per file.
-            let capacity = reader_history_capacity::<B>(capacity, required, dictionary_size);
+            let capacity = reader_history_capacity(limited, capacity, required, dictionary_size);
             let mut history = Buffer::with_capacity(capacity, &self.history.allowance())?;
-            history
-                .extend_from_slice(&self.history[self.history.len() - keep..])
-                .map_err(Into::into)?;
-            history.extend_from_slice(incoming).map_err(Into::into)?;
+            history.extend_from_slice(&self.history[self.history.len() - keep..])?;
+            history.extend_from_slice(incoming)?;
             self.history = history;
         }
         // Physical slack must never become reachable when a later member
@@ -1561,6 +1772,51 @@ impl<B: Budget> ReaderState<B> {
         self.remember_history(&bytes, dictionary_size)
     }
 
+    /// A few pages at a time, since the spare capacity is zeroed before the region fills it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn one_pass(
+        &mut self,
+        tables: &ReaderTables,
+        bits: &mut BitReader<'_>,
+        fast_end: usize,
+        payload_bits: usize,
+        output: &mut Buffer<u8>,
+        output_size: usize,
+        dictionary_size: usize,
+    ) {
+        let at = output.len();
+        let room = (output_size - at)
+            .min(ONE_PASS_FLAT_BYTES)
+            .min(output.capacity().saturating_sub(at + SHORT_MATCH));
+        if room == 0 {
+            return;
+        }
+        // Within the capacity, so nothing is charged and nothing can fail.
+        if output.resize(at + room + SHORT_MATCH, 0).is_err() {
+            return;
+        }
+        let mut lane = one_pass::Lane {
+            bytes: &mut output[..],
+            before: &self.history[self.history.len() - self.history_window..],
+            at,
+            stop: at + room,
+            window: self.history_window + at,
+            dictionary: dictionary_size,
+        };
+        one_pass::decode(
+            tables,
+            bits,
+            fast_end,
+            payload_bits,
+            &mut self.reps,
+            &mut self.last_length,
+            &mut lane,
+        );
+        let end = lane.at;
+        output.truncate(end);
+    }
+
     fn reset(&mut self) {
         self.tables = None;
         self.reps = [0; 4];
@@ -1574,7 +1830,7 @@ impl<B: Budget> ReaderState<B> {
 
     fn copy_match(
         &self,
-        output: &mut Buffer<u8, B>,
+        output: &mut Buffer<u8>,
         distance: usize,
         length: usize,
         output_limit: usize,
@@ -1597,7 +1853,7 @@ impl<B: Budget> ReaderState<B> {
 
     fn copy_visible(
         &self,
-        output: &mut Buffer<u8, B>,
+        output: &mut Buffer<u8>,
         distance: usize,
         length: usize,
         zero_fill: bool,
@@ -1628,7 +1884,7 @@ impl<B: Budget> ReaderState<B> {
                         let bytes: [u8; SHORT_MATCH] = output[start..start + SHORT_MATCH]
                             .try_into()
                             .expect("fixed-width slice");
-                        output.extend_from_slice(&bytes).map_err(Into::into)?;
+                        output.extend_from_slice(&bytes)?;
                         output.truncate(len + remaining);
                         return Ok(());
                     }
@@ -1649,9 +1905,7 @@ impl<B: Budget> ReaderState<B> {
                 let history_distance = distance - output.len();
                 let index = self.history.len() - history_distance;
                 let take = remaining.min(history_distance);
-                output
-                    .extend_from_slice(&self.history[index..index + take])
-                    .map_err(Into::into)?;
+                output.extend_from_slice(&self.history[index..index + take])?;
                 remaining -= take;
             }
         }
@@ -1661,22 +1915,23 @@ impl<B: Budget> ReaderState<B> {
 
 // Bounded readers keep the original allocation and refusal policy. Unlimited
 // readers keep a quarter dictionary of spare storage across both decode paths.
-fn reader_history_limit<B: Budget>(dictionary_size: usize) -> usize {
-    if B::LIMITED {
+fn reader_history_limit(limited: bool, dictionary_size: usize) -> usize {
+    if limited {
         dictionary_size
     } else {
         dictionary_size.saturating_add(dictionary_size / 4)
     }
 }
 
-fn reader_history_capacity<B: Budget>(
+fn reader_history_capacity(
+    limited: bool,
     current: usize,
     required: usize,
     dictionary_size: usize,
 ) -> usize {
-    let limit = reader_history_limit::<B>(dictionary_size);
+    let limit = reader_history_limit(limited, dictionary_size);
     let capacity = if current > limit {
-        if B::LIMITED {
+        if limited {
             required
         } else {
             // A reset can leave a large allocation with little live history.
@@ -1686,7 +1941,7 @@ fn reader_history_capacity<B: Budget>(
     } else {
         required.max(current.saturating_mul(2)).max(8).min(limit)
     };
-    if !B::LIMITED && capacity >= dictionary_size {
+    if !limited && capacity >= dictionary_size {
         limit
     } else {
         capacity
@@ -1696,15 +1951,15 @@ fn reader_history_capacity<B: Budget>(
 /// A streamed member's window: the newest `len` bytes of a ring end before `end`,
 /// after `zeros` older zero bytes that a run of zeros left out of the ring.
 #[derive(Debug)]
-pub(crate) struct StreamedHistory<B: Budget = Allowance> {
-    bytes: Buffer<u8, B>,
+pub(crate) struct StreamedHistory {
+    bytes: Buffer<u8>,
     end: usize,
     len: usize,
     // Only an all-zero window gains these, so they all precede the stored bytes.
     zeros: usize,
 }
 
-impl<B: Budget> StreamedHistory<B> {
+impl StreamedHistory {
     // Initialized ring space; fixed-width copies may land anywhere in it.
     fn capacity(&self) -> usize {
         self.bytes.len()
@@ -1734,7 +1989,7 @@ impl<B: Budget> StreamedHistory<B> {
         self.len + self.zeros
     }
 
-    fn allowance(&self) -> B {
+    fn allowance(&self) -> Allowance {
         self.bytes.allowance()
     }
 
@@ -1760,7 +2015,7 @@ impl<B: Budget> StreamedHistory<B> {
     }
 
     /// Flattens in place, oldest byte first. Only unstored zeros allocate.
-    fn into_buffer(mut self) -> Result<Buffer<u8, B>> {
+    fn into_buffer(mut self) -> Result<Buffer<u8>> {
         let start = self.back(self.len);
         self.bytes.rotate_left(start);
         self.bytes.truncate(self.len);
@@ -1795,8 +2050,8 @@ impl<B: Budget> StreamedHistory<B> {
         debug_assert!(capacity > self.len);
         let mut bytes = Buffer::with_capacity(capacity, &self.allowance())?;
         let (older, newer) = self.as_slices();
-        bytes.extend_from_slice(older).map_err(Into::into)?;
-        bytes.extend_from_slice(newer).map_err(Into::into)?;
+        bytes.extend_from_slice(older)?;
+        bytes.extend_from_slice(newer)?;
         bytes.resize(capacity, 0)?;
         self.bytes = bytes;
         self.end = self.len;
@@ -1804,9 +2059,9 @@ impl<B: Budget> StreamedHistory<B> {
     }
 }
 
-impl<B: Budget> From<Buffer<u8, B>> for StreamedHistory<B> {
+impl From<Buffer<u8>> for StreamedHistory {
     // Spare capacity becomes ring space only as the ring grows into it.
-    fn from(history: Buffer<u8, B>) -> Self {
+    fn from(history: Buffer<u8>) -> Self {
         Self {
             end: history.len(),
             len: history.len(),
@@ -1818,8 +2073,8 @@ impl<B: Budget> From<Buffer<u8, B>> for StreamedHistory<B> {
 
 /// Where a stream that went on past its declared size stopped: in `block`,
 /// `bit_pos` bits into its payload.
-struct Resume<B: Budget> {
-    block: OwnedCompressedBlock<B>,
+struct Resume {
+    block: OwnedCompressedBlock,
     bit_pos: usize,
 }
 
@@ -1845,12 +2100,12 @@ const SHORT_MATCH: usize = 32;
 // Ring space beyond the reachable history: unflushed output plus over-copy.
 const STREAM_SLACK: usize = STREAM_FLUSH_THRESHOLD + SHORT_MATCH;
 
-struct StreamingOutput<B: Budget = Allowance> {
+struct StreamingOutput {
     // History, then the `pending` bytes not yet flushed, which never wrap.
-    ring: StreamedHistory<B>,
+    ring: StreamedHistory,
     pending: usize,
     max_capacity: usize,
-    stage: FilterStage<B>,
+    stage: FilterStage,
     written: usize,
     output_limit: usize,
     dictionary_size: usize,
@@ -1858,9 +2113,9 @@ struct StreamingOutput<B: Budget = Allowance> {
     all_zero: bool,
 }
 
-impl<B: Budget> StreamingOutput<B> {
+impl StreamingOutput {
     fn new(
-        history: impl Into<StreamedHistory<B>>,
+        history: impl Into<StreamedHistory>,
         output_limit: usize,
         dictionary_size: usize,
         history_limit: usize,
@@ -1869,7 +2124,9 @@ impl<B: Budget> StreamingOutput<B> {
         ring.keep_newest(history_limit);
         let max_capacity = history_limit.saturating_add(STREAM_SLACK);
         // A reset can leave a large ring under a smaller dictionary.
-        if ring.allocated() > reader_history_limit::<B>(history_limit).saturating_add(STREAM_SLACK)
+        if ring.allocated()
+            > reader_history_limit(ring.bytes.is_limited(), history_limit)
+                .saturating_add(STREAM_SLACK)
         {
             ring.relocate(ring.len + STREAM_SLACK)?;
         }
@@ -2055,6 +2312,57 @@ impl<B: Budget> StreamingOutput<B> {
         debug_assert!(self.all_zero);
         let room = self.history_limit.saturating_sub(self.ring.window());
         self.ring.zeros += count.min(room);
+    }
+
+    /// Bounded so no symbol the region takes could flush, grow or wrap the ring, or pass the limit.
+    #[inline(always)]
+    fn one_pass(
+        &mut self,
+        tables: &ReaderTables,
+        bits: &mut BitReader<'_>,
+        fast_end: usize,
+        payload_bits: usize,
+        reps: &mut [usize; 4],
+        last_length: &mut usize,
+    ) {
+        // Zeroes are implied rather than stored while every byte is zero.
+        if self.all_zero {
+            return;
+        }
+        let end = self.ring.end;
+        let capacity = self.ring.capacity();
+        // The flush comes at the threshold, so a symbol must end short of it.
+        let mut room = (STREAM_FLUSH_THRESHOLD - 1)
+            .saturating_sub(self.pending)
+            .min(self.output_limit - self.written)
+            .min(capacity.saturating_sub(end + SHORT_MATCH));
+        if capacity < self.max_capacity {
+            room = room.min(capacity.saturating_sub(self.ring.len + SHORT_MATCH));
+        }
+        if room == 0 {
+            return;
+        }
+        let mut lane = one_pass::Lane {
+            bytes: &mut self.ring.bytes[..],
+            before: &[],
+            at: end,
+            stop: end + room,
+            window: self.ring.len,
+            dictionary: self.dictionary_size,
+        };
+        one_pass::decode(
+            tables,
+            bits,
+            fast_end,
+            payload_bits,
+            reps,
+            last_length,
+            &mut lane,
+        );
+        let count = lane.at - end;
+        self.ring.advance(count);
+        self.pending += count;
+        self.written += count;
     }
 
     /// The usual match needs no flush, growth or sink call; false leaves it to the general copy.
@@ -2246,7 +2554,7 @@ impl<B: Budget> StreamingOutput<B> {
         self.stage.finish()
     }
 
-    fn into_history(self) -> StreamedHistory<B> {
+    fn into_history(self) -> StreamedHistory {
         self.ring
     }
 }
@@ -2260,13 +2568,13 @@ impl<B: Budget> StreamingOutput<B> {
 /// Filters must arrive in order and not overlap, each at most
 /// `MAX_STREAMED_FILTER_LENGTH` long, at most `MAX_STREAMED_FILTERS` held at
 /// once; anything else ends streaming with `StreamDecodeError::FilteredMember`.
-struct FilterStage<B: Budget = Allowance> {
+struct FilterStage {
     /// Accepted filters in output order; those from `applied` on are pending.
-    filters: Buffer<PendingFilter, B>,
+    filters: Buffer<PendingFilter>,
     /// How many filters at the front of `filters` have been applied.
     applied: usize,
     /// Bytes from the next filter's start up to `position`, never past its end.
-    held: Buffer<u8, B>,
+    held: Buffer<u8>,
     /// Output position of the next byte to arrive.
     position: usize,
     /// End of the last filter accepted.
@@ -2278,8 +2586,8 @@ struct FilterStage<B: Budget = Allowance> {
     pass_through: bool,
 }
 
-impl<B: Budget> FilterStage<B> {
-    fn new(allowance: &B) -> Self {
+impl FilterStage {
+    fn new(allowance: &Allowance) -> Self {
         Self {
             filters: Buffer::new(allowance),
             applied: 0,
@@ -2353,7 +2661,7 @@ impl<B: Budget> FilterStage<B> {
                 DecodedChunk::Bytes(bytes) => self
                     .held
                     .extend_from_slice(bytes)
-                    .map_err(|error| StreamDecodeError::Decode(error.into()))?,
+                    .map_err(|error| StreamDecodeError::Decode(error))?,
                 DecodedChunk::Repeated { byte, len } => {
                     self.held.resize(self.held.len() + len, byte)?;
                 }
@@ -2450,10 +2758,10 @@ fn read_compressed_block(input: &mut impl Read) -> Result<OwnedCompressedBlock> 
 }
 
 #[cfg(all(test, feature = "write"))]
-fn read_compressed_block_with_allowance<B: Budget>(
+fn read_compressed_block_with_allowance(
     input: &mut impl Read,
-    allowance: &B,
-) -> Result<OwnedCompressedBlock<B>> {
+    allowance: &Allowance,
+) -> Result<OwnedCompressedBlock> {
     read_compressed_block_salvaging(input, allowance, false)
 }
 
@@ -2466,11 +2774,11 @@ const CUT_BLOCK_MARGIN_BITS: usize = 128;
 /// read as the last, holding the bits there are, short of
 /// [`CUT_BLOCK_MARGIN_BITS`]: a symbol that runs on past them can't be
 /// decoded.
-fn read_compressed_block_salvaging<B: Budget>(
+fn read_compressed_block_salvaging(
     input: &mut impl Read,
-    allowance: &B,
+    allowance: &Allowance,
     salvage: bool,
-) -> Result<OwnedCompressedBlock<B>> {
+) -> Result<OwnedCompressedBlock> {
     let mut fixed = [0u8; 2];
     input
         .read_exact(&mut fixed)
@@ -2571,9 +2879,50 @@ pub(crate) enum FilterType {
 
 const PAST_DECLARED: Error = Error::InvalidData("RAR 5 stream continues past the declared size");
 
+/// Past a member's declared size, junk or the input's end ends it; a failing source still fails it.
+fn end_past_declared(error: Error) -> Result<()> {
+    match error {
+        Error::InvalidData(_) | Error::NeedMoreInput => Ok(()),
+        error => Err(error),
+    }
+}
+
+/// A block's own tables, or the ones before it, and where its symbols start.
+fn enter(
+    block: &OwnedCompressedBlock,
+    algorithm_version: u8,
+    previous: Option<&Arc<ReaderTables>>,
+) -> Result<(Arc<ReaderTables>, usize)> {
+    enter_reusing(block, algorithm_version, previous, None)
+}
+
+fn enter_reusing(
+    block: &OwnedCompressedBlock,
+    algorithm_version: u8,
+    previous: Option<&Arc<ReaderTables>>,
+    reuse: Option<ReaderTables>,
+) -> Result<(Arc<ReaderTables>, usize)> {
+    if !block.header.has_tables {
+        return previous
+            .map(|tables| (Arc::clone(tables), 0))
+            .ok_or(Error::InvalidData("RAR 5 block reuses missing tables"));
+    }
+    let allowance = block.payload.allowance();
+    let (lengths, table_bits) =
+        read_table_lengths_with_allowance(&block.payload, algorithm_version, &allowance)?;
+    let tables = match reuse {
+        Some(mut tables) => {
+            tables.assign(&lengths)?;
+            tables
+        }
+        None => ReaderTables::from_lengths(&lengths, &allowance)?,
+    };
+    Ok((Arc::new(tables), table_bits))
+}
+
 /// Past the declared size a block may hold only whole filter records and the zero bits writers pad with.
-fn refuse_stream_past_declared<B: Budget>(
-    tables: &ReaderTables<B>,
+fn refuse_stream_past_declared(
+    tables: &ReaderTables,
     mut bits: BitReader<'_>,
     payload_bits: usize,
 ) -> Result<()> {
@@ -2660,12 +3009,12 @@ fn apply_filters_with_control(
 /// The part of a failed member's raw output that is final: up to the first
 /// filter the output doesn't cover, with the filters before it applied. A
 /// filter that fails leaves its block as decoded.
-fn salvaged_prefix<B: Budget>(
-    mut output: Buffer<u8, B>,
+fn salvaged_prefix(
+    mut output: Buffer<u8>,
     filters: &[PendingFilter],
     control: &crate::read_control::ReadControl,
-    allowance: &B,
-) -> Buffer<u8, B> {
+    allowance: &Allowance,
+) -> Buffer<u8> {
     let ends_by = |filter: &PendingFilter, len: usize| {
         filter
             .start
@@ -2692,11 +3041,11 @@ fn salvaged_prefix<B: Budget>(
     output
 }
 
-fn apply_filters_with_allowance<B: Budget>(
+fn apply_filters_with_allowance(
     output: &mut [u8],
     filters: &[PendingFilter],
     control: &crate::read_control::ReadControl,
-    allowance: &B,
+    allowance: &Allowance,
 ) -> Result<()> {
     control.check_codec()?;
     for filter in filters {
@@ -2721,11 +3070,11 @@ pub(crate) fn apply_filter_data(
 ) -> Result<()> {
     apply_filter_data_with_allowance(data, filter, control, &Allowance::default())
 }
-pub(crate) fn apply_filter_data_with_allowance<B: Budget>(
+pub(crate) fn apply_filter_data_with_allowance(
     data: &mut [u8],
     filter: &PendingFilter,
     control: &crate::read_control::ReadControl,
-    allowance: &B,
+    allowance: &Allowance,
 ) -> Result<()> {
     match filter.filter_type {
         FilterType::Delta => {
@@ -2923,7 +3272,7 @@ fn distance_from_slot_parts(slot: usize, bit_count: usize, extra_bits: u64) -> u
 
 #[derive(Debug)]
 pub struct HuffmanTable {
-    state: HuffmanState<Allowance>,
+    state: HuffmanState,
 }
 impl Clone for HuffmanTable {
     fn clone(&self) -> Self {
@@ -2947,35 +3296,110 @@ impl HuffmanTable {
     }
 }
 #[derive(Debug)]
-struct HuffmanState<B: Budget> {
-    state: super::canonical::Huffman<B>,
+struct HuffmanState {
+    state: super::canonical::Huffman,
+    literals: ByteLiterals,
+    /// [`ByteLiterals::Range`]'s code byte to literal; allocated on first use.
+    byte_map: Buffer<u8>,
 }
 
-impl<B: Budget> HuffmanState<B> {
+/// Fewer 8-bit literal codes than this and a group of eight is too often
+/// broken by another code for [`BitReader::literal_burst`] to try one.
+const BATCH_LITERALS: usize = 232;
+// `ByteLiterals::Range` needs `first <= 128 <= end` for its lane arithmetic.
+const _: () = assert!(BATCH_LITERALS > 128);
+
+/// How a table's 8-bit literal codes map from the code byte to the literal,
+/// so a run of them can be taken eight at a time straight from the input.
+/// Canonical codes of one length run in symbol order, so the 8-bit literals
+/// hold one contiguous run of code bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByteLiterals {
+    Scalar,
+    /// All 256 literals are 8 bits: code byte `c` is literal `c`.
+    All,
+    /// 255 literals are 8 bits on codes 0..=254, skipping literal `hole`;
+    /// byte 255 starts every other code.
+    Gap {
+        hole: u8,
+    },
+    /// Code bytes `first..end` are literals, read from a byte map.
+    Range {
+        first: u8,
+        end: u16,
+    },
+}
+
+impl ByteLiterals {
+    fn of(lengths: &[u8], count: &[u16; 16]) -> Self {
+        let literals = &lengths[..lengths.len().min(256)];
+        let eights = literals.iter().filter(|&&length| length == 8).count();
+        if eights < BATCH_LITERALS {
+            return Self::Scalar;
+        }
+        let first = (1..8).fold(0usize, |code, length| {
+            code + (usize::from(count[length]) << (8 - length))
+        });
+        if eights == 256 {
+            Self::All
+        } else if eights == 255 && first == 0 {
+            let hole = literals.iter().position(|&length| length != 8);
+            Self::Gap {
+                hole: hole.unwrap_or(literals.len()) as u8,
+            }
+        } else {
+            Self::Range {
+                first: first as u8,
+                end: (first + eights) as u16,
+            }
+        }
+    }
+}
+
+impl HuffmanState {
     pub fn is_empty(&self) -> bool {
         self.state.is_empty()
     }
-    fn from_lengths(lengths: &[u8], allowance: &B) -> Result<Self> {
-        let mut count = [0u16; 16];
-        for &length in lengths {
-            if length > 15 {
-                return Err(Error::InvalidData("RAR 5 Huffman length is too large"));
+    fn with_allowance(allowance: &Allowance) -> Self {
+        Self {
+            state: super::canonical::Huffman::with_allowance(allowance),
+            literals: ByteLiterals::Scalar,
+            byte_map: Buffer::new(allowance),
+        }
+    }
+    fn from_lengths(lengths: &[u8], allowance: &Allowance) -> Result<Self> {
+        let mut table = Self::with_allowance(allowance);
+        table.assign(lengths)?;
+        Ok(table)
+    }
+    fn assign(&mut self, lengths: &[u8]) -> Result<()> {
+        let count = huffman_counts(lengths)?;
+        self.assign_counted(lengths, count)
+    }
+    /// `count` is [`huffman_counts`] of `lengths`.
+    fn assign_counted(&mut self, lengths: &[u8], count: [u16; 16]) -> Result<()> {
+        self.state.assign_with_lookup(lengths, count)?;
+        self.literals = ByteLiterals::of(lengths, &count);
+        if let ByteLiterals::Range { first, .. } = self.literals {
+            if self.byte_map.is_empty() {
+                self.byte_map = Buffer::filled(256, 0, &self.byte_map.allowance())?;
             }
-            if length != 0 {
-                count[length as usize] = count[length as usize]
-                    .checked_add(1)
-                    .ok_or(Error::InvalidData("RAR 5 oversubscribed Huffman table"))?;
+            let eights = lengths
+                .iter()
+                .take(256)
+                .enumerate()
+                .filter(|&(_, &length)| length == 8);
+            for (code, (literal, _)) in (usize::from(first)..).zip(eights) {
+                self.byte_map[code] = literal as u8;
             }
         }
-        validate_huffman_counts(&count)?;
-
-        Ok(Self {
-            state: super::canonical::Huffman::from_counts_with_lookup(lengths, count, allowance)?,
-        })
+        Ok(())
     }
     fn try_clone(&self) -> Result<Self> {
         Ok(Self {
             state: self.state.try_clone()?,
+            literals: self.literals,
+            byte_map: Buffer::copied(&self.byte_map, &self.byte_map.allowance())?,
         })
     }
     #[inline(always)]
@@ -3003,159 +3427,80 @@ impl<B: Budget> HuffmanState<B> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BitReader<'a> {
-    input: &'a [u8],
-    byte_pos: usize,
-    // MSB-first; bits below `cache_bits` may preview the next input bytes.
-    cache: u64,
-    cache_bits: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self::at(input, 0)
-    }
-
-    fn at(input: &'a [u8], bit_pos: usize) -> Self {
-        debug_assert!(bit_pos.div_ceil(8) <= input.len());
-        let mut reader = Self {
-            input,
-            byte_pos: bit_pos / 8,
-            cache: 0,
-            cache_bits: 0,
-        };
-        let offset = (bit_pos % 8) as u32;
-        if offset != 0 {
-            reader.refill();
-            reader.skip(offset.min(reader.cache_bits) as usize);
-        }
-        reader
-    }
-
-    #[inline(always)]
-    fn position(&self) -> usize {
-        self.byte_pos * 8 - self.cache_bits as usize
-    }
-
-    #[inline(always)]
-    fn refill(&mut self) {
-        if let Some(bytes) = self
-            .input
-            .get(self.byte_pos..)
-            .and_then(|rest| rest.first_chunk::<8>())
-        {
-            self.cache |= u64::from_be_bytes(*bytes) >> self.cache_bits;
-            let whole = (64 - self.cache_bits) & !7;
-            self.byte_pos += (whole / 8) as usize;
-            self.cache_bits += whole;
-        } else {
-            // Inline: any call here spills the burst's reader to the stack.
-            while self.cache_bits <= 56 && self.byte_pos < self.input.len() {
-                self.cache |= u64::from(self.input[self.byte_pos]) << (56 - self.cache_bits);
-                self.byte_pos += 1;
-                self.cache_bits += 8;
-            }
-        }
-    }
-
-    /// The next 15 bits, most significant first, with zeros past the end of
-    /// the input, and how many of them are real (at most 15).
-    #[inline(always)]
-    fn peek15(&mut self) -> (u32, usize) {
-        if self.cache_bits < 15 {
-            self.refill();
-        }
-        ((self.cache >> 49) as u32, self.cache_bits.min(15) as usize)
-    }
-
-    /// Consumes `count` bits already seen through [`Self::peek15`].
-    #[inline(always)]
-    fn skip(&mut self, count: usize) {
-        debug_assert!(count <= self.cache_bits as usize);
-        self.cache <<= count;
-        self.cache_bits -= count as u32;
-    }
-
-    #[inline(always)]
-    fn read_bits(&mut self, count: u8) -> Result<u32> {
-        let count = u32::from(count);
-        if count == 0 {
-            return Ok(0);
-        }
-        if count > 32 || self.cache_bits < count {
-            return self.read_bits_slow(count);
-        }
-        let value = (self.cache >> (64 - count)) as u32;
-        self.skip(count as usize);
-        Ok(value)
-    }
-
-    /// RAR 7 distance extras run past 32 bits.
-    #[inline(always)]
-    fn read_wide_bits(&mut self, count: usize) -> Result<u64> {
-        if count <= 32 {
-            return self.read_bits(count as u8).map(u64::from);
-        }
-        if self.remaining_bits() < count {
-            return Err(Error::NeedMoreInput);
-        }
-        let high = self.read_bits((count - 32) as u8)?;
-        let low = self.read_bits(32)?;
-        Ok(u64::from(high) << 32 | u64::from(low))
-    }
-
-    fn remaining_bits(&self) -> usize {
-        (self.input.len().saturating_sub(self.byte_pos))
-            .saturating_mul(8)
-            .saturating_add(self.cache_bits as usize)
-    }
-
-    #[inline(never)]
-    fn read_bits_slow(&mut self, count: u32) -> Result<u32> {
-        // Refusal consumes nothing, even for wide reads.
-        if self.remaining_bits() < count as usize {
-            return Err(Error::NeedMoreInput);
-        }
-        if count > 32 {
-            // Wider internal reads keep the low 32 bits.
-            let mut value = 0u32;
-            let mut left = count;
-            while left != 0 {
-                let take = left.min(16);
-                value = (value << take) | self.read_bits(take as u8)?;
-                left -= take;
-            }
-            return Ok(value);
-        }
-        self.refill();
-        let value = (self.cache >> (64 - count)) as u32;
-        self.skip(count as usize);
-        Ok(value)
-    }
-
+impl BitReader<'_> {
     /// A call-free loop over a copy, so the reader stays in registers per literal.
     #[inline(always)]
-    fn literal_burst<B: Budget>(
+    fn literal_burst(&mut self, table: &HuffmanState, end: usize, out: &mut [u8]) -> usize {
+        match table.literals {
+            ByteLiterals::Scalar => self.literal_run::<0>(table, end, out),
+            ByteLiterals::All => self.literal_run::<1>(table, end, out),
+            ByteLiterals::Gap { .. } => self.literal_run::<2>(table, end, out),
+            ByteLiterals::Range { .. } => self.literal_run::<3>(table, end, out),
+        }
+    }
+
+    /// `SHAPE` is the [`ByteLiterals`] variant, so each loop carries only
+    /// its own batch step.
+    #[inline(always)]
+    fn literal_run<const SHAPE: u8>(
         &mut self,
-        table: &HuffmanState<B>,
+        table: &HuffmanState,
         end: usize,
         out: &mut [u8],
     ) -> usize {
-        if B::LIMITED {
-            return 0;
-        }
+        const LANES: u64 = 0x0101_0101_0101_0101;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let (low, high) = match table.literals {
+            ByteLiterals::Gap { hole } => (u64::from(hole & 127) * LANES, u64::from(hole)),
+            ByteLiterals::Range { first, end: stop } => {
+                (u64::from(first) * LANES, u64::from(stop - 128) * LANES)
+            }
+            _ => (0, 0),
+        };
+        // Lanes are biased into 128..=255 before each per-lane subtraction
+        // so none borrows from its neighbour. A lane at or past the gap's
+        // hole decodes one higher.
+        let gap = |codes: u64| {
+            let biased = (codes | HIGH) - low;
+            let past = if high < 128 {
+                biased | codes
+            } else {
+                biased & codes
+            };
+            codes + ((past & HIGH) >> 7)
+        };
+        let escapes = |codes: u64| ((codes & !HIGH) + LANES) & codes & HIGH;
+        let outside = |codes: u64| {
+            let biased = codes | HIGH;
+            let below = !((biased - low) | codes);
+            let above = (biased - high) & codes;
+            (below | above) & HIGH
+        };
+        let byte_map: &[u8; 256] = match SHAPE {
+            3 => table.byte_map[..256].try_into().expect("a byte map"),
+            _ => &[0; 256],
+        };
+        let translate = |codes: u64| {
+            u64::from_be_bytes(codes.to_be_bytes().map(|code| byte_map[usize::from(code)]))
+        };
         let mut bits = *self;
         let mut count = 0;
         while count < out.len() && bits.position() < end {
-            let (peek, available) = bits.peek15();
-            let entry = table.quick_entry(peek);
-            let len = (entry & 15) as usize;
-            if entry == 0 || entry >= 256 << 4 || len > available {
-                break;
+            if SHAPE != 0 {
+                let rest = &mut out[count..];
+                count += match SHAPE {
+                    1 => bits.byte_codes(end, rest, |_| 0, |codes| codes),
+                    2 => bits.byte_codes(end, rest, escapes, gap),
+                    _ => bits.byte_codes(end, rest, outside, translate),
+                };
+                if count == out.len() || bits.position() >= end {
+                    break;
+                }
             }
-            bits.skip(len);
-            out[count] = (entry >> 4) as u8;
+            let Some(literal) = bits.quick_literal(&table.state) else {
+                break;
+            };
+            out[count] = literal;
             count += 1;
         }
         *self = bits;
@@ -3165,6 +3510,38 @@ impl<'a> BitReader<'a> {
 
 fn validate_huffman_counts(count: &[u16; 16]) -> Result<()> {
     super::canonical::validate_counts(count, "RAR 5 oversubscribed Huffman table")
+}
+
+/// Per-length code counts, refusing lengths that make no table.
+fn huffman_counts(lengths: &[u8]) -> Result<[u16; 16]> {
+    if lengths.iter().any(|&length| length > 15) {
+        return Err(Error::InvalidData("RAR 5 Huffman length is too large"));
+    }
+    let mut count = [0u16; 16];
+    if lengths.len() <= usize::from(u16::MAX) {
+        // Four tallies, so runs of one length do not wait on one counter.
+        let mut tallies = [[0u16; 16]; 4];
+        let (quads, rest) = lengths.as_chunks::<4>();
+        for quad in quads {
+            for (tally, &length) in tallies.iter_mut().zip(quad) {
+                tally[usize::from(length)] += 1;
+            }
+        }
+        for &length in rest {
+            tallies[0][usize::from(length)] += 1;
+        }
+        for (length, total) in count.iter_mut().enumerate().skip(1) {
+            *total = tallies.iter().map(|tally| tally[length]).sum();
+        }
+    } else {
+        for &length in lengths.iter().filter(|&&length| length != 0) {
+            count[usize::from(length)] = count[usize::from(length)]
+                .checked_add(1)
+                .ok_or(Error::InvalidData("RAR 5 oversubscribed Huffman table"))?;
+        }
+    }
+    validate_huffman_counts(&count)?;
+    Ok(count)
 }
 
 #[cfg(test)]

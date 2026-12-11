@@ -9,8 +9,11 @@ use rars::{
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::{atomic::Ordering, Arc};
 
-#[path = "support/scratch.rs"]
-mod scratch;
+use crate::data;
+use crate::scratch;
+use crate::sinks;
+use data::xorshift;
+use sinks::SyncCapture;
 
 #[test]
 fn staging_finished_events_require_verified_payloads() {
@@ -618,6 +621,77 @@ fn incremental_streaming_fallback_fits_one_payload_of_staging() {
 }
 
 #[test]
+fn incremental_rar5_sources_fit_one_staged_payload() {
+    let root = scratch::case("rewrite-rar5-source-window");
+    let size = 128 * 1024;
+    let data = [
+        vec![b'a'; size],
+        Vec::new(),
+        b"x".to_vec(),
+        vec![b'b'; size],
+    ];
+    let mut original = Builder::new(ArchiveVersion::Rar50).store(true);
+    for (index, bytes) in data.iter().enumerate() {
+        original
+            .add_bytes(format!("f{index}").into_bytes(), bytes.clone(), None, None)
+            .unwrap();
+    }
+    let archive = ArchiveReader::read_owned(original.to_bytes().unwrap()).unwrap();
+    let staging = RewriteStaging {
+        directory: root.to_path_buf(),
+        max_staged_bytes: size as u64,
+    };
+    let resources = rars::WriterResources::default().with_temp_dir(&*root);
+    let run = || {
+        for (solid, store) in [(false, false), (true, false), (false, true)] {
+            let bytes = archive
+                .with_rewrite_sources(
+                    &[0, 1, 2, 3],
+                    ArchiveReadOptions::default(),
+                    &staging,
+                    None,
+                    |sources| {
+                        let mut output = Builder::new(ArchiveVersion::Rar50)
+                            .compression_level(Some(1))
+                            .solid(solid)
+                            .store(store);
+                        for (index, source) in sources.into_iter().enumerate() {
+                            output.add_source(
+                                format!("f{index}").into_bytes(),
+                                source,
+                                None,
+                                None,
+                            )?;
+                        }
+                        let mut bytes = Vec::new();
+                        output.write_to(&mut bytes, &resources, None)?;
+                        Ok(bytes)
+                    },
+                )
+                .unwrap();
+            let output = ArchiveReader::read_owned(bytes).unwrap();
+            for (index, expected) in data.iter().enumerate() {
+                assert_eq!(
+                    output.read_member_at(index, None).unwrap().as_ref(),
+                    Some(expected)
+                );
+            }
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        }
+    };
+    #[cfg(feature = "parallel")]
+    for threads in [1, 2, 8] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(run);
+    }
+    #[cfg(not(feature = "parallel"))]
+    run();
+}
+
+#[test]
 fn incremental_sources_decode_once_and_join_on_early_failure_or_panic() {
     let root = scratch::case("rewrite-incremental-once");
     let mut builder = Builder::new(ArchiveVersion::Rar50).solid(true);
@@ -819,15 +893,7 @@ fn stage_from_set(
 
 #[test]
 fn volume_set_staging_follows_split_members_into_later_volumes() {
-    let mut state = 0x9e37_79b9u32;
-    let large: Vec<u8> = (0..20_000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        })
-        .collect();
+    let large = xorshift(20_000, 0x9e37_79b9);
     for solid in [false, true] {
         let mut builder = Builder::new(ArchiveVersion::Rar50)
             .solid(solid)
@@ -909,7 +975,7 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
                 |_| {
                     let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
                     expected.borrow_mut().push(buffer.clone());
-                    Ok(Box::new(Shared(buffer)))
+                    Ok(Box::new(SyncCapture(buffer)))
                 },
             )
             .unwrap();
@@ -927,15 +993,728 @@ fn volume_set_staging_matches_extraction_of_winrar_legacy_sets() {
     }
 }
 
-struct Shared(Arc<std::sync::Mutex<Vec<u8>>>);
+/// Each file's name and packed bytes, in archive order.
+fn packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let rars::Archive::Rar50Plus(archive) = archive else {
+        unreachable!("only RAR 5 sources are copied")
+    };
+    archive
+        .files()
+        .filter(|file| !file.is_directory())
+        .map(|file| (file.name.clone(), file.packed_data(archive).unwrap()))
+        .collect()
+}
 
-impl std::io::Write for Shared {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
+fn copying_source(
+    settings: impl Fn(Builder) -> Builder,
+    path: &std::path::Path,
+    password: Option<&[u8]>,
+) -> rars::Archive {
+    let mut builder = settings(Builder::new(ArchiveVersion::Rar50).compression_level(Some(3)));
+    builder
+        .add_bytes(b"text".to_vec(), b"some text\n".repeat(2000), None, None)
+        .unwrap();
+    builder
+        .add_directory(b"directory".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"directory/noise".to_vec(), xorshift(5000, 7), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"empty".to_vec(), Vec::new(), None, None)
+        .unwrap();
+    builder
+        .set_file_comment(b"text", Some(b"a comment".to_vec()))
+        .unwrap();
+    builder.write_to_path(path, None).unwrap();
+    ArchiveReader::read_path_with_options(
+        path,
+        ArchiveReadOptions::with_optional_password(password),
+    )
+    .unwrap()
+}
+
+#[test]
+fn copying_rewrites_keep_packed_data_and_add_members() {
+    let password = Some(&b"secret"[..]);
+    type Settings = fn(Builder) -> Builder;
+    let cases: [(&str, Settings, Option<&[u8]>); 4] = [
+        ("plain", |builder| builder, None),
+        (
+            "encrypted",
+            |builder| builder.password(Some(b"secret".to_vec())),
+            password,
+        ),
+        (
+            "headers-encrypted",
+            |builder| {
+                builder
+                    .password(Some(b"secret".to_vec()))
+                    .header_encryption(true)
+            },
+            password,
+        ),
+        (
+            "hashed-indexed-recoverable",
+            |builder| {
+                builder
+                    .blake2sp(true)
+                    .quick_open(true)
+                    .recovery_percent(Some(3))
+            },
+            None,
+        ),
+    ];
+    for (case, settings, password) in cases {
+        let root = scratch::case(&format!("rewrite-copying-{case}"));
+        let source = copying_source(settings, &root.join("source.rar"), password);
+        let options = ArchiveReadOptions::with_optional_password(password);
+        let (mut builder, payloads) = source.rewrite_builder_copying(options).unwrap();
+        assert!(payloads.is_empty(), "{case}: every file is copied");
+        builder
+            .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
+            .unwrap();
+        if let Some(password) = password {
+            let id = builder.entry_id(b"added").unwrap();
+            builder
+                .set_entry_encryption_by_id(id, Some(password.to_vec()), None)
+                .unwrap();
+        }
+        let staging = RewriteStaging {
+            directory: root.join("staging"),
+            max_staged_bytes: 0,
+        };
+        std::fs::create_dir(&staging.directory).unwrap();
+        let path = root.join("output.rar");
+        source
+            .with_rewrite_payloads(
+                &[],
+                &payloads,
+                options,
+                &staging,
+                None,
+                &mut builder,
+                |builder| builder.write_to_path(&path, None),
+            )
+            .unwrap();
+        // A stream output holds every block until the main header is settled,
+        // and writes the same archive.
+        let streamed = builder.to_bytes().unwrap();
+        let output = ArchiveReader::read_path_with_options(&path, options).unwrap();
+        assert!(output.rewrite_preservation_issues().is_empty(), "{case}");
+        let expected = packed_files(&source);
+        let mut written = packed_files(&output);
+        let added = written.pop().unwrap();
+        assert_eq!(added.0, b"added");
+        assert_eq!(written, expected, "{case}: packed data is copied as it is");
+        for (name, data) in [
+            (&b"text"[..], b"some text\n".repeat(2000)),
+            (b"directory/noise", xorshift(5000, 7)),
+            (b"empty", Vec::new()),
+            (b"added", b"added text\n".repeat(100)),
+        ] {
+            let read = output.read_member(name, password).unwrap().unwrap();
+            assert_eq!(read, data, "{case}: {}", String::from_utf8_lossy(name));
+        }
+        let comments = output.member_comments(password).unwrap();
+        assert_eq!(comments[0].as_deref(), Some(&b"a comment"[..]), "{case}");
+        let mut streamed =
+            packed_files(&ArchiveReader::read_owned_with_options(streamed, options).unwrap());
+        assert_eq!(streamed.pop().unwrap().0, b"added");
+        assert_eq!(streamed, expected, "{case}: streamed");
+    }
+}
+
+#[test]
+fn copying_rewrites_code_what_cannot_be_copied() {
+    let root = scratch::case("rewrite-copying-fallbacks");
+    // A solid archive's members continue each other's dictionary.
+    let solid = copying_source(|builder| builder.solid(true), &root.join("solid.rar"), None);
+    let (_, payloads) = solid
+        .rewrite_builder_copying(ArchiveReadOptions::default())
+        .unwrap();
+    assert_eq!(payloads.len(), 3);
+
+    // A wrong password leaves encrypted files to the decoder, which refuses it.
+    let mut builder = Builder::new(ArchiveVersion::Rar50).password(Some(b"secret".to_vec()));
+    for name in ["one", "two", "three"] {
+        builder
+            .add_bytes(name.into(), name.repeat(100).into_bytes(), None, None)
+            .unwrap();
+    }
+    let encrypted = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let options = ArchiveReadOptions::with_optional_password(Some(b"wrong"));
+    let (_, payloads) = encrypted.rewrite_builder_copying(options).unwrap();
+    assert_eq!(payloads.len(), 3);
+
+    // A copied file given a source of its own is coded from that source, and a
+    // solid builder refuses the ones that are still copied.
+    let plain = copying_source(|builder| builder, &root.join("plain.rar"), None);
+    let (mut builder, payloads) = plain
+        .rewrite_builder_copying(ArchiveReadOptions::default())
+        .unwrap();
+    assert!(payloads.is_empty());
+    builder
+        .set_source(b"text", rars::EntrySource::from_bytes(b"replaced".to_vec()))
+        .unwrap();
+    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        output.read_member(b"text", None).unwrap().unwrap(),
+        b"replaced"
+    );
+    assert_eq!(
+        output
+            .read_member(b"directory/noise", None)
+            .unwrap()
+            .unwrap(),
+        xorshift(5000, 7)
+    );
+    let error = builder.solid(true).to_bytes().unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidArgument(_)),
+        "solid output with copied members: {error:?}"
+    );
+}
+
+/// Each RAR 1.3-4.x file's name and packed bytes, in archive order.
+fn legacy_packed_files(archive: &rars::Archive) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if let Some(rar13) = archive.as_rar13() {
+        return rar13
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_directory())
+            .map(|entry| {
+                let mut packed = Vec::new();
+                entry.write_packed_data(rar13, &mut packed).unwrap();
+                (entry.name.clone(), packed)
+            })
+            .collect();
+    }
+    let legacy = archive.as_rar15_40().unwrap();
+    legacy
+        .files()
+        .filter(|file| !file.is_directory())
+        .map(|file| (file.name.clone(), file.packed_data(legacy).unwrap()))
+        .collect()
+}
+
+fn legacy_copying_source(
+    version: ArchiveVersion,
+    settings: impl Fn(Builder) -> Builder,
+    comment: bool,
+    path: &std::path::Path,
+    password: Option<&[u8]>,
+) -> rars::Archive {
+    let mut builder = settings(Builder::new(version).compression_level(Some(3)));
+    builder
+        .add_bytes(b"text".to_vec(), b"some text\n".repeat(2000), None, None)
+        .unwrap();
+    builder
+        .add_directory(b"directory".to_vec(), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"directory/noise".to_vec(), xorshift(5000, 7), None, None)
+        .unwrap();
+    builder
+        .add_bytes(b"empty".to_vec(), Vec::new(), None, None)
+        .unwrap();
+    if comment {
+        builder
+            .set_file_comment(b"text", Some(b"a comment".to_vec()))
+            .unwrap();
+    }
+    builder.write_to_path(path, None).unwrap();
+    ArchiveReader::read_path_with_options(
+        path,
+        ArchiveReadOptions::with_optional_password(password),
+    )
+    .unwrap()
+}
+
+/// Adds `added` to `source` through `rewrite_builder_copying`, encrypted
+/// with `password` when there is one, and writes it to `path`.
+fn add_copying(
+    source: &rars::Archive,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    password: Option<&[u8]>,
+) -> (Vec<rars::RewritePayload>, Option<Vec<u8>>) {
+    let options = ArchiveReadOptions::with_optional_password(password);
+    let (mut builder, payloads) = source.rewrite_builder_copying(options).unwrap();
+    builder
+        .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
+        .unwrap();
+    if let Some(password) = password {
+        let id = builder.entry_id(b"added").unwrap();
+        builder
+            .set_entry_encryption_by_id(id, Some(password.to_vec()), None)
+            .unwrap();
+    }
+    let staging = RewriteStaging {
+        directory: root.join("staging"),
+        max_staged_bytes: u64::MAX,
+    };
+    std::fs::create_dir_all(&staging.directory).unwrap();
+    // A stream output writes the same archive. Staged sources are read once,
+    // so only an archive with nothing staged is written twice.
+    let copied_whole = payloads.is_empty();
+    let streamed = source
+        .with_rewrite_payloads(
+            &[],
+            &payloads,
+            options,
+            &staging,
+            None,
+            &mut builder,
+            |builder| {
+                builder.write_to_path(path, None)?;
+                copied_whole.then(|| builder.to_bytes()).transpose()
+            },
+        )
+        .unwrap();
+    (payloads, streamed)
+}
+
+#[test]
+fn copying_rewrites_keep_legacy_packed_data_and_add_members() {
+    let secret = Some(&b"secret"[..]);
+    type Settings = fn(Builder) -> Builder;
+    let plain: Settings = |builder| builder;
+    let encrypted: Settings = |builder| builder.password(Some(b"secret".to_vec()));
+    let headers_encrypted: Settings = |builder| {
+        builder
+            .password(Some(b"secret".to_vec()))
+            .header_encryption(true)
+    };
+    /// Format, settings, password and how many files are coded again.
+    type Case = (
+        ArchiveVersion,
+        &'static str,
+        Settings,
+        Option<&'static [u8]>,
+        usize,
+    );
+    // RAR 1.3 to 2.0 encryption has no salt and no password check, so their
+    // encrypted files are coded again; from RAR 1.5 an empty one decodes to
+    // nothing under any key and is copied.
+    let cases: [Case; 9] = [
+        (ArchiveVersion::Rar14, "plain", plain, None, 0),
+        (ArchiveVersion::Rar14, "encrypted", encrypted, secret, 3),
+        (ArchiveVersion::Rar15, "plain", plain, None, 0),
+        (ArchiveVersion::Rar15, "encrypted", encrypted, secret, 2),
+        (ArchiveVersion::Rar20, "plain", plain, None, 0),
+        (ArchiveVersion::Rar20, "encrypted", encrypted, secret, 2),
+        (ArchiveVersion::Rar29, "plain", plain, None, 0),
+        (ArchiveVersion::Rar29, "encrypted", encrypted, secret, 0),
+        (
+            ArchiveVersion::Rar29,
+            "headers-encrypted",
+            headers_encrypted,
+            secret,
+            0,
+        ),
+    ];
+    for (version, case, settings, password, coded) in cases {
+        let case = format!("{version:?}-{case}");
+        let root = scratch::case(&format!("rewrite-copying-legacy-{case}"));
+        // Reference readers refuse file comments under encrypted headers.
+        let comment = case != "Rar29-headers-encrypted";
+        let source = legacy_copying_source(
+            version,
+            settings,
+            comment,
+            &root.join("source.rar"),
+            password,
+        );
+        let path = root.join("output.rar");
+        let (payloads, streamed) = add_copying(&source, &root, &path, password);
+        assert_eq!(payloads.len(), coded, "{case}: files coded again");
+        let options = ArchiveReadOptions::with_optional_password(password);
+        let output = ArchiveReader::read_path_with_options(&path, options).unwrap();
+        assert!(output.rewrite_preservation_issues().is_empty(), "{case}");
+        let expected = legacy_packed_files(&source);
+        let mut written = legacy_packed_files(&output);
+        assert_eq!(written.pop().unwrap().0, b"added", "{case}");
+        if coded == 0 {
+            assert_eq!(written, expected, "{case}: packed data is copied as it is");
+        } else if coded == 2 {
+            assert_eq!(written[2], expected[2], "{case}: the empty file is copied");
+        }
+        for (name, data) in [
+            (&b"text"[..], b"some text\n".repeat(2000)),
+            (b"directory/noise", xorshift(5000, 7)),
+            (b"empty", Vec::new()),
+            (b"added", b"added text\n".repeat(100)),
+        ] {
+            let read = output.read_member(name, password).unwrap().unwrap();
+            assert_eq!(read, data, "{case}: {}", String::from_utf8_lossy(name));
+        }
+        if comment {
+            let comments = output.member_comments(password).unwrap();
+            assert_eq!(comments[0].as_deref(), Some(&b"a comment"[..]), "{case}");
+        }
+        if let Some(streamed) = streamed {
+            let streamed = ArchiveReader::read_owned_with_options(streamed, options).unwrap();
+            let mut streamed = legacy_packed_files(&streamed);
+            assert_eq!(streamed.pop().unwrap().0, b"added", "{case}");
+            assert_eq!(streamed, written, "{case}: streamed");
+        }
+    }
+}
+
+#[test]
+fn copying_legacy_rewrites_code_what_cannot_be_copied() {
+    let root = scratch::case("rewrite-copying-legacy-fallbacks");
+    // A solid archive's members continue each other's dictionary.
+    for version in [ArchiveVersion::Rar14, ArchiveVersion::Rar29] {
+        let solid = legacy_copying_source(
+            version,
+            |builder| builder.solid(true),
+            false,
+            &root.join(format!("solid-{version:?}.rar")),
+            None,
+        );
+        let (_, payloads) = solid
+            .rewrite_builder_copying(ArchiveReadOptions::default())
+            .unwrap();
+        assert_eq!(payloads.len(), 3, "{version:?}");
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+    // A wrong password leaves encrypted files to the decoder, which refuses it.
+    let mut builder = Builder::new(ArchiveVersion::Rar29).password(Some(b"secret".to_vec()));
+    for name in ["one", "two", "three"] {
+        builder
+            .add_bytes(name.into(), name.repeat(100).into_bytes(), None, None)
+            .unwrap();
+    }
+    let encrypted = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let options = ArchiveReadOptions::with_optional_password(Some(b"wrong"));
+    let (_, payloads) = encrypted.rewrite_builder_copying(options).unwrap();
+    assert_eq!(payloads.len(), 3);
+
+    // A file under another password has a salt of its own, which the password
+    // given does not open, so only that file is coded again.
+    let options = ArchiveReadOptions::with_optional_password(Some(b"secret"));
+    let (mut builder, payloads) = encrypted.rewrite_builder_copying(options).unwrap();
+    assert!(payloads.is_empty());
+    builder
+        .add_bytes(b"other".to_vec(), b"other".repeat(100), None, None)
+        .unwrap();
+    let id = builder.entry_id(b"other").unwrap();
+    builder
+        .set_entry_encryption_by_id(id, Some(b"other".to_vec()), None)
+        .unwrap();
+    let mixed = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    let (_, payloads) = mixed.rewrite_builder_copying(options).unwrap();
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0].index, 3);
+
+    // A copied file given a source of its own is coded from that source; a
+    // solid builder and volume output refuse the ones that are still copied.
+    let plain = legacy_copying_source(
+        ArchiveVersion::Rar29,
+        |builder| builder,
+        true,
+        &root.join("plain.rar"),
+        None,
+    );
+    let (mut builder, payloads) = plain
+        .rewrite_builder_copying(ArchiveReadOptions::default())
+        .unwrap();
+    assert!(payloads.is_empty());
+    builder
+        .set_source(b"text", rars::EntrySource::from_bytes(b"replaced".to_vec()))
+        .unwrap();
+    let output = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+    assert_eq!(
+        output.read_member(b"text", None).unwrap().unwrap(),
+        b"replaced"
+    );
+    assert_eq!(
+        output
+            .read_member(b"directory/noise", None)
+            .unwrap()
+            .unwrap(),
+        xorshift(5000, 7)
+    );
+    let error = builder.clone().solid(true).to_bytes().unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidArgument(_)),
+        "solid output with copied members: {error:?}"
+    );
+    let error = builder
+        .volume_size(Some(64 * 1024))
+        .build_volumes(None)
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::InvalidArgument(_)),
+        "volume output with copied members: {error:?}"
+    );
+}
+
+fn push_legacy_block(out: &mut Vec<u8>, kind: u8, flags: u16, fields: &[u8]) {
+    let mut header = vec![kind];
+    header.extend_from_slice(&flags.to_le_bytes());
+    header.extend_from_slice(&(7 + fields.len() as u16).to_le_bytes());
+    header.extend_from_slice(fields);
+    let crc = (rars::crc32::crc32(&header) & 0xffff) as u16;
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&header);
+}
+
+/// An archive laid out as RAR 3.x writes one with `-m0`: stored files with
+/// unpacker 20, yet with extended times.
+fn rar3_stored_archive(files: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    push_legacy_block(&mut out, 0x73, 0, &[0; 6]);
+    for &(name, data) in files {
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        fields.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        fields.push(3);
+        fields.extend_from_slice(&rars::crc32::crc32(data).to_le_bytes());
+        fields.extend_from_slice(&0x5022_1882u32.to_le_bytes());
+        fields.extend_from_slice(&[20, 0x30]);
+        fields.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        fields.extend_from_slice(&0o100644u32.to_le_bytes());
+        fields.extend_from_slice(name);
+        // An odd-second mtime with a fraction, then ctime and atime.
+        fields.extend_from_slice(&0xf880u16.to_le_bytes());
+        fields.extend_from_slice(&[0x40, 0x42, 0x0f]);
+        fields.extend_from_slice(&0x5022_1882u32.to_le_bytes());
+        fields.extend_from_slice(&0x5d83_a870u32.to_le_bytes());
+        push_legacy_block(&mut out, 0x74, 0x8000 | 0x1000 | 0x0020, &fields);
+        out.extend_from_slice(data);
+    }
+    push_legacy_block(&mut out, 0x7b, 0x4000, &[]);
+    out
+}
+
+fn member_times(archive: &rars::Archive) -> Vec<(Vec<u8>, rars::FileTimes)> {
+    archive
+        .members()
+        .map(|member| (member.meta.name.clone(), member.times().unwrap()))
+        .collect()
+}
+
+#[test]
+fn rar3_stored_archives_are_added_to_without_losing_extended_times() {
+    let text = b"some text\n".repeat(2000);
+    let noise = xorshift(5000, 7);
+    let bytes = rar3_stored_archive(&[(b"text", &text), (b"noise", &noise)]);
+    let source = ArchiveReader::read_owned(bytes).unwrap();
+    assert!(
+        source.rewrite_preservation_issues().is_empty(),
+        "{:?}",
+        source.rewrite_preservation_issues()
+    );
+    let times = member_times(&source);
+    assert!(times
+        .iter()
+        .all(|(_, times)| times.created.is_some() && times.accessed.is_some()));
+    for copy in [true, false] {
+        let root = scratch::case(&format!("rewrite-rar3-stored-copy-{copy}"));
+        let options = ArchiveReadOptions::default();
+        let (mut builder, payloads) = if copy {
+            source.rewrite_builder_copying(options).unwrap()
+        } else {
+            source.rewrite_builder(&[], options, true).unwrap()
+        };
+        assert_eq!(builder.format(), ArchiveVersion::Rar29, "copy {copy}");
+        assert_eq!(payloads.len(), if copy { 0 } else { 2 }, "copy {copy}");
+        builder
+            .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
+            .unwrap();
+        let staging = RewriteStaging {
+            directory: root.join("staging"),
+            max_staged_bytes: u64::MAX,
+        };
+        std::fs::create_dir_all(&staging.directory).unwrap();
+        let path = root.join("output.rar");
+        source
+            .with_rewrite_payloads(
+                &[],
+                &payloads,
+                options,
+                &staging,
+                None,
+                &mut builder,
+                |builder| builder.write_to_path(&path, None),
+            )
+            .unwrap();
+        let output = ArchiveReader::read_path(&path).unwrap();
+        assert!(
+            output.rewrite_preservation_issues().is_empty(),
+            "copy {copy}"
+        );
+        let mut written = member_times(&output);
+        assert_eq!(written.pop().unwrap().0, b"added", "copy {copy}");
+        assert_eq!(written, times, "copy {copy}: times are kept");
+        if copy {
+            let mut packed = legacy_packed_files(&output);
+            packed.pop();
+            assert_eq!(
+                packed,
+                legacy_packed_files(&source),
+                "packed data is copied"
+            );
+            let legacy = output.as_rar15_40().unwrap();
+            let versions: Vec<_> = legacy.files().map(|file| file.unp_ver).collect();
+            assert_eq!(versions, [20, 20, 29], "copied files keep unpacker 20");
+        }
+        for (name, data) in [
+            (&b"text"[..], &text[..]),
+            (b"noise", &noise[..]),
+            (b"added", &b"added text\n".repeat(100)[..]),
+        ] {
+            let read = output.read_member(name, None).unwrap().unwrap();
+            assert_eq!(read, data, "copy {copy}: {}", String::from_utf8_lossy(name));
+        }
+    }
+}
+
+#[test]
+fn stored_archives_without_extended_times_keep_their_format() {
+    for version in [ArchiveVersion::Rar15, ArchiveVersion::Rar20] {
+        let mut builder = Builder::new(version).store(true);
+        builder
+            .add_bytes(b"text".to_vec(), b"some text\n".repeat(200), None, None)
+            .unwrap();
+        let source = ArchiveReader::read_owned(builder.to_bytes().unwrap()).unwrap();
+        assert!(
+            source.rewrite_preservation_issues().is_empty(),
+            "{version:?}"
+        );
+        let (builder, _) = source
+            .rewrite_builder_copying(ArchiveReadOptions::default())
+            .unwrap();
+        assert_eq!(builder.format(), version);
+    }
+}
+
+/// Sets the host byte of the RAR 1.5-4.x file header named `name` and its CRC.
+fn set_legacy_host(archive: &mut [u8], name: &[u8], host: u8) {
+    let mut at = 7;
+    while at + 7 <= archive.len() {
+        let kind = archive[at + 2];
+        let flags = u16::from_le_bytes([archive[at + 3], archive[at + 4]]);
+        let size = usize::from(u16::from_le_bytes([archive[at + 5], archive[at + 6]]));
+        let data = if flags & 0x8000 != 0 {
+            u32::from_le_bytes(archive[at + 7..at + 11].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        if kind == 0x74 {
+            let name_size = usize::from(u16::from_le_bytes([archive[at + 26], archive[at + 27]]));
+            if &archive[at + 32..at + 32 + name_size] == name {
+                archive[at + 15] = host;
+                let crc = (rars::crc32::crc32(&archive[at + 2..at + size]) & 0xffff) as u16;
+                archive[at..at + 2].copy_from_slice(&crc.to_le_bytes());
+                return;
+            }
+        }
+        at += size + data;
+    }
+    panic!("no file header named {}", String::from_utf8_lossy(name));
+}
+
+fn hosts_and_attributes(archive: &rars::Archive) -> Vec<(Vec<u8>, Option<u64>, u64)> {
+    archive
+        .members()
+        .map(|member| {
+            let meta = &member.meta;
+            (meta.name.clone(), meta.host_os, meta.file_attr)
+        })
+        .collect()
+}
+
+#[test]
+fn legacy_rewrites_keep_each_members_host() {
+    for version in [
+        ArchiveVersion::Rar15,
+        ArchiveVersion::Rar20,
+        ArchiveVersion::Rar29,
+    ] {
+        let mut builder = Builder::new(version).compression_level(Some(3));
+        for name in [&b"win"[..], b"os2", b"dos"] {
+            builder
+                .add_bytes(name.to_vec(), b"some text\n".repeat(200), None, None)
+                .unwrap();
+        }
+        builder.set_dos_attributes(b"win", 0x22).unwrap();
+        builder
+            .add_bytes(b"unix".to_vec(), xorshift(3000, 3), None, Some(0o100640))
+            .unwrap();
+        let mut bytes = builder.to_bytes().unwrap();
+        set_legacy_host(&mut bytes, b"win", 2);
+        set_legacy_host(&mut bytes, b"os2", 1);
+        let source = ArchiveReader::read_owned(bytes).unwrap();
+        assert!(
+            source.rewrite_preservation_issues().is_empty(),
+            "{version:?}: {:?}",
+            source.rewrite_preservation_issues()
+        );
+        // RAR 1.5 output keeps no Unix host, so its writer gave that member DOS.
+        let unix = if version == ArchiveVersion::Rar15 {
+            (0, 0x20)
+        } else {
+            (3, 0o100640)
+        };
+        let expected = |unix: (u64, u64)| {
+            vec![
+                (b"win".to_vec(), Some(2), 0x22),
+                (b"os2".to_vec(), Some(1), 0x20),
+                (b"dos".to_vec(), Some(0), 0x20),
+                (b"unix".to_vec(), Some(unix.0), unix.1),
+            ]
+        };
+        assert_eq!(hosts_and_attributes(&source), expected(unix), "{version:?}");
+
+        for copy in [true, false] {
+            let root = scratch::case(&format!("rewrite-keeps-host-{version:?}-{copy}"));
+            let options = ArchiveReadOptions::default();
+            let (mut builder, payloads) = if copy {
+                source.rewrite_builder_copying(options).unwrap()
+            } else {
+                source.rewrite_builder(&[], options, true).unwrap()
+            };
+            builder
+                .add_bytes(b"added".to_vec(), b"added text\n".repeat(100), None, None)
+                .unwrap();
+            // DOS attributes on a Unix member can't keep its Unix host.
+            let unix_id = builder.entry_id(b"unix").unwrap();
+            builder.set_dos_attributes_by_id(unix_id, 0x21).unwrap();
+            let staging = RewriteStaging {
+                directory: root.join("staging"),
+                max_staged_bytes: u64::MAX,
+            };
+            std::fs::create_dir_all(&staging.directory).unwrap();
+            let path = root.join("output.rar");
+            source
+                .with_rewrite_payloads(
+                    &[],
+                    &payloads,
+                    options,
+                    &staging,
+                    None,
+                    &mut builder,
+                    |builder| builder.write_to_path(&path, None),
+                )
+                .unwrap();
+            let output = ArchiveReader::read_path(&path).unwrap();
+            let mut written = hosts_and_attributes(&output);
+            assert_eq!(
+                written.pop().unwrap(),
+                (b"added".to_vec(), Some(0), 0x20),
+                "{version:?} copy {copy}: added members keep the builder's host"
+            );
+            assert_eq!(written, expected((0, 0x21)), "{version:?} copy {copy}");
+            for name in [&b"win"[..], b"os2", b"dos", b"unix", b"added"] {
+                assert!(
+                    output.read_member(name, None).unwrap().is_some(),
+                    "{version:?} copy {copy}"
+                );
+            }
+        }
     }
 }

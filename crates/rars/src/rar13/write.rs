@@ -1,17 +1,21 @@
 //! RAR 1.3/1.4 archive encoding and assembly.
 
+// The public writers here are deprecated, and still call each other.
+#![allow(deprecated)]
 use super::*;
 use crate::codec::rar13::{
     unpack15_encode, unpack15_encode_with_options_and_progress,
-    EncodeOptions as Rar15EncodeOptions, Unpack15, Unpack15Encoder,
+    EncodeOptions as Rar15EncodeOptions, Unpack15Encoder,
 };
 use crate::features::FeatureSet;
+use crate::legacy_write::WRITE_WORKSPACE;
 pub use crate::streaming::{EntrySource, WriterResources};
 pub use crate::write_plan::MemberCoding;
 use crate::write_plan::{PlanShape, WriterOption};
 use crate::write_progress::{ProgressReporter, WorkTracker};
 use crate::write_stream::{
-    CallerOutput, CancellableOutput, MemberBytes, MemberPayload, SeekWrite, STREAM_MEMBERS_ABOVE,
+    seekable_output, stream_members_above, stream_output, CallerOutput, CancellableOutput,
+    MemberBytes, MemberPayload, SeekWrite,
 };
 use crate::ArchiveVersion;
 use crate::{WriteOperation, WriteProgress, WriteProgressEvent};
@@ -120,6 +124,10 @@ impl StreamingEntry {
     }
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
@@ -127,19 +135,14 @@ pub fn write_stored_archive(
     write_stored_archive_with_comment(entries, options, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_archive_with_comment(
     entries: &[StoredEntry<'_>],
     options: WriterOptions,
     archive_comment: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    write_stored_archive_with_comment_and_progress(entries, options, archive_comment, None)
-}
-
-pub(crate) fn write_stored_archive_with_comment_and_progress(
-    entries: &[StoredEntry<'_>],
-    options: WriterOptions,
-    archive_comment: Option<&[u8]>,
-    progress: Option<&dyn WriteProgress>,
 ) -> Result<Vec<u8>> {
     let members: Vec<_> = entries.iter().map(Member::from_stored).collect();
     collect_archive(
@@ -147,10 +150,14 @@ pub(crate) fn write_stored_archive_with_comment_and_progress(
         options,
         MemberCoding::Stored,
         archive_comment,
-        progress,
+        None,
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -163,6 +170,55 @@ pub fn write_compressed_archive(
 pub(crate) struct BorrowedFileEntry<'a> {
     pub(crate) file: FileEntry<'a>,
     pub(crate) source: Option<&'a EntrySource>,
+    /// Packed data carried over from another archive, written in place of
+    /// coding the source.
+    pub(crate) copied: Option<&'a CopiedMember>,
+}
+
+/// A plain member's packed data in a non-solid RAR 1.3 archive, with the
+/// header fields a reader needs to decode it.
+#[derive(Debug, Clone)]
+pub(crate) struct CopiedMember {
+    method: u8,
+    file_crc: u16,
+    unpacked_size: u32,
+    source: crate::source::ArchiveSource,
+    range: std::ops::Range<usize>,
+}
+
+impl CopiedMember {
+    /// Each of `entries`' packed data and the header fields that go with it,
+    /// when it decodes on its own. RAR 1.3 encryption has neither a salt nor
+    /// a password check, so nothing could show that the password given opens
+    /// an encrypted member: those are coded again.
+    pub(crate) fn of_entries(
+        archive: &super::Archive,
+        entries: &[&super::Entry],
+    ) -> Vec<Option<Self>> {
+        entries
+            .iter()
+            .map(|entry| {
+                let header = &entry.header;
+                let copies = !archive.main.is_solid()
+                    && !archive.main.is_volume()
+                    && header.flags & LHD_SOLID == 0
+                    && !entry.is_encrypted()
+                    && !entry.is_split_before()
+                    && !entry.is_split_after()
+                    && !entry.cut_short
+                    && !entry.is_directory()
+                    && header.unp_ver == DEFAULT_UNP_VER
+                    && entry.packed_range.len() as u64 == u64::from(header.pack_size);
+                copies.then(|| Self {
+                    method: header.method,
+                    file_crc: header.file_crc,
+                    unpacked_size: header.unp_size,
+                    source: archive.source.clone(),
+                    range: entry.packed_range.clone(),
+                })
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn write_archive_with_sources(
@@ -174,16 +230,7 @@ pub(crate) fn write_archive_with_sources(
     progress: Option<&dyn WriteProgress>,
     output: CallerOutput<'_>,
 ) -> Result<()> {
-    let members: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let mut member = Member::from_file(&entry.file);
-            if let Some(source) = entry.source {
-                member.bytes = MemberBytes::NamedSource(source, entry.file.name);
-            }
-            member
-        })
-        .collect();
+    let members: Vec<_> = entries.iter().map(Member::from_builder_entry).collect();
     write_archive_to(
         &members,
         options,
@@ -195,6 +242,10 @@ pub(crate) fn write_archive_with_sources(
     )
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -203,6 +254,10 @@ pub fn write_compressed_archive_with_comment(
     write_compressed_archive_with_comment_and_progress(entries, options, archive_comment, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_archive_with_comment_and_progress(
     entries: &[FileEntry<'_>],
     options: WriterOptions,
@@ -226,6 +281,10 @@ pub fn write_compressed_archive_with_comment_and_progress(
 /// packed into a spool in `resources`' temp directory, holding one window of
 /// it; a smaller one is held while it is coded, and one larger than the budget
 /// is coded on its own rather than refused.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_streaming_archive_to(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -250,7 +309,12 @@ pub fn write_streaming_archive_to(
 
 /// Like [`write_streaming_archive_to`], but seeking lets a stored member be
 /// read once and a compressed one over 64 MiB be coded straight into `output`.
+/// One that would wait behind it is packed into a spool beside it instead.
 #[doc(hidden)]
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_seekable_archive_to<W: Write + Seek>(
     entries: &[StreamingEntry],
     options: WriterOptions,
@@ -281,10 +345,24 @@ struct Member<'a> {
     file_attr: u8,
     password: Option<&'a [u8]>,
     file_comment: Option<&'a [u8]>,
+    copied: Option<&'a CopiedMember>,
+    /// [`Self::unpacked_size`], once asked.
+    size: std::sync::OnceLock<u64>,
 }
 
 impl<'a> Member<'a> {
-    fn from_stored(entry: &'a StoredEntry<'a>) -> Self {
+    fn from_stored(entry: &StoredEntry<'a>) -> Self {
+        Self::from_file(&FileEntry {
+            name: entry.name,
+            data: entry.data,
+            file_time: entry.file_time,
+            file_attr: entry.file_attr,
+            password: entry.password,
+            file_comment: entry.file_comment,
+        })
+    }
+
+    fn from_file(entry: &FileEntry<'a>) -> Self {
         Self {
             name: entry.name,
             bytes: MemberBytes::Borrowed(entry.data),
@@ -292,18 +370,18 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password,
             file_comment: entry.file_comment,
+            copied: None,
+            size: std::sync::OnceLock::new(),
         }
     }
 
-    fn from_file(entry: &'a FileEntry<'a>) -> Self {
-        Self {
-            name: entry.name,
-            bytes: MemberBytes::Borrowed(entry.data),
-            file_time: entry.file_time,
-            file_attr: entry.file_attr,
-            password: entry.password,
-            file_comment: entry.file_comment,
+    fn from_builder_entry(entry: &BorrowedFileEntry<'a>) -> Self {
+        let mut member = Self::from_file(&entry.file);
+        if let Some(source) = entry.source {
+            member.bytes = MemberBytes::NamedSource(source, entry.file.name);
         }
+        member.copied = entry.copied;
+        member
     }
 
     fn from_streaming(entry: &'a StreamingEntry) -> Self {
@@ -314,11 +392,26 @@ impl<'a> Member<'a> {
             file_attr: entry.file_attr,
             password: entry.password.as_deref(),
             file_comment: entry.file_comment.as_deref(),
+            copied: None,
+            size: std::sync::OnceLock::new(),
         }
     }
 
+    /// Measured once and kept: a file source answers with a `stat`, and
+    /// every stage has to see the size the header was written with. A
+    /// source that changes size is still caught where it is read.
     fn unpacked_size(&self) -> Result<usize> {
-        usize::try_from(self.bytes.len()?)
+        if let Some(copied) = self.copied {
+            return Ok(copied.unpacked_size as usize);
+        }
+        let size = match self.size.get() {
+            Some(&size) => size,
+            None => {
+                let size = self.bytes.len()?;
+                *self.size.get_or_init(|| size)
+            }
+        };
+        usize::try_from(size)
             .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))
     }
 }
@@ -345,7 +438,6 @@ fn collect_archive(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_archive_to(
     members: &[Member<'_>],
     options: WriterOptions,
@@ -355,103 +447,265 @@ fn write_archive_to(
     progress: Option<&dyn WriteProgress>,
     output: CallerOutput<'_>,
 ) -> Result<()> {
-    if members.iter().any(|member| member.password.is_some()) {
-        crate::crypto::require_encryption()?;
+    crate::legacy_write::write_archive(
+        ArchiveWriter {
+            options,
+            coding,
+            archive_comment,
+            encode_options: Rar15EncodeOptions::for_level(options.compression_level),
+            resources,
+            stream_above: u64::MAX,
+            patches: false,
+        },
+        members,
+        resources,
+        progress,
+        output,
+    )
+}
+
+fn measure(member: &Member<'_>) -> Result<usize> {
+    member
+        .unpacked_size()
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "reading source"))
+}
+
+/// One RAR 1.3 archive's settings, for the legacy writers' shared driver.
+///
+/// A large member that streams is coded as it is written, on the calling
+/// thread, since it goes into the archive behind its header.
+struct ArchiveWriter<'a> {
+    options: WriterOptions,
+    coding: MemberCoding,
+    archive_comment: Option<&'a [u8]>,
+    encode_options: Rar15EncodeOptions,
+    resources: &'a WriterResources,
+    stream_above: u64,
+    /// Stored members copied from a source have their checksum patched in.
+    patches: bool,
+}
+
+impl<'a> crate::legacy_write::LegacyWriter<'a> for ArchiveWriter<'a> {
+    type Member = Member<'a>;
+    type Coded = EncodedMember<'a>;
+    type Writing = ();
+    type Chain = Unpack15Encoder;
+
+    // The coder is serial, so members behind a streaming one code beside it.
+    const STREAMS_ALONE: bool = false;
+
+    fn name(member: &'a Member<'a>) -> &'a [u8] {
+        member.name
     }
 
-    let control =
-        crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
-    let progress = Some(&control as &dyn WriteProgress);
-    crate::write_progress::check_cancelled(progress.map(ProgressReporter))?;
-    // Bytes in memory never spool, so a writer given only those sets no threshold.
-    let stream_above = output.stream_above.unwrap_or(u64::MAX);
-    let mut output = output.cancellable(progress.map(ProgressReporter));
-    if !options.target.is_rar13_family() {
-        return Err(Error::UnsupportedVersion(options.target));
-    }
-    validate_plan(options, coding.shape())?;
-    if coding.is_filtered() {
-        return Err(Error::UnsupportedWriterOption {
-            target: options.target,
-            option: crate::write_plan::WriterOption::Filter,
-            because: None,
-        });
+    fn bytes(member: &'a Member<'a>) -> &'a MemberBytes<'a> {
+        &member.bytes
     }
 
-    let mut head = Vec::new();
-    write_main_header(&mut head, options.features, archive_comment)?;
-    output.writer().write_all(&head)?;
-
-    let encode_options = rar15_encode_options_for_level(options.compression_level);
-    let mut solid_encoder = (options.features.solid && coding.compresses())
-        .then(|| Unpack15Encoder::with_options(encode_options));
-
-    let mut total_bytes = 0u64;
-    for member in members {
-        total_bytes = total_bytes.saturating_add(member.unpacked_size().map_err(|error| {
-            crate::write_stream::member_error(error, member.name, "reading source")
-        })? as u64);
+    fn is_copied(member: &'a Member<'a>) -> bool {
+        member.copied.is_some()
     }
-    // Without a solid chain the writer tries each fallback setting in turn, so
-    // its progress total counts every byte once per attempt.
-    let attempts =
-        if !coding.compresses() || options.features.solid || options.compression_level == Some(0) {
-            1
-        } else {
-            rar15_encode_fallback_options(encode_options).len() as u64
-        };
-    let total_work = total_bytes.saturating_mul(attempts);
-    let reporting = &control as &dyn WriteProgress;
-    report_compression_operation(reporting, true, total_work, members.len());
-    let work = WorkTracker::new(
-        Some(ProgressReporter(reporting)),
-        WriteOperation::Compression,
-        total_work,
-    );
 
-    for (index, member) in members.iter().enumerate() {
-        work.check()?;
-        let unpacked_size = member.unpacked_size().map_err(|error| {
-            crate::write_stream::member_error(error, member.name, "reading source")
-        })?;
-        report_compression_entry(reporting, true, index, members.len(), member, unpacked_size);
-        work.check()?;
+    fn encrypts(&self, members: &'a [Member<'a>]) -> bool {
+        members.iter().any(|member| member.password.is_some())
+    }
+
+    fn validate(
+        &mut self,
+        members: &'a [Member<'a>],
+        output: &CancellableOutput<'_, '_>,
+    ) -> Result<()> {
+        let options = self.options;
+        if !options.target.is_rar13_family() {
+            return Err(Error::UnsupportedVersion(options.target));
+        }
+        validate_plan(options, self.coding.shape())?;
+        // A solid member continues the dictionary of the one before it, which a
+        // copied member's packed data never filled.
+        if options.features.solid && members.iter().any(|member| member.copied.is_some()) {
+            return Err(Error::InvalidArgument(
+                "copied members cannot be written into a solid archive",
+            ));
+        }
+        if self.coding.is_filtered() {
+            return Err(Error::UnsupportedWriterOption {
+                target: options.target,
+                option: crate::write_plan::WriterOption::Filter,
+                because: None,
+            });
+        }
+        self.coding = self.coding.at_level(options.compression_level).clone();
+        // Bytes in memory never spool, so a writer given only those sets no threshold.
+        self.stream_above = output.stream_above.unwrap_or(u64::MAX);
+        self.patches = output.can_seek();
+        Ok(())
+    }
+
+    fn unpacked_size(member: &'a Member<'a>) -> Result<u64> {
+        Ok(member.unpacked_size()? as u64)
+    }
+
+    fn write_head(
+        &self,
+        _: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        _: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let mut head = Vec::new();
+        write_main_header(&mut head, self.options.features, self.archive_comment)?;
+        output.writer().write_all(&head)?;
+        Ok(())
+    }
+
+    fn chain(&self, _: &'a [Member<'a>], _: &WorkTracker<'_>) -> Result<Option<Unpack15Encoder>> {
+        Ok((self.options.features.solid && self.coding.compresses())
+            .then(|| Unpack15Encoder::with_options(self.encode_options)))
+    }
+
+    fn write_chained(
+        &self,
+        chain: &mut Unpack15Encoder,
+        writing: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
         let encoded = encode_member(
             member,
-            options,
-            &coding,
-            encode_options,
-            solid_encoder.as_mut(),
-            resources,
-            &work,
-            stream_above,
+            self.options,
+            &self.coding,
+            self.encode_options,
+            Some(chain),
+            self.resources,
+            work,
+            self.stream_above,
+            self.patches,
             output
                 .as_seekable()
                 .map(|output| output as &mut dyn SeekWrite),
+            None,
         )
         .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
-        if let Some(encoded) = encoded {
-            write_member(&mut output, member, encoded, options, &work).map_err(|error| {
-                crate::write_stream::member_error(error, member.name, "writing")
-            })?;
+        match encoded {
+            Some(encoded) => self.write(writing, output, member, encoded, work),
+            None => Ok(()),
         }
-        member.bytes.release();
-        report_compression_entry(
-            reporting,
-            false,
-            index,
-            members.len(),
-            member,
-            unpacked_size,
-        );
     }
 
-    if !work.finish() {
-        return Err(Error::Cancelled);
+    fn write_end(&self, _: &mut (), _: &mut CancellableOutput<'_, '_>) -> Result<()> {
+        Ok(())
     }
-    report_compression_operation(reporting, false, total_work, members.len());
-    work.check()?;
-    Ok(())
+
+    fn admission(
+        &self,
+        member: &'a Member<'a>,
+        behind_stream: bool,
+        work: &WorkTracker<'_>,
+    ) -> Result<crate::legacy_write::Admission> {
+        work.check()?;
+        let unpacked_size = measure(member)? as u64;
+        let compresses = self.coding.compresses();
+        let large = compresses
+            && unpacked_size > self.stream_above
+            && member.bytes.source().is_some()
+            && member.copied.is_none();
+        // The coder is serial, so a large member behind one that streams is
+        // packed into a spool on the pool, beside it, rather than wait to
+        // stream in turn. A spool quota fails rather than waits, so under
+        // one each large member streams.
+        let streams = large && (!behind_stream || self.resources.max_spool_bytes().is_some());
+        let charge = if member.file_attr & 0x10 != 0 {
+            None
+        } else if member.copied.is_some() {
+            Some(WRITE_WORKSPACE)
+        } else if large {
+            Some(streamed_workspace())
+        } else {
+            Some(member_workspace(unpacked_size, compresses))
+        };
+        Ok(crate::legacy_write::Admission {
+            unpacked_size,
+            streams,
+            charge,
+        })
+    }
+
+    fn code(
+        &self,
+        member: &'a Member<'a>,
+        _unpacked_size: u64,
+        permit: Option<crate::streaming::MemoryPermit>,
+        work: &WorkTracker<'_>,
+    ) -> Result<EncodedMember<'a>> {
+        encode_member(
+            member,
+            self.options,
+            &self.coding,
+            self.encode_options,
+            None,
+            self.resources,
+            work,
+            self.stream_above,
+            self.patches,
+            None,
+            permit,
+        )
+        .map(|encoded| encoded.expect("only a member that streams goes in place"))
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))
+    }
+
+    fn write(
+        &self,
+        _: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        coded: EncodedMember<'a>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
+        write_member(output, member, coded, self.options, work, self.resources)
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn write_copied(
+        &self,
+        _: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
+        write_copied_member(output, member, self.options, work, self.resources)
+            .map_err(|error| crate::write_stream::member_error(error, member.name, "writing"))
+    }
+
+    fn stream(
+        &self,
+        writing: &mut (),
+        output: &mut CancellableOutput<'_, '_>,
+        member: &'a Member<'a>,
+        permit: Option<crate::streaming::MemoryPermit>,
+        work: &WorkTracker<'_>,
+    ) -> Result<()> {
+        let encoded = encode_member(
+            member,
+            self.options,
+            &self.coding,
+            self.encode_options,
+            None,
+            self.resources,
+            work,
+            self.stream_above,
+            self.patches,
+            output
+                .as_seekable()
+                .map(|output| output as &mut dyn SeekWrite),
+            permit,
+        )
+        .map_err(|error| crate::write_stream::member_error(error, member.name, "preparing"))?;
+        match encoded {
+            Some(encoded) => self.write(writing, output, member, encoded, work),
+            None => Ok(()),
+        }
+    }
 }
 
 struct EncodedMember<'a> {
@@ -479,10 +733,6 @@ impl EncodedMember<'_> {
     }
 }
 
-/// What writing one member holds beyond its payload: the buffer a stored or
-/// spooled member is copied and encrypted through.
-const WRITE_WORKSPACE: u64 = 1024 * 1024;
-
 /// A member's bytes as they go into the archive, before any encryption.
 enum Payload<'a> {
     Shared(MemberPayload<'a>),
@@ -491,17 +741,8 @@ enum Payload<'a> {
     Spooled(crate::streaming::Spool),
 }
 
-/// An output that cannot seek, large members spooled.
-pub(crate) fn stream_output(output: &mut dyn Write) -> CallerOutput<'_> {
-    CallerOutput::stream(output).streaming_above(STREAM_MEMBERS_ABOVE)
-}
-
-pub(crate) fn seekable_output(output: &mut dyn SeekWrite) -> CallerOutput<'_> {
-    CallerOutput::seekable(output).streaming_above(STREAM_MEMBERS_ABOVE)
-}
-
-/// What a member packed into a spool holds: the encoder's window and index,
-/// and a verifying decoder.
+/// What a member packed into a spool holds besides the spool: the encoder's
+/// window and index, with headroom for reading its source.
 fn streamed_workspace() -> u64 {
     crate::codec::rar13::ENCODER_WORKSPACE.saturating_add(2 * 1024 * 1024)
 }
@@ -510,7 +751,7 @@ fn streamed_workspace() -> u64 {
 /// weight that keeps concurrent writers from piling up, not a prediction.
 ///
 /// A compressed member is held with its packed form. The encoder's match
-/// index and the verifying decoder are a fixed size whatever the member's.
+/// index is a fixed size whatever the member's.
 fn member_workspace(unpacked: u64, compressing: bool) -> u64 {
     if !compressing {
         // Never loaded: written from the caller's bytes or copied from its source.
@@ -523,6 +764,10 @@ fn member_workspace(unpacked: u64, compressing: bool) -> u64 {
 
 /// Codes one member, holding its bytes only while it is being coded. `None`
 /// when a large member has gone straight into `in_place`, header and all.
+///
+/// `patches` says a stored member copied from a source can have its checksum
+/// patched in. `admitted` is the charge a window let the member in with,
+/// which covers its samples too; without one the member waits for its own.
 #[allow(clippy::too_many_arguments)]
 fn encode_member<'a>(
     member: &Member<'a>,
@@ -533,10 +778,10 @@ fn encode_member<'a>(
     resources: &WriterResources,
     work: &WorkTracker<'_>,
     stream_above: u64,
+    patches: bool,
     in_place: Option<&mut dyn SeekWrite>,
+    mut admitted: Option<crate::streaming::MemoryPermit>,
 ) -> Result<Option<EncodedMember<'a>>> {
-    // Stored members copied from a source have their checksum patched in.
-    let patches = in_place.is_some();
     work.check()?;
     let unpacked_size = member.unpacked_size()?;
     validate_member(member.name, unpacked_size)?;
@@ -556,9 +801,13 @@ fn encode_member<'a>(
     }
     // A member its samples say will not compress is stored the way `--store`
     // stores it, never loaded or packed.
+    let sample_charge = admitted.is_none().then_some(resources);
     let coding = if solid_encoder.is_none()
-        && samples_say_store(member, options, coding, unpacked_size, resources, work)?
+        && samples_say_store(member, options, coding, unpacked_size, sample_charge, work)?
     {
+        if let Some(permit) = &mut admitted {
+            permit.shrink_to(WRITE_WORKSPACE);
+        }
         &MemberCoding::Stored
     } else {
         coding
@@ -567,13 +816,14 @@ fn encode_member<'a>(
     // the archive behind its header where that can be patched, and into a
     // spool otherwise. A stored fallback is copied from the source.
     if let (true, Some(source)) = (
-        coding.compresses()
-            && options.compression_level != Some(0)
-            && unpacked_size as u64 > stream_above,
+        coding.compresses() && unpacked_size as u64 > stream_above,
         member.bytes.source(),
     ) {
-        let permit = resources
-            .acquire_serialising_cancellable(streamed_workspace(), &|| work.is_cancelled())?;
+        let permit = match admitted {
+            Some(permit) => permit,
+            None => resources
+                .acquire_serialising_cancellable(streamed_workspace(), &|| work.is_cancelled())?,
+        };
         if let Some(output) = in_place {
             write_in_place(
                 output,
@@ -584,6 +834,7 @@ fn encode_member<'a>(
                 encode_options,
                 solid_encoder,
                 work,
+                resources,
             )?;
             return Ok(None);
         }
@@ -598,10 +849,13 @@ fn encode_member<'a>(
         )
         .map(|encoded| Some(encoded.holding(permit)));
     }
-    let permit = resources.acquire_serialising_cancellable(
-        member_workspace(unpacked_size as u64, coding.compresses()),
-        &|| work.is_cancelled(),
-    )?;
+    let permit = match admitted {
+        Some(permit) => permit,
+        None => resources.acquire_serialising_cancellable(
+            member_workspace(unpacked_size as u64, coding.compresses()),
+            &|| work.is_cancelled(),
+        )?,
+    };
 
     // A stored member never needs to be resident: the writer copies it
     // straight through, encrypting as it goes. Its checksum is summed on the
@@ -662,21 +916,26 @@ fn encode_member<'a>(
 
     let solid = solid_encoder.is_some();
     let mut last = 0usize;
-    let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
+    let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
     // Every arm that ends up stored hands the payload back below, so none of
     // them builds a copy of the member to be thrown away. At level zero and
     // where the encoder gave nothing back, that copy was the whole member.
     let packed = if let Some(encoder) = solid_encoder {
         Some(encoder.encode_member_with_progress(&data, &mut advance)?)
-    } else if options.compression_level == Some(0) {
-        None
     } else {
-        encode_verified_rar15_payload_with_progress(&data, encode_options, &mut advance)?
+        Some(encode_rar15_payload_with_progress(
+            &data,
+            encode_options,
+            &mut advance,
+        )?)
     };
-    let (packed, method) = select_verified_payload(data, packed, solid);
+    let caller_bytes = member.bytes.source().is_none();
+    let (packed, method) = select_payload(data, packed, solid, caller_bytes);
     Ok(Some(
         EncodedMember {
-            payload: Payload::Shared(MemberPayload::Packed(packed)),
+            payload: Payload::Shared(
+                packed.map_or_else(|| member.bytes.stored(), MemberPayload::Packed),
+            ),
             method,
             unpacked_size,
             file_crc: Some(file_crc),
@@ -688,56 +947,43 @@ fn encode_member<'a>(
 
 /// Whether to store an independent member without packing it, judged from
 /// samples of it as the later formats judge theirs (#509).
-///
-/// A solid member is packed against the ones before it, so a sample packed
-/// alone says nothing about it. A rewrite's sources are staged a window at a
-/// time, in order, and opening one ahead to sample it can need staging the
-/// members before it still hold.
 fn samples_say_store(
     member: &Member<'_>,
     options: WriterOptions,
     coding: &MemberCoding,
     unpacked_size: usize,
-    resources: &WriterResources,
+    sample_charge: Option<&WriterResources>,
     work: &WorkTracker<'_>,
 ) -> Result<bool> {
-    let len = unpacked_size as u64;
-    if !coding.compresses()
-        || options.features.solid
-        || options.compression_level == Some(0)
-        || crate::incompressible::sample_ranges(len).is_none()
-        || member
-            .bytes
-            .source()
-            .is_some_and(|source| source.max_preparation_window() != usize::MAX)
-    {
-        return Ok(false);
-    }
-    // A sample, what it packs to, and the coder's index.
-    let sample = crate::incompressible::SAMPLE_LEN as u64;
-    let _permit = resources.acquire_serialising_cancellable(
-        (2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE),
-        &|| work.is_cancelled(),
-    )?;
-    let mut reader = member.bytes.open()?;
-    crate::incompressible::looks_incompressible(&mut *reader, len, |sample| {
-        work.check()?;
+    crate::legacy_write::samples_say_store(
+        coding,
+        options.compression_level,
+        options.features.solid,
+        &member.bytes,
+        || Ok(unpacked_size as u64),
+        sample_charge,
+        // A sample, what it packs to, and the coder's index. A member sampled
+        // is at least `MIN_MEMBER` long, so a charge for coding it covers these.
+        || {
+            let sample = crate::incompressible::SAMPLE_LEN as u64;
+            Ok((2 * sample).saturating_add(crate::codec::rar13::ENCODER_WORKSPACE))
+        },
+        work,
         // Packed alone at level 1, the cheapest packing there is.
-        match unpack15_encode_with_options_and_progress(
+        |sample| match unpack15_encode_with_options_and_progress(
             sample,
-            rar15_encode_options_for_level(Some(1)),
+            Rar15EncodeOptions::for_level(Some(1)),
             &mut |_| !work.is_cancelled(),
         ) {
             Ok(packed) => Ok(packed.len()),
             Err(crate::codec::Error::Cancelled) => Err(Error::Cancelled),
             Err(error) => Err(error.into()),
-        }
-    })
+        },
+    )
 }
 
-/// [`encode_member`] for a member packed into a spool: the same attempts,
-/// verification and stored fallback, reading the member from its source each
-/// time instead of holding it.
+/// [`encode_member`] for a member packed into a spool: the same stored
+/// fallback, copied from its source instead of held.
 fn encode_spooled_member<'a>(
     member: &Member<'a>,
     source: &'a EntrySource,
@@ -748,8 +994,8 @@ fn encode_spooled_member<'a>(
     work: &WorkTracker<'_>,
 ) -> Result<EncodedMember<'a>> {
     let mut last = 0usize;
-    let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
-    // A solid member is not verified or stored, as in memory.
+    let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
+    // A solid member is never stored, as in memory.
     if let Some(encoder) = solid_encoder {
         let mut checksum = Rar13Checksum::new();
         let spool = spool_attempt(
@@ -770,46 +1016,39 @@ fn encode_spooled_member<'a>(
             held: None,
         });
     }
-    // The first attempt reads the member for its checksum too.
-    let mut file_crc = None;
-    for candidate in rar15_encode_fallback_options(encode_options) {
-        let mut sum = Rar13Checksum::new();
-        let mut spool = spool_attempt(
-            member,
+    let mut checksum = Rar13Checksum::new();
+    let spool = spool_attempt(
+        member,
+        unpacked_size,
+        resources,
+        work,
+        Some(&mut checksum),
+        &mut |input, out| {
+            Unpack15Encoder::with_options(encode_options).encode_member_streamed(
+                input,
+                unpacked_size,
+                &mut advance,
+                out,
+            )
+        },
+    )?;
+    let file_crc = Some(checksum.finish());
+    work.check()?;
+    // Stored when packing did not help, as `select_payload` does.
+    if spool.len() < unpacked_size as u64 {
+        return Ok(EncodedMember {
+            payload: Payload::Spooled(spool),
+            method: METHOD_BEST,
             unpacked_size,
-            resources,
-            work,
-            file_crc.is_none().then_some(&mut sum),
-            &mut |input, out| {
-                Unpack15Encoder::with_options(candidate).encode_member_streamed(
-                    input,
-                    unpacked_size,
-                    &mut advance,
-                    out,
-                )
-            },
-        )?;
-        let crc = *file_crc.get_or_insert_with(|| sum.finish());
-        work.check()?;
-        if spooled_payload_matches(&mut spool, member, unpacked_size)? {
-            // Stored when packing did not help, as `select_verified_payload` does.
-            if spool.len() < unpacked_size as u64 {
-                return Ok(EncodedMember {
-                    payload: Payload::Spooled(spool),
-                    method: METHOD_BEST,
-                    unpacked_size,
-                    file_crc: Some(crc),
-                    held: None,
-                });
-            }
-            break;
-        }
+            file_crc,
+            held: None,
+        });
     }
     Ok(EncodedMember {
         payload: Payload::Shared(MemberPayload::Copied(source)),
         method: METHOD_STORE,
         unpacked_size,
-        file_crc: Some(file_crc.expect("every attempt list has a first attempt")),
+        file_crc,
         held: None,
     })
 }
@@ -897,20 +1136,6 @@ impl Read for SummingReader<'_, '_> {
     }
 }
 
-/// [`unpack15_payload_matches`] for a spooled payload, against the member
-/// read again from its source.
-fn spooled_payload_matches(
-    spool: &mut crate::streaming::Spool,
-    member: &Member<'_>,
-    len: usize,
-) -> Result<bool> {
-    spool.rewind()?;
-    let mut decoded = MatchesMember::new(member.bytes.open()?);
-    let result = Unpack15::new().decode_member_from_reader(spool, len, false, &mut decoded);
-    spool.park();
-    Ok(result.is_ok() && decoded.at == len)
-}
-
 /// Writes one member's header and payload.
 fn write_member(
     output: &mut CancellableOutput<'_, '_>,
@@ -918,6 +1143,7 @@ fn write_member(
     encoded: EncodedMember<'_>,
     options: WriterOptions,
     work: &WorkTracker<'_>,
+    resources: &WriterResources,
 ) -> Result<()> {
     // The member's charge goes once it is written.
     let _held = encoded.held;
@@ -997,6 +1223,7 @@ fn write_member(
                     checksum: &mut checksum,
                 },
                 u64::from(packed_size),
+                resources,
             )?;
             let summed = checksum.finish();
             match encoded.file_crc {
@@ -1021,9 +1248,9 @@ fn write_member(
                 }
             }
         }
-        Payload::Shared(packed) => packed.write_to(writer, u64::from(packed_size)),
+        Payload::Shared(packed) => packed.write_to(writer, u64::from(packed_size), resources),
         Payload::Spooled(mut spool) => {
-            if spool.copy_to(writer)? != u64::from(packed_size) {
+            if spool.copy_to(writer, resources)? != u64::from(packed_size) {
                 return Err(Error::WriterFailure(
                     "spooled member is not the size its header gives",
                 ));
@@ -1031,6 +1258,47 @@ fn write_member(
             Ok(())
         }
     }
+}
+
+/// Writes a member whose packed data is copied from another archive as it
+/// is, behind a header written again with the source's method and checksum.
+fn write_copied_member(
+    output: &mut CancellableOutput<'_, '_>,
+    member: &Member<'_>,
+    options: WriterOptions,
+    work: &WorkTracker<'_>,
+    resources: &WriterResources,
+) -> Result<()> {
+    let copied = member
+        .copied
+        .expect("only copied members are written as copied");
+    work.check()?;
+    if member.password.is_some() {
+        return Err(Error::InvalidArgument(
+            "a copied RAR 1.3 member cannot be encrypted",
+        ));
+    }
+    let packed_size = u32::try_from(copied.range.len())
+        .map_err(|_| Error::InvalidArgument("RAR 1.3 file is larger than 32-bit size fields"))?;
+    let header = member_header(
+        member,
+        options,
+        copied.unpacked_size as usize,
+        copied.file_crc,
+        packed_size,
+        copied.method,
+    )?;
+    output.writer().write_all(&header)?;
+    crate::write_stream::copy_packed_range(
+        &copied.source,
+        copied.range.clone(),
+        output.writer(),
+        resources,
+    )?;
+    if !work.advance(u64::from(copied.unpacked_size)) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 fn member_header(
@@ -1082,6 +1350,7 @@ fn write_in_place(
     encode_options: Rar15EncodeOptions,
     solid_encoder: Option<&mut Unpack15Encoder>,
     work: &WorkTracker<'_>,
+    resources: &WriterResources,
 ) -> Result<()> {
     let len = unpacked_size as u64;
     let header_at = output.stream_position()?;
@@ -1096,7 +1365,7 @@ fn write_in_place(
     let mut last = 0usize;
     let coded = {
         let mut sink = payload_writer(output, member_cipher(member)?);
-        let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
+        let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
         let mut encoder = solid_encoder;
         let mut independent = Unpack15Encoder::with_options(encode_options);
         code_from_source(
@@ -1133,6 +1402,7 @@ fn write_in_place(
                 checksum: &mut checksum,
             },
             len,
+            resources,
         )?;
         // Counted only as far as the attempt got.
         work.advance(len.saturating_sub(last as u64));
@@ -1221,6 +1491,10 @@ impl Write for Rar13EncryptingWriter<'_> {
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_stored_volumes(
     entry: StoredEntry<'_>,
     options: WriterOptions,
@@ -1235,7 +1509,6 @@ pub fn write_stored_volumes(
         &mut sink,
         &WriterResources::default(),
         None,
-        STREAM_MEMBERS_ABOVE,
     )?;
     Ok(sink.take())
 }
@@ -1243,6 +1516,10 @@ pub fn write_stored_volumes(
 /// Splits one member across a volume set. No volume is longer than
 /// `volume_size` bytes, headers and end-of-archive block included, as RAR's
 /// own `-v` switch counts them.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -1251,6 +1528,10 @@ pub fn write_compressed_volumes(
     write_compressed_volumes_with_progress(entry, options, volume_size, None)
 }
 
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_compressed_volumes_with_progress(
     entry: FileEntry<'_>,
     options: WriterOptions,
@@ -1266,7 +1547,6 @@ pub fn write_compressed_volumes_with_progress(
         &mut sink,
         &WriterResources::default(),
         progress,
-        STREAM_MEMBERS_ABOVE,
     )?;
     Ok(sink.take())
 }
@@ -1280,6 +1560,10 @@ pub fn write_compressed_volumes_with_progress(
 /// back to other settings or to storing, which cannot be taken back once a
 /// volume has gone out, and the packed size gives the number of volumes
 /// before the first one is written.
+#[deprecated(
+    since = "0.13.3",
+    note = "use rars::Builder, which writes every format (store(true) for stored members); this becomes crate-private in 0.14.0"
+)]
 pub fn write_volumes_to(
     entry: &StreamingEntry,
     options: WriterOptions,
@@ -1297,7 +1581,6 @@ pub fn write_volumes_to(
         sink,
         resources,
         progress,
-        STREAM_MEMBERS_ABOVE,
     )
 }
 
@@ -1311,10 +1594,7 @@ pub(crate) fn write_volumes_with_source_to(
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
 ) -> Result<()> {
-    let mut member = Member::from_file(&entry.file);
-    if let Some(source) = entry.source {
-        member.bytes = MemberBytes::NamedSource(source, entry.file.name);
-    }
+    let member = Member::from_builder_entry(entry);
     split_member(
         &member,
         options,
@@ -1323,7 +1603,6 @@ pub(crate) fn write_volumes_with_source_to(
         sink,
         resources,
         progress,
-        STREAM_MEMBERS_ABOVE,
     )
 }
 
@@ -1370,9 +1649,9 @@ fn split_member(
     sink: &mut dyn VolumeSink,
     resources: &WriterResources,
     progress: Option<&dyn WriteProgress>,
-    stream_above: u64,
 ) -> Result<()> {
     crate::write_stream::refuse_managed_memory(resources, options.target.family())?;
+    let stream_above = stream_members_above();
     let control =
         crate::write_progress::ResourceProgress::new(resources, progress.map(ProgressReporter));
     let reporting = &control as &dyn WriteProgress;
@@ -1388,6 +1667,7 @@ fn split_member(
             because: None,
         });
     }
+    let coding = coding.at_level(options.compression_level);
     let unpacked_size = member
         .unpacked_size()
         .and_then(|size| validate_member(member.name, size).map(|()| size))
@@ -1416,19 +1696,19 @@ fn split_member(
         ))? as u64;
 
     let compresses = coding.compresses();
-    let encode_options = rar15_encode_options_for_level(options.compression_level);
-    let (operation, total_work) = if compresses {
-        (
-            WriteOperation::Compression,
-            (unpacked_size as u64)
-                .saturating_mul(rar15_encode_fallback_options(encode_options).len() as u64),
-        )
+    let encode_options = Rar15EncodeOptions::for_level(options.compression_level);
+    let operation = if compresses {
+        WriteOperation::Compression
     } else {
-        (WriteOperation::Emission, unpacked_size as u64)
+        WriteOperation::Emission
     };
-    report_volume_operation(reporting, operation, true, total_work);
-    let work = WorkTracker::new(Some(ProgressReporter(reporting)), operation, total_work);
-    report_volume_entry(reporting, operation, true, member, unpacked_size);
+    let work = WorkTracker::operation(
+        Some(ProgressReporter(reporting)),
+        operation,
+        unpacked_size as u64,
+        1,
+    );
+    work.entry_started(0, 1, member.name, unpacked_size as u64);
     let packed = if compresses {
         pack_volume_member(
             member,
@@ -1474,18 +1754,15 @@ fn split_member(
     .map_err(|error| {
         crate::write_stream::member_error(error, member.name, "writing volume member")
     });
-    report_volume_entry(reporting, operation, false, member, unpacked_size);
+    work.entry_finished(0, 1, member.name, unpacked_size as u64);
     result?;
     member.bytes.release();
-    if !work.finish() {
-        return Err(Error::Cancelled);
-    }
-    report_volume_operation(reporting, operation, false, total_work);
+    work.finish_operation()?;
     work.check()
 }
 
 /// Packs a volume member as the in-memory volume writer always did: on its
-/// own even in a solid set, verified, and stored if packing did not help.
+/// own even in a solid set, and stored if packing did not help.
 fn pack_volume_member(
     member: &Member<'_>,
     unpacked_size: usize,
@@ -1538,10 +1815,10 @@ fn pack_volume_member(
         .load_exact_with_progress(unpacked_size as u64, work.reporter())?;
     let file_crc = file_checksum(&data);
     let mut last = 0usize;
-    let mut advance = |position: usize| advance_rar15_attempt(&mut last, work, position);
-    let packed = encode_verified_rar15_payload_with_progress(&data, encode_options, &mut advance)?;
+    let mut advance = |position: usize| advance_rar15_position(&mut last, work, position);
+    let packed = encode_rar15_payload_with_progress(&data, encode_options, &mut advance)?;
     let packed = match packed {
-        Some(packed)
+        packed
             if !crate::write_plan::StoreFallback::new().applies(
                 false,
                 data.len() as u64,
@@ -1730,109 +2007,6 @@ fn write_volume_set(
     Ok(())
 }
 
-fn report_volume_operation(
-    progress: &dyn WriteProgress,
-    operation: WriteOperation,
-    started: bool,
-    total_bytes: u64,
-) {
-    let (total_bytes, total_entries) = (Some(total_bytes), Some(1));
-    progress.report(if started {
-        WriteProgressEvent::OperationStarted {
-            operation,
-            total_bytes,
-            total_entries,
-            pass: 1,
-        }
-    } else {
-        WriteProgressEvent::OperationFinished {
-            operation,
-            total_bytes,
-            total_entries,
-            pass: 1,
-        }
-    });
-}
-
-fn report_volume_entry(
-    progress: &dyn WriteProgress,
-    operation: WriteOperation,
-    started: bool,
-    member: &Member<'_>,
-    input_bytes: usize,
-) {
-    let (name, input_bytes) = (member.name, input_bytes as u64);
-    progress.report(if started {
-        WriteProgressEvent::EntryStarted {
-            operation,
-            index: 0,
-            total_entries: 1,
-            name,
-            input_bytes,
-        }
-    } else {
-        WriteProgressEvent::EntryFinished {
-            operation,
-            index: 0,
-            total_entries: 1,
-            name,
-            input_bytes,
-        }
-    });
-}
-
-fn report_compression_operation(
-    progress: &dyn WriteProgress,
-    started: bool,
-    total_bytes: u64,
-    total_entries: usize,
-) {
-    if started {
-        progress.report(WriteProgressEvent::OperationStarted {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    } else {
-        progress.report(WriteProgressEvent::OperationFinished {
-            operation: WriteOperation::Compression,
-            total_bytes: Some(total_bytes),
-            total_entries: Some(total_entries),
-            pass: 1,
-        });
-    }
-}
-
-fn report_compression_entry(
-    progress: &dyn WriteProgress,
-    started: bool,
-    index: usize,
-    total_entries: usize,
-    member: &Member<'_>,
-    input_bytes: usize,
-) {
-    let name = member.name;
-    let input_bytes = input_bytes as u64;
-    if started {
-        progress.report(WriteProgressEvent::EntryStarted {
-            operation: WriteOperation::Compression,
-            index,
-            total_entries,
-            name,
-            input_bytes,
-        });
-    } else {
-        progress.report(WriteProgressEvent::EntryFinished {
-            operation: WriteOperation::Compression,
-            index,
-            total_entries,
-            name,
-            input_bytes,
-        });
-    }
-}
-
 /// Everything this writer refuses, in one place, before anything is written.
 fn validate_plan(options: WriterOptions, shape: PlanShape) -> Result<()> {
     crate::write_plan::validate_features(options.target, options.features, shape)?;
@@ -1857,43 +2031,26 @@ fn validate_volume_writer_inputs(member: &Member<'_>, options: WriterOptions) ->
     Ok(())
 }
 
-fn rar15_encode_options_for_level(level: Option<u8>) -> Rar15EncodeOptions {
-    // Both callers have validated 0..=5 before resolving the encoder policy.
-    let level = usize::from(level.unwrap_or(5));
-    let options = Rar15EncodeOptions::new()
-        .with_lazy_matching(level == 5)
-        .with_priced_parse(level == 5)
-        .with_stmode_literal_runs(level >= 3);
-    let max_distance = [
-        Some(0),
-        Some(4 * 1024),
-        Some(8 * 1024),
-        Some(16 * 1024),
-        Some(24 * 1024),
-        None,
-    ][level];
-    match max_distance {
-        Some(distance) => options.with_max_long_match_distance(distance),
-        None => options,
-    }
-}
-
-/// The encoder reports positions within each attempt, restarting at zero for
-/// a verification fallback. Account only the new bytes in that attempt.
-fn advance_rar15_attempt(last: &mut usize, work: &WorkTracker<'_>, position: usize) -> bool {
-    if position < *last {
-        *last = 0;
-    }
+/// The encoder reports how far into the member it is; account only the bytes
+/// since its last report.
+fn advance_rar15_position(last: &mut usize, work: &WorkTracker<'_>, position: usize) -> bool {
     let delta = position.saturating_sub(*last);
     *last = position;
     work.advance(delta as u64)
 }
 
-fn select_verified_payload(
+/// The packed form when it pays, and otherwise the member's bytes if they are
+/// already owned, or `None` to write the caller's bytes as they stand.
+///
+/// Bytes borrowed from a source are copied instead: storing them from the
+/// source reads it again and sums it again on the way, which costs more than
+/// the copy.
+fn select_payload(
     data: std::borrow::Cow<'_, [u8]>,
     packed: Option<Vec<u8>>,
     solid: bool,
-) -> (Vec<u8>, u8) {
+    caller_bytes: bool,
+) -> (Option<Vec<u8>>, u8) {
     match packed {
         Some(packed)
             if !crate::write_plan::StoreFallback::new().applies(
@@ -1902,108 +2059,24 @@ fn select_verified_payload(
                 packed.len() as u64,
             ) =>
         {
-            (packed, METHOD_BEST)
+            (Some(packed), METHOD_BEST)
         }
-        _ => (data.into_owned(), METHOD_STORE),
+        _ => match data {
+            std::borrow::Cow::Owned(data) => (Some(data), METHOD_STORE),
+            std::borrow::Cow::Borrowed(_) if caller_bytes => (None, METHOD_STORE),
+            std::borrow::Cow::Borrowed(data) => (Some(data.to_vec()), METHOD_STORE),
+        },
     }
 }
 
-fn encode_verified_rar15_payload_with_progress(
+fn encode_rar15_payload_with_progress(
     data: &[u8],
     options: Rar15EncodeOptions,
     progress: &mut dyn FnMut(usize) -> bool,
-) -> Result<Option<Vec<u8>>> {
-    encode_verified_rar15_payload_using(
-        data,
-        options,
-        progress,
-        unpack15_encode_with_options_and_progress,
-    )
-}
-
-fn encode_verified_rar15_payload_using(
-    data: &[u8],
-    options: Rar15EncodeOptions,
-    progress: &mut dyn FnMut(usize) -> bool,
-    mut encode: impl FnMut(
-        &[u8],
-        Rar15EncodeOptions,
-        &mut dyn FnMut(usize) -> bool,
-    ) -> crate::codec::Result<Vec<u8>>,
-) -> Result<Option<Vec<u8>>> {
-    for candidate_options in rar15_encode_fallback_options(options) {
-        let packed = match encode(data, candidate_options, progress) {
-            Err(crate::codec::Error::Cancelled) => return Err(Error::Cancelled),
-            result => result?,
-        };
-        if unpack15_payload_matches(&packed, data)? {
-            return Ok(Some(packed));
-        }
-    }
-    Ok(None)
-}
-
-fn rar15_encode_fallback_options(options: Rar15EncodeOptions) -> Vec<Rar15EncodeOptions> {
-    let mut candidates = vec![options];
-    let distance_limited = options.with_max_long_match_distance(24 * 1024);
-    if distance_limited != options {
-        candidates.push(distance_limited);
-    }
-    let conservative = options
-        .with_lazy_matching(false)
-        .with_stmode_literal_runs(false)
-        .with_max_long_match_distance(8 * 1024);
-    if !candidates.contains(&conservative) {
-        candidates.push(conservative);
-    }
-    candidates
-}
-
-/// Decodes `packed` and checks it against `data` as it comes out, so the check
-/// holds a decoder window rather than a second copy of the member.
-fn unpack15_payload_matches(packed: &[u8], data: &[u8]) -> Result<bool> {
-    let mut decoded = MatchesMember::new(data);
-    let result = Unpack15::new().decode_member_from_reader(
-        &mut &packed[..],
-        data.len(),
-        false,
-        &mut decoded,
-    );
-    Ok(result.is_ok() && decoded.at == data.len())
-}
-
-/// Takes decoded bytes only while they are the member's, read from its start.
-struct MatchesMember<R> {
-    member: R,
-    at: usize,
-    expected: Vec<u8>,
-}
-
-impl<R: Read> MatchesMember<R> {
-    fn new(member: R) -> Self {
-        Self {
-            member,
-            at: 0,
-            expected: Vec::new(),
-        }
-    }
-}
-
-impl<R: Read> Write for MatchesMember<R> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.expected.resize(buf.len(), 0);
-        self.member.read_exact(&mut self.expected)?;
-        if self.expected != buf {
-            return Err(std::io::Error::other(
-                "decoded bytes differ from the member",
-            ));
-        }
-        self.at += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+) -> Result<Vec<u8>> {
+    match unpack15_encode_with_options_and_progress(data, options, progress) {
+        Err(crate::codec::Error::Cancelled) => Err(Error::Cancelled),
+        result => Ok(result?),
     }
 }
 
@@ -2242,11 +2315,13 @@ mod tests {
                     &member,
                     options,
                     &coding,
-                    rar15_encode_options_for_level(options.compression_level),
+                    Rar15EncodeOptions::for_level(options.compression_level),
                     None,
                     &resources,
                     &work,
                     u64::MAX,
+                    false,
+                    None,
                     None,
                 )
                 .unwrap()
@@ -2276,6 +2351,7 @@ mod tests {
                     encoded,
                     options,
                     &work,
+                    &resources,
                 )
                 .unwrap();
                 assert_eq!(resources.workspace_in_use(), 0, "{case}");
@@ -2315,7 +2391,6 @@ mod tests {
                 &mut sink,
                 &resources,
                 None,
-                STREAM_MEMBERS_ABOVE,
             )
             .unwrap();
             // Every fragment's payload went out while the member was charged
@@ -2348,6 +2423,7 @@ mod tests {
         for stream_above in [u64::MAX, 1024] {
             let resources = WriterResources::default();
             let mut sink = crate::volume_sink::ChargedVolumes::new(&resources);
+            let _above = crate::write_stream::StreamAbove::set(stream_above);
             split_member(
                 &Member::from_streaming(&entry),
                 options,
@@ -2356,7 +2432,6 @@ mod tests {
                 &mut sink,
                 &resources,
                 None,
-                stream_above,
             )
             .unwrap();
             // Every fragment's payload went out while the member was charged.
@@ -2406,7 +2481,6 @@ mod tests {
             }
         }
         let dir = crate::scratch::case("rars-rar13-spooled");
-        let resources = super::WriterResources::default().with_temp_dir(dir.to_path_buf());
         let files: Vec<_> = entries
             .iter()
             .map(|entry| super::BorrowedFileEntry {
@@ -2419,31 +2493,39 @@ mod tests {
                     file_comment: entry.file_comment.as_deref(),
                 },
                 source: Some(&entry.source),
+                copied: None,
             })
             .collect();
-        let mut out = Watching {
-            out: std::io::Cursor::new(Vec::new()),
-            dir: dir.to_path_buf(),
-            saw_spool: false,
+        let write = |resources: &super::WriterResources| {
+            let mut out = Watching {
+                out: std::io::Cursor::new(Vec::new()),
+                dir: dir.to_path_buf(),
+                saw_spool: false,
+            };
+            let output = if seekable {
+                super::CallerOutput::seekable(&mut out)
+            } else {
+                super::CallerOutput::stream(&mut out)
+            };
+            super::write_archive_with_sources(
+                &files,
+                options,
+                super::MemberCoding::Compressed,
+                None,
+                resources,
+                None,
+                output.streaming_above(stream_above),
+            )
+            .unwrap();
+            let left = std::fs::read_dir(&*dir).unwrap().count();
+            assert_eq!(left, 0, "a spool was left behind");
+            (out.out.into_inner(), out.saw_spool)
         };
-        let output = if seekable {
-            super::CallerOutput::seekable(&mut out)
-        } else {
-            super::CallerOutput::stream(&mut out)
-        };
-        super::write_archive_with_sources(
-            &files,
-            options,
-            super::MemberCoding::Compressed,
-            None,
-            &resources,
-            None,
-            output.streaming_above(stream_above),
-        )
-        .unwrap();
-        let left = std::fs::read_dir(&*dir).unwrap().count();
-        assert_eq!(left, 0, "a spool was left behind");
-        (out.out.into_inner(), out.saw_spool)
+        let resources = super::WriterResources::default().with_temp_dir(dir.to_path_buf());
+        let (on_disk, saw_spool) = write(&resources.clone().with_spools_on_disk());
+        // Members this small spool in memory, to the same archive.
+        assert_eq!(write(&resources), (on_disk.clone(), false));
+        (on_disk, saw_spool)
     }
 
     fn spooled_members() -> Vec<(&'static str, Vec<u8>)> {
@@ -2522,7 +2604,10 @@ mod tests {
     }
 
     fn check_in_place_archive(password: Option<&[u8]>) {
-        let contents = spooled_members();
+        let mut contents = spooled_members();
+        // Only the log is above the threshold: a large member behind it would
+        // be packed into a spool beside it, whatever the output.
+        contents[2].1.truncate(60_000);
         let entries: Vec<_> = contents
             .iter()
             .map(|(name, data)| {
@@ -2558,6 +2643,175 @@ mod tests {
             let (spooled, saw_spool) = written_above_to(&entries, options, 64 * 1024, false);
             assert!(saw_spool, "solid: {solid}");
             assert!(in_place == spooled, "solid: {solid}");
+        }
+    }
+
+    /// Independent members are coded side by side and written in order, so
+    /// the archive is the one a single thread writes: members coded whole,
+    /// one its samples store, a directory, and one that streams past the
+    /// threshold, to an output that can seek and to one that cannot.
+    #[test]
+    fn independent_members_code_alike_on_any_thread_count() {
+        let mut state = 0x9e37_79b9_u32;
+        let noise: Vec<u8> = (0..crate::incompressible::MIN_MEMBER as usize + 4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let entries: Vec<_> = [
+            ("a.log", synthetic_log_payload(800)),
+            ("noise.bin", noise),
+            ("b.log", synthetic_log_payload(40)),
+            ("empty", Vec::new()),
+            ("big.log", synthetic_log_payload(3000)),
+            ("c.txt", b"short and plain\n".to_vec()),
+        ]
+        .into_iter()
+        .map(|(name, data)| super::StreamingEntry::new(name, super::EntrySource::from_bytes(data)))
+        .chain([
+            super::StreamingEntry::new("dir", super::EntrySource::from_bytes(Vec::new()))
+                .with_file_attr(0x10),
+        ])
+        .collect();
+        let members: Vec<_> = entries.iter().map(super::Member::from_streaming).collect();
+        let write = |level, seekable: bool| {
+            let options = WriterOptions {
+                target: ArchiveVersion::Rar14,
+                features: FeatureSet::store_only(),
+                compression_level: Some(level),
+            };
+            let mut out = std::io::Cursor::new(Vec::new());
+            let output = if seekable {
+                super::CallerOutput::seekable(&mut out)
+            } else {
+                super::CallerOutput::stream(&mut out)
+            };
+            super::write_archive_to(
+                &members,
+                options,
+                super::MemberCoding::Compressed,
+                None,
+                &WriterResources::default(),
+                None,
+                output.streaming_above(64 * 1024),
+            )
+            .unwrap();
+            out.into_inner()
+        };
+        // Stored and coded; the coded levels share the parallel path.
+        for level in [0, 3] {
+            for seekable in [false, true] {
+                let mut first: Option<Vec<u8>> = None;
+                for threads in [1, 2, 8] {
+                    #[cfg(feature = "parallel")]
+                    let archive = rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .unwrap()
+                        .install(|| write(level, seekable));
+                    #[cfg(not(feature = "parallel"))]
+                    let archive = write(level, seekable);
+                    match &first {
+                        None => first = Some(archive),
+                        Some(first) => assert!(
+                            *first == archive,
+                            "level {level}, seekable {seekable}: {threads} threads wrote another archive"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Large members behind one that streams are packed into spools on the
+    /// pool, to the archive one thread writes, whether the output can seek
+    /// or not. Under a spool quota each streams in turn instead, so a quota
+    /// that holds one spool is enough.
+    #[test]
+    fn large_members_code_alike_on_any_thread_count() {
+        let contents = [
+            ("small.txt", b"small and below the threshold\n".to_vec()),
+            ("one.log", synthetic_log_payload(3000)),
+            ("two.log", synthetic_log_payload(3001)),
+            ("between.txt", synthetic_log_payload(40)),
+            ("three.log", synthetic_log_payload(3002)),
+        ];
+        let entries: Vec<_> = contents
+            .iter()
+            .map(|(name, data)| {
+                super::StreamingEntry::new(*name, super::EntrySource::from_bytes(data.clone()))
+            })
+            .collect();
+        let members: Vec<_> = entries.iter().map(super::Member::from_streaming).collect();
+        let options = WriterOptions {
+            target: ArchiveVersion::Rar14,
+            features: FeatureSet::store_only(),
+            compression_level: Some(3),
+        };
+        let write = |seekable: bool, resources: &WriterResources| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let output = if seekable {
+                super::CallerOutput::seekable(&mut out)
+            } else {
+                super::CallerOutput::stream(&mut out)
+            };
+            super::write_archive_to(
+                &members,
+                options,
+                super::MemberCoding::Compressed,
+                None,
+                resources,
+                None,
+                output.streaming_above(64 * 1024),
+            )
+            .unwrap();
+            out.into_inner()
+        };
+        let on_threads = |threads: usize, run: &(dyn Fn() -> Vec<u8> + Sync)| {
+            #[cfg(feature = "parallel")]
+            return rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(run);
+            #[cfg(not(feature = "parallel"))]
+            {
+                let _ = threads;
+                run()
+            }
+        };
+        let expected = write(true, &WriterResources::default());
+        let archive = Archive::parse(&expected).unwrap();
+        let extracted: Vec<_> = collect_extract(&archive, None)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect();
+        let contents: Vec<_> = contents.iter().map(|(_, data)| data.clone()).collect();
+        assert!(extracted == contents);
+        let largest = archive
+            .entries
+            .iter()
+            .map(|entry| u64::from(entry.header.pack_size))
+            .max()
+            .unwrap();
+        for seekable in [false, true] {
+            for threads in [1, 2, 8] {
+                let archive = on_threads(threads, &|| write(seekable, &WriterResources::default()));
+                assert!(
+                    archive == expected,
+                    "seekable {seekable}: {threads} threads wrote another archive"
+                );
+                let quota = WriterResources::default().with_max_spool_bytes(largest + 4096);
+                let archive = on_threads(threads, &|| write(seekable, &quota));
+                assert!(
+                    archive == expected,
+                    "seekable {seekable}, under a quota: {threads} threads wrote another archive"
+                );
+            }
         }
     }
 
@@ -2604,19 +2858,6 @@ mod tests {
     }
 
     #[test]
-    fn verification_decodes_against_the_member_without_a_copy() {
-        let data = b"verification compares as it decodes, verification compares".repeat(40);
-        let packed = super::unpack15_encode(&data).unwrap();
-        assert!(super::unpack15_payload_matches(&packed, &data).unwrap());
-        let mut changed = data.clone();
-        *changed.last_mut().unwrap() ^= 1;
-        assert!(!super::unpack15_payload_matches(&packed, &changed).unwrap());
-        changed = data.clone();
-        changed[0] ^= 1;
-        assert!(!super::unpack15_payload_matches(&packed, &changed).unwrap());
-    }
-
-    #[test]
     fn writer_cancellation_during_workspace_admission_is_preserved() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2650,11 +2891,13 @@ mod tests {
                 &super::Member::from_file(&entry),
                 options,
                 &crate::MemberCoding::Stored,
-                super::rar15_encode_options_for_level(options.compression_level),
+                Rar15EncodeOptions::for_level(options.compression_level),
                 None,
                 &resources,
                 &work,
                 u64::MAX,
+                false,
+                None,
                 None,
             ),
             Err(crate::Error::Cancelled)
@@ -2758,7 +3001,7 @@ mod tests {
 
     #[test]
     fn reader_workspace_rar13_refusals_release_dictionary_input_and_stream_buffers() {
-        use crate::codec::workspace::RefusingBudget;
+        use crate::codec::workspace::Allowance;
         let data = b"abcabcabc".repeat(64);
         for encrypted in crate::test_features::encryption_cases() {
             let password = encrypted.then_some(b"pw".as_slice());
@@ -2774,18 +3017,18 @@ mod tests {
             let archive = Archive::parse(&bytes).unwrap();
             let entry = &archive.entries[0];
             assert!(!entry.is_stored());
-            let run = |quota: &RefusingBudget| -> Result<()> {
+            let run = |quota: &Allowance| -> Result<()> {
                 let mut decoder = Decoder15::with_allowance(quota);
                 let mut out = Buffer::new(quota);
                 entry.write_compressed_to(&archive, password, &mut decoder, false, &mut out)?;
                 assert_eq!(&out[..], &data);
                 Ok(())
             };
-            let baseline = RefusingBudget::new(usize::MAX);
+            let baseline = Allowance::refusing(usize::MAX);
             run(&baseline).unwrap();
             assert_eq!(baseline.used(), 0);
             for index in 0..baseline.attempts() {
-                let quota = RefusingBudget::new(index);
+                let quota = Allowance::refusing(index);
                 let error = run(&quota).unwrap_err();
                 assert_eq!(
                     entry.entry_error("extracting", error).kind(),
@@ -3154,6 +3397,45 @@ mod tests {
     }
 
     #[test]
+    fn a_file_header_the_file_cuts_through_is_too_short_or_a_cut() {
+        let input = [StoredEntry {
+            name: b"hello.txt",
+            data: b"hello",
+            file_time: 0,
+            file_attr: 0x20,
+            password: None,
+            file_comment: None,
+        }];
+        let bytes = write_stored_archive(&input, WriterOptions::default()).unwrap();
+        let main = usize::from(crate::io_util::read_u16(&bytes, 4).unwrap());
+        let cut = &bytes[..main + FILE_HEAD_BASE_SIZE + 4];
+        let path = |options| {
+            Archive::parse_seekable(
+                std::io::Cursor::new(cut),
+                cut.len() as u64,
+                0,
+                super::ArchiveSource::Memory(std::sync::Arc::from(cut)),
+                options,
+            )
+        };
+        for options in [
+            crate::ArchiveReadOptions::new(),
+            crate::ArchiveReadOptions::new().with_max_header_bytes(1 << 20),
+        ] {
+            assert!(matches!(path(options), Err(Error::TooShort)));
+        }
+        let archive = path(crate::ArchiveReadOptions::new().with_salvage(true)).unwrap();
+        assert_eq!(archive.entries.len(), 0);
+        let truncation = archive.truncation().unwrap();
+        assert_eq!(truncation.offset, main as u64);
+        // The cut falls inside the name, so the member has none.
+        assert_eq!(
+            truncation.block,
+            crate::truncation::TruncatedBlock::Member(Vec::new())
+        );
+    }
+
+    #[test]
     fn returns_none_for_absent_archive_comment() {
         let bytes = write_stored_archive(&[], WriterOptions::default()).unwrap();
         let archive = Archive::parse(&bytes).unwrap();
@@ -3231,6 +3513,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(
             packed_too_short.archive_comment(),
@@ -3249,6 +3532,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(unpacked_too_short.archive_comment(), Err(Error::TooShort));
     }
@@ -3265,6 +3549,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(
             too_short.authenticity_verification(),
@@ -3285,6 +3570,7 @@ mod tests {
             entries: Vec::new(),
             source: ArchiveSource::Memory(Arc::new([])),
             truncation: None,
+            damage: Vec::new(),
         };
         assert_eq!(
             bad_prefix.authenticity_verification(),
@@ -3468,20 +3754,12 @@ mod tests {
     #[test]
     fn rar14_writer_uses_old_distance_tokens() {
         for level in 0..=5 {
-            let options = rar15_encode_options_for_level(Some(level));
+            let options = Rar15EncodeOptions::for_level(Some(level));
             assert!(
                 options.old_distance_tokens_enabled(),
                 "RAR 1.4 level {level} should consider old-distance tokens"
             );
         }
-    }
-
-    #[test]
-    fn rar14_level_five_uses_lazy_matching() {
-        for level in 0..5 {
-            assert!(!rar15_encode_options_for_level(Some(level)).lazy_matching_enabled());
-        }
-        assert!(rar15_encode_options_for_level(Some(5)).lazy_matching_enabled());
     }
 
     #[test]
@@ -3653,6 +3931,47 @@ mod tests {
         let extracted = collect_extract(&archive, None).unwrap();
         assert_eq!(extracted[0].data, input[0].data);
         assert_eq!(extracted[1].data, input[1].data);
+    }
+
+    #[test]
+    fn solid_volume_extraction_starts_history_at_the_first_compressed_member() {
+        let text = b"the first compressed member starts the solid history; ".repeat(40);
+        let more = b"and the next one carries it on from there. ".repeat(40);
+        let entry = |name, data, file_attr| FileEntry {
+            name,
+            data,
+            file_time: 0,
+            file_attr,
+            password: None,
+            file_comment: None,
+        };
+        let input = [
+            entry(&b"empty.txt"[..], &b""[..], 0x20),
+            entry(&b"docs"[..], &b""[..], 0x10),
+            entry(&b"first.txt"[..], &text[..], 0x20),
+            entry(&b"second.txt"[..], &more[..], 0x20),
+        ];
+        let mut features = FeatureSet::store_only();
+        features.solid = true;
+        let options = WriterOptions {
+            target: ArchiveVersion::Rar14,
+            features,
+            ..WriterOptions::default()
+        };
+        let bytes = write_compressed_archive(&input, options).unwrap();
+        let archive = Archive::parse(&bytes).unwrap();
+        assert!(archive.main.is_solid());
+        assert!(archive.entries[2].header.method != METHOD_STORE);
+        assert!(archive.entries[3].header.method != METHOD_STORE);
+
+        let volumes = collect_extract_volumes(std::slice::from_ref(&archive), None).unwrap();
+        let single = collect_extract(&archive, None).unwrap();
+        assert_eq!(volumes.len(), input.len());
+        for ((from_volumes, from_single), input) in volumes.iter().zip(&single).zip(&input) {
+            assert_eq!(from_volumes.name, input.name);
+            assert_eq!(from_volumes.data, input.data);
+            assert_eq!(from_single.data, input.data);
+        }
     }
 
     #[test]
@@ -4783,181 +5102,101 @@ mod tests {
     }
 
     #[test]
-    fn verified_encoder_retries_corrupt_payload_then_accepts_valid_fallback() {
-        let data = b"legacy archive payload legacy archive payload";
-        let valid = unpack15_encode(data).unwrap();
-        let options = Rar15EncodeOptions::new();
-        let mut attempts = 0;
-        let packed =
-            encode_verified_rar15_payload_using(data, options, &mut |_| true, |_, _, _| {
-                attempts += 1;
-                Ok(if attempts == 1 {
-                    Vec::new()
-                } else {
-                    valid.clone()
-                })
-            })
-            .unwrap();
-        assert_eq!(packed, Some(valid));
-        assert_eq!(attempts, 2);
-    }
-
-    #[test]
-    fn verified_encoder_progress_counts_each_retry_once() {
-        let data = b"legacy fallback progress payload";
-        let valid = unpack15_encode(data).unwrap();
-        let completed = std::sync::Mutex::new(Vec::new());
-        let reporter = |event: WriteProgressEvent<'_>| {
-            if let WriteProgressEvent::Advanced {
-                completed_bytes, ..
-            } = event
-            {
-                completed.lock().unwrap().push(completed_bytes);
-            }
-        };
-        let work = WorkTracker::new(
-            Some(ProgressReporter(&reporter)),
-            WriteOperation::Compression,
-            (data.len() * 3) as u64,
-        );
-        let mut last = 0;
-        let mut progress = |position| advance_rar15_attempt(&mut last, &work, position);
-        let mut attempts = 0;
-        let packed = encode_verified_rar15_payload_using(
-            data,
-            Rar15EncodeOptions::new(),
-            &mut progress,
-            |input, _, report| {
-                attempts += 1;
-                assert!(report(0));
-                assert!(report(input.len() / 2));
-                assert!(report(input.len()));
-                Ok(if attempts == 1 {
-                    Vec::new()
-                } else {
-                    valid.clone()
-                })
-            },
-        )
-        .unwrap();
-        assert_eq!(packed, Some(valid));
-        assert_eq!(attempts, 2);
-        let half = (data.len() / 2) as u64;
-        let full = data.len() as u64;
-        assert_eq!(
-            *completed.lock().unwrap(),
-            [0, half, full, full, full + half, full * 2]
-        );
-    }
-
-    #[test]
-    fn verified_payload_selection_preserves_storage_and_solid_history() {
+    fn payload_selection_preserves_storage_and_solid_history() {
         let data = b"original payload";
-        let (payload, method) =
-            select_verified_payload(std::borrow::Cow::Borrowed(data), Some(vec![1, 2]), false);
-        assert_eq!(payload, [1, 2]);
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(vec![1, 2]),
+            false,
+            true,
+        );
+        assert_eq!(payload.unwrap(), [1, 2]);
         assert_eq!(method, METHOD_BEST);
+
+        // Borrowed bytes are written from where they are, never copied.
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(vec![0; data.len() + 1]),
+            false,
+            true,
+        );
+        assert_eq!(payload, None);
+        assert_eq!(method, METHOD_STORE);
 
         let owned = data.to_vec();
         let allocation = owned.as_ptr();
-        let (payload, method) = select_verified_payload(
+        let (payload, method) = select_payload(
             std::borrow::Cow::Owned(owned),
             Some(vec![0; data.len() + 1]),
             false,
+            false,
         );
+        let payload = payload.unwrap();
         assert_eq!(payload, data);
         assert_eq!(payload.as_ptr(), allocation);
         assert_eq!(method, METHOD_STORE);
 
         let packed = vec![0; data.len() + 1];
-        let (payload, method) =
-            select_verified_payload(std::borrow::Cow::Borrowed(data), Some(packed.clone()), true);
-        assert_eq!(payload, packed);
+        let (payload, method) = select_payload(
+            std::borrow::Cow::Borrowed(data),
+            Some(packed.clone()),
+            true,
+            true,
+        );
+        assert_eq!(payload.unwrap(), packed);
         assert_eq!(method, METHOD_BEST);
     }
 
     #[test]
-    fn verified_encoder_stores_when_every_candidate_fails_verification() {
-        let data = b"legacy archive payload";
-        let mut attempts = 0;
-        let packed = encode_verified_rar15_payload_using(
-            data,
+    fn encoder_propagates_cancellation() {
+        let error = encode_rar15_payload_with_progress(
+            &b"legacy archive payload".repeat(64),
             Rar15EncodeOptions::new(),
-            &mut |_| true,
-            |_, _, _| {
-                attempts += 1;
-                Ok(Vec::new())
-            },
-        )
-        .unwrap();
-        assert_eq!(packed, None);
-        let (payload, method) =
-            select_verified_payload(std::borrow::Cow::Borrowed(data), packed, false);
-        assert_eq!(payload, data);
-        assert_eq!(method, METHOD_STORE);
-        assert_eq!(
-            attempts,
-            rar15_encode_fallback_options(Rar15EncodeOptions::new()).len()
-        );
-    }
-
-    #[test]
-    fn verified_encoder_propagates_cancellation_during_fallback() {
-        let data = b"legacy archive payload";
-        let mut attempts = 0;
-        let error = encode_verified_rar15_payload_using(
-            data,
-            Rar15EncodeOptions::new(),
-            &mut |_| true,
-            |_, _, _| {
-                attempts += 1;
-                if attempts == 1 {
-                    Ok(Vec::new())
-                } else {
-                    Err(crate::codec::Error::Cancelled)
-                }
-            },
+            &mut |_| false,
         )
         .unwrap_err();
         assert_eq!(error, Error::Cancelled);
-        assert_eq!(attempts, 2);
     }
 
     #[test]
-    fn streaming_writer_detects_source_size_change_between_passes() {
+    fn streaming_writer_measures_a_source_once_and_catches_a_change_where_it_is_read() {
         struct ChangingLength(AtomicUsize);
         impl crate::streaming::SourceFactory for ChangingLength {
             fn len(&self) -> Result<u64> {
-                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Ok(3)
-                } else {
-                    Err(Error::SourceChanged("source size changed"))
-                }
+                assert_eq!(
+                    self.0.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "the size is measured once"
+                );
+                Ok(3)
             }
 
             fn open(&self) -> Result<Box<dyn crate::EntryReader>> {
-                unreachable!("changed source must fail before opening")
+                Ok(Box::new(std::io::Cursor::new(b"grown".to_vec())))
             }
         }
-        let entry = StreamingEntry::new(
-            b"CHANGED.BIN".to_vec(),
-            EntrySource::from_factory(ChangingLength(AtomicUsize::new(0))),
-        );
-        let error = write_streaming_archive_to(
-            &[entry],
-            WriterOptions::default(),
-            MemberCoding::Stored,
-            None,
-            &WriterResources::default(),
-            None,
-            &mut Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), crate::ErrorKind::SourceChanged);
-        assert_eq!(
-            error.entry_context(),
-            Some((&b"CHANGED.BIN"[..], "reading source"))
-        );
+        for coding in [MemberCoding::Stored, MemberCoding::Compressed] {
+            let entry = StreamingEntry::new(
+                b"CHANGED.BIN".to_vec(),
+                EntrySource::from_factory(ChangingLength(AtomicUsize::new(0))),
+            );
+            let error = write_streaming_archive_to(
+                &[entry],
+                WriterOptions::default(),
+                coding.clone(),
+                None,
+                &WriterResources::default(),
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::SourceChanged, "{coding:?}");
+            assert_eq!(
+                error.entry_context().map(|(name, _)| name),
+                Some(&b"CHANGED.BIN"[..]),
+                "{coding:?}"
+            );
+        }
     }
 
     #[test]
@@ -4979,11 +5218,7 @@ mod tests {
     }
 
     #[test]
-    fn level_four_uses_a_distinct_verified_fallback_plan() {
-        let options = rar15_encode_options_for_level(Some(4));
-        let candidates = rar15_encode_fallback_options(options);
-        assert_eq!(candidates.len(), 2);
-
+    fn level_four_writes_an_archive_that_extracts() {
         let data = b"level four compressed legacy payload ".repeat(32);
         let entry = FileEntry {
             name: b"LEVEL4.TXT",
@@ -5354,14 +5589,15 @@ mod tests {
                     features,
                     compression_level: level,
                 };
-                let packed = encode_verified_rar15_payload_with_progress(
+                let packed = encode_rar15_payload_with_progress(
                     data,
-                    rar15_encode_options_for_level(level),
+                    Rar15EncodeOptions::for_level(level),
                     &mut |_| true,
                 )
                 .unwrap();
                 let (packed, method) =
-                    select_verified_payload(std::borrow::Cow::Borrowed(data), packed, false);
+                    select_payload(std::borrow::Cow::Borrowed(data), Some(packed), false, true);
+                let packed = packed.unwrap_or_else(|| data.to_vec());
                 let entry = StreamingEntry::new(
                     b"SET.BIN".to_vec(),
                     EntrySource::from_bytes(data.to_vec()),
@@ -5396,6 +5632,7 @@ mod tests {
                     // From a source, in memory and packed into a spool.
                     for stream_above in [u64::MAX, 1024] {
                         let mut sink = CollectedVolumes::new();
+                        let _above = crate::write_stream::StreamAbove::set(stream_above);
                         split_member(
                             &Member::from_streaming(&entry),
                             options,
@@ -5404,7 +5641,6 @@ mod tests {
                             &mut sink,
                             &WriterResources::default(),
                             None,
-                            stream_above,
                         )
                         .unwrap();
                         assert!(sink.take() == compressed, "{case}, {stream_above}");
@@ -5763,18 +5999,102 @@ mod tests {
             ));
         }
         let expected = [
-            ("seekable_stored", "240177:994e7518"),
+            ("seekable_stored", "240181:1864427d"),
             (
                 "volumes_stored",
-                "30000:8bae9d7e 30000:9377ff08 10225:5b128e3c",
+                "30000:9baaef02 30000:63ef6990 10237:287e48db",
             ),
-            ("seekable_compressed", "111209:bd92de39"),
+            ("seekable_compressed", "111213:7ad745e1"),
             (
                 "volumes_compressed",
-                "15000:646874aa 15000:a3a0bcef 11119:ed57eeac",
+                "15000:996bcdd9 15000:14cd3cf4 11131:721b8f08",
             ),
-            ("seekable_encrypted", "240177:fcd81fc7"),
+            ("seekable_encrypted", "240181:7df228a2"),
         ];
         crate::write_stream::assert_fingerprints(&cases, &expected);
+    }
+
+    #[test]
+    fn level_zero_stores_solid_members_as_rar_2_9_does() {
+        let text = b"level zero stores, level zero stores, level zero stores".repeat(40);
+        let rar13_entry = |name: &'static [u8]| FileEntry {
+            name,
+            data: &text,
+            file_time: 0,
+            file_attr: 0x20,
+            password: None,
+            file_comment: None,
+        };
+        let rar29_entry = |name: &'static [u8]| crate::rar15_40::FileEntry {
+            name,
+            data: &text,
+            file_time: 0,
+            file_attr: 0x20,
+            host_os: 3,
+            password: None,
+            file_comment: None,
+        };
+        for solid in [false, true] {
+            let mut options = WriterOptions::default();
+            options.features.solid = solid;
+            options.compression_level = Some(0);
+            let archive =
+                write_compressed_archive(&[rar13_entry(b"A.TXT"), rar13_entry(b"B.TXT")], options)
+                    .unwrap();
+            let methods: Vec<_> = Archive::parse(&archive)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|entry| entry.header.method)
+                .collect();
+            assert_eq!(methods, [METHOD_STORE; 2], "RAR 1.3, solid: {solid}");
+            let extracted: Vec<_> = collect_extract(&Archive::parse(&archive).unwrap(), None)
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.name, entry.data))
+                .collect();
+            assert_eq!(
+                extracted,
+                [
+                    (b"A.TXT".to_vec(), text.clone()),
+                    (b"B.TXT".to_vec(), text.clone())
+                ],
+                "RAR 1.3, solid: {solid}"
+            );
+
+            let mut options = crate::rar15_40::WriterOptions {
+                target: crate::ArchiveVersion::Rar29,
+                ..Default::default()
+            };
+            options.features.solid = solid;
+            options.compression_level = Some(0);
+            let archive = crate::rar15_40::write_compressed_archive(
+                &[rar29_entry(b"a.txt"), rar29_entry(b"b.txt")],
+                options,
+            )
+            .unwrap();
+            let methods: Vec<_> = crate::rar15_40::Archive::parse(&archive)
+                .unwrap()
+                .files()
+                .map(|header| header.method)
+                .collect();
+            assert_eq!(methods, [0x30; 2], "RAR 2.9, solid: {solid}");
+        }
+
+        let options = WriterOptions {
+            compression_level: Some(0),
+            ..Default::default()
+        };
+        let volumes = write_compressed_volumes(rar13_entry(b"A.TXT"), options, 1024).unwrap();
+        let volumes: Vec<_> = volumes
+            .iter()
+            .map(|volume| Archive::parse(volume).unwrap())
+            .collect();
+        assert!(volumes.len() > 1);
+        for volume in &volumes {
+            assert_eq!(volume.entries[0].header.method, METHOD_STORE);
+        }
+        let extracted = collect_extract_volumes(&volumes, None).unwrap();
+        assert_eq!(extracted[0].data, text);
     }
 }

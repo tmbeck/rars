@@ -1,7 +1,7 @@
 //! The `Extracting` and `Testing` lines of `unrars`, with unrar's running
 //! percentage.
 
-use super::{display_name, lock, Out};
+use super::{display_name, lock, Backslash, Out};
 use rars::Archive;
 use std::io::Write;
 use std::path::Path;
@@ -183,6 +183,15 @@ impl Progress {
         state.reach(member);
         self.out
             .progress(format_args!("{verb:<11} {shown:<57} OK\n"));
+    }
+
+    /// A directory made on the way to a member's output, in a line of its
+    /// own before the member's.
+    pub(super) fn made(&self, shown: &str) {
+        let mut state = lock(&self.state);
+        self.settle_line(&mut state);
+        self.out
+            .progress(format_args!("{:<11} {shown:<57} OK\n", "Creating"));
     }
 
     /// Passes a member the run doesn't show.
@@ -387,7 +396,10 @@ impl Progress {
         };
         state.cursor = 1;
         line.verb = "...";
-        line.shown = display_name(&line.member);
+        let backslash = volume.map_or(Backslash::Separator, |volume| {
+            Backslash::of_name(volume, &line.member)
+        });
+        line.shown = display_name(&line.member, backslash);
         line.span = Some(span);
         line.written = 0;
         line.percent = None;
@@ -438,25 +450,12 @@ pub(super) enum Opened {
 /// What a volume holds between its last member's data and its end block,
 /// such as a recovery record or quick open information.
 fn trailing(archive: &Archive) -> u64 {
-    let (data_end, end) = match archive {
-        Archive::Rar50Plus(archive) => (
-            archive.files().last().map(|file| file.block.data_range.end),
-            archive.blocks.iter().find_map(|block| match block {
-                rars::rar50::Block::End(end) => Some(end.block.offset),
-                _ => None,
-            }),
-        ),
-        Archive::Rar15To40(archive) => (
-            archive.files().last().map(|file| file.packed_range.end),
-            archive.blocks.iter().find_map(|block| match block {
-                rars::rar15_40::Block::End(end) => Some(end.block.offset),
-                _ => None,
-            }),
-        ),
-        _ => (None, None),
-    };
-    match (data_end, end) {
-        (Some(data_end), Some(end)) => end.saturating_sub(data_end) as u64,
+    let data_end = archive
+        .member_refs()
+        .last()
+        .map(|member| member.packed_range().end);
+    match (data_end, archive.end_block_offset()) {
+        (Some(data_end), Some(end)) => end.saturating_sub(data_end),
         _ => 0,
     }
 }
@@ -509,7 +508,7 @@ fn spans(archive: &Archive, base: u64, size: u64) -> Vec<Span> {
 
 /// A member's output, counting what is written to it for its line.
 pub(super) struct Counted {
-    pub(super) writer: Box<dyn Write>,
+    pub(super) writer: Box<dyn Write + Send>,
     pub(super) progress: Arc<Progress>,
 }
 
