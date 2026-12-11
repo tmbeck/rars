@@ -413,7 +413,21 @@ pub fn extract_volumes_to<F>(
 where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
 {
-    extract_volumes_with_errors_impl(volumes, options, &mut open, None)
+    extract_volumes_with_errors_impl(volumes, options, &mut open, Links::Skip, None)
+}
+
+/// Like [`extract_volumes_to`], delivering Unix symbolic links to `open` as
+/// payload bytes (the link target) so callers inspecting extended
+/// `ExtractedEntryMeta` can handle them directly.
+pub fn extract_volumes_to_with_links<F>(
+    volumes: &[Archive],
+    options: crate::ArchiveReadOptions<'_>,
+    mut open: F,
+) -> Result<()>
+where
+    F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+{
+    extract_volumes_with_errors_impl(volumes, options, &mut open, Links::AsPayload, None)
 }
 
 pub fn extract_volumes_to_with_errors<F, E>(
@@ -426,13 +440,14 @@ where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     E: FnMut(&crate::ArchiveMember, &Error) -> Result<crate::ExtractionErrorAction>,
 {
-    extract_volumes_with_errors_impl(volumes, options, &mut open, Some(&mut on_error))
+    extract_volumes_with_errors_impl(volumes, options, &mut open, Links::Skip, Some(&mut on_error))
 }
 
 fn extract_volumes_with_errors_impl(
     volumes: &[Archive],
     options: crate::ArchiveReadOptions<'_>,
     open: &mut dyn FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    links: Links<'_>,
     on_error: Option<&mut crate::extraction_control::ErrorHandler<'_>>,
 ) -> Result<()> {
     let mut volumes = volumes.iter().map(|v| {
@@ -443,7 +458,7 @@ fn extract_volumes_with_errors_impl(
         }
     });
     let mut feed = VolumeFeed::complete(&mut volumes, options);
-    crate::volume_extract::extract(&mut feed, options, open, Links::Skip, None, on_error)
+    crate::volume_extract::extract(&mut feed, options, open, links, None, on_error)
 }
 
 #[cfg(feature = "encryption")]

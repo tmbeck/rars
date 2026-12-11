@@ -1122,6 +1122,23 @@ impl Archive {
     {
         member_batches::parallel(self, options, &mut open, Links::Skip, false, None)
     }
+
+    /// Like [`Self::extract_to_parallel_buffered`], reporting RAR 5 redirections
+    /// (symlinks, hardlinks, junctions, file copies) to `redirect`.
+    pub fn extract_to_parallel_buffered_with_redirections<F, R>(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: F,
+        redirect: R,
+    ) -> Result<()>
+    where
+        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+        R: FnMut(&ExtractedEntryMeta, &FileRedirection) -> Result<()>,
+    {
+        options.check_cancelled()?;
+        let mut link = redirection_records(self.files(), redirect);
+        member_batches::parallel(self, options, &mut open, Links::Emit(&mut link), false, None)
+    }
 }
 
 impl member_batches::Family for Archive {

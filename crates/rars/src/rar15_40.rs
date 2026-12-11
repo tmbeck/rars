@@ -48,7 +48,9 @@ use crate::volume_extract::LazyChain;
 pub use crate::volume_sink::{CollectedVolumes, VolumeOutput, VolumeSink};
 #[cfg(feature = "write")]
 pub use crate::write_plan::MemberCoding;
-pub use extract::{extract_volumes_to, extract_volumes_to_with_errors};
+pub use extract::{
+    extract_volumes_to, extract_volumes_to_with_errors, extract_volumes_to_with_links,
+};
 use extract::{DecoderSession, DecryptingReader, PackedReader};
 #[cfg(feature = "write")]
 pub(crate) use write::write_retained_volumes_to;
@@ -2052,6 +2054,20 @@ impl Archive {
         F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     {
         member_batches::parallel(self, options, &mut open, Links::Skip, false, None)
+    }
+
+    /// Like [`Self::extract_to_parallel_buffered`], delivering Unix symbolic
+    /// links to `open` as payload bytes (the link target) so callers inspecting
+    /// extended `ExtractedEntryMeta` can handle them directly.
+    pub fn extract_to_parallel_buffered_with_links<F>(
+        &self,
+        options: crate::ArchiveReadOptions<'_>,
+        mut open: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
+    {
+        member_batches::parallel(self, options, &mut open, Links::AsPayload, false, None)
     }
 
     pub fn archive_comment(&self) -> Result<Option<Vec<u8>>> {
