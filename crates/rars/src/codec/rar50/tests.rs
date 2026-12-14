@@ -552,7 +552,10 @@ fn member_allowance_covers_history_tables_and_retained_block_output() {
                     encode_lz_member_inner(&data, history, version, options, None).unwrap();
                 let allowance = Allowance::limited(32 * 1024 * 1024);
                 let output = encode_member_with_allowance(
-                    &data, history, version, options, None, &allowance,
+                    &data,
+                    history,
+                    &BlockCoding::new(version, options, &allowance),
+                    None,
                 )
                 .unwrap();
                 assert_eq!(&*output, expected);
@@ -561,10 +564,8 @@ fn member_allowance_covers_history_tables_and_retained_block_output() {
                 let second = encode_member_with_allowance(
                     b"another member",
                     &[],
-                    version,
-                    options,
+                    &BlockCoding::new(version, options, &allowance),
                     None,
-                    &allowance,
                 )
                 .unwrap();
                 assert!(allowance.used() >= retained + second.len() as u64);
@@ -586,7 +587,12 @@ fn large_member_search_setup_failures_release_the_allowance() {
 
         let unfiltered = Allowance::limited(0);
         assert!(matches!(
-            encode_member_with_allowance(&data, &[], 0, options, None, &unfiltered,),
+            encode_member_with_allowance(
+                &data,
+                &[],
+                &BlockCoding::new(0, options, &unfiltered),
+                None
+            ),
             Err(Error::WorkspaceLimitExceeded(_))
         ));
         assert_eq!(unfiltered.used(), 0);
@@ -594,7 +600,15 @@ fn large_member_search_setup_failures_release_the_allowance() {
         for limit in [128, data.len() as u64 + 4096] {
             let filtered = Allowance::limited(limit);
             assert!(matches!(
-                encode_filtered_run(&data, &filters, &[], 0, true, 0, options, None, &filtered),
+                encode_filtered_run(
+                    &data,
+                    &filters,
+                    &[],
+                    0,
+                    true,
+                    &BlockCoding::new(0, options, &filtered),
+                    None
+                ),
                 Err(Error::WorkspaceLimitExceeded(_))
             ));
             assert_eq!(filtered.used(), 0);
@@ -609,7 +623,7 @@ fn optimal_parse_pass_failures_release_the_allowance() {
     // Refuse each reached allocation, including the first path and repricing,
     // independently of whether the finder remains live during those passes.
     assert_each_allocation_refusal(|budget| {
-        encode_member_with_allowance(&data, &[], 0, options, None, budget)
+        encode_member_with_allowance(&data, &[], &BlockCoding::new(0, options, budget), None)
     });
 }
 
@@ -621,7 +635,12 @@ fn member_refusal_cancellation_and_unwind_release_the_whole_pipeline() {
     for limit in [0, 4096, 65536, 512 * 1024] {
         let allowance = Allowance::limited(limit);
         assert!(matches!(
-            encode_member_with_allowance(&data, &history, 0, options, None, &allowance),
+            encode_member_with_allowance(
+                &data,
+                &history,
+                &BlockCoding::new(0, options, &allowance),
+                None
+            ),
             Err(Error::WorkspaceLimitExceeded(_))
         ));
         assert_eq!(allowance.used(), 0);
@@ -631,10 +650,8 @@ fn member_refusal_cancellation_and_unwind_release_the_whole_pipeline() {
         encode_member_with_allowance(
             &data,
             &history,
-            0,
-            options,
-            Some(&mut |_| false),
-            &allowance
+            &BlockCoding::new(0, options, &allowance),
+            Some(&mut |_| false)
         ),
         Err(Error::Cancelled)
     ));
@@ -643,10 +660,8 @@ fn member_refusal_cancellation_and_unwind_release_the_whole_pipeline() {
         let _ = encode_member_with_allowance(
             &data,
             &history,
-            0,
-            options,
+            &BlockCoding::new(0, options, &allowance),
             Some(&mut |_| panic!("progress callback panic")),
-            &allowance,
         );
     }));
     assert!(unwind.is_err());
@@ -805,28 +820,36 @@ fn member_allocation_refusals_release_search_and_output_owners() {
         let options = EncodeOptions::new(16)
             .with_max_match_distance(256)
             .with_optimal_parse(optimal);
-        let expected =
-            encode_member_with_allowance(&data, &[], 0, options, None, &Allowance::default())
-                .unwrap();
+        let expected = encode_member_with_allowance(
+            &data,
+            &[],
+            &BlockCoding::new(0, options, &Allowance::default()),
+            None,
+        )
+        .unwrap();
         assert_eq!(decode_lz(&expected, 0, data.len()).unwrap(), data);
         let attempts = assert_each_allocation_refusal(|budget| {
-            encode_member_with_allowance(&data, &[], 0, options, None, budget)
+            encode_member_with_allowance(&data, &[], &BlockCoding::new(0, options, budget), None)
         });
         assert!(attempts > 1);
 
         let expected = encode_filtered_member_with_allowance(
             &data,
             &[],
-            0,
             &filters,
-            options,
+            &BlockCoding::new(0, options, &Allowance::default()),
             None,
-            &Allowance::default(),
         )
         .unwrap();
         assert_eq!(decode_lz(&expected, 0, data.len()).unwrap(), data);
         let attempts = assert_each_allocation_refusal(|budget| {
-            encode_filtered_member_with_allowance(&data, &[], 0, &filters, options, None, budget)
+            encode_filtered_member_with_allowance(
+                &data,
+                &[],
+                &filters,
+                &BlockCoding::new(0, options, budget),
+                None,
+            )
         });
         assert!(attempts > 1);
 
@@ -858,15 +881,21 @@ fn member_allocation_refusals_release_search_and_output_owners() {
             &[],
             0,
             true,
-            0,
-            options,
+            &BlockCoding::new(0, options, &Allowance::default()),
             None,
-            &Allowance::default(),
         )
         .unwrap();
         assert_eq!(decode_lz(&expected, 0, data.len()).unwrap(), data);
         let attempts = assert_each_allocation_refusal(|budget| {
-            encode_filtered_run(&data, &specs, &[], 0, true, 0, options, None, budget)
+            encode_filtered_run(
+                &data,
+                &specs,
+                &[],
+                0,
+                true,
+                &BlockCoding::new(0, options, budget),
+                None,
+            )
         });
         assert!(attempts > 1);
     }
@@ -883,15 +912,21 @@ fn filtered_multiblock_output_growth_refusals_release_storage() {
         &[],
         0,
         true,
-        0,
-        options,
+        &BlockCoding::new(0, options, &Allowance::default()),
         None,
-        &Allowance::default(),
     )
     .unwrap();
     assert_eq!(decode_lz(&expected, 0, data.len()).unwrap(), data);
     assert_each_allocation_refusal(|budget| {
-        encode_filtered_run(&data, &filters, &[], 0, true, 0, options, None, budget)
+        encode_filtered_run(
+            &data,
+            &filters,
+            &[],
+            0,
+            true,
+            &BlockCoding::new(0, options, budget),
+            None,
+        )
     });
 }
 
@@ -918,7 +953,11 @@ fn member_history_and_large_output_refusals_release_storage() {
         });
         assert_each_allocation_refusal(|budget| {
             encode_filtered_member_with_allowance(
-                &data, &history, 0, &filters, options, None, budget,
+                &data,
+                &history,
+                &filters,
+                &BlockCoding::new(0, options, budget),
+                None,
             )
         });
         assert_each_allocation_refusal(|budget| {
@@ -947,11 +986,16 @@ fn member_history_and_large_output_refusals_release_storage() {
 
     let large = vec![b'A'; LZ_BLOCK_SIZE + 1];
     let options = EncodeOptions::new(16).with_max_match_distance(256);
-    let expected =
-        encode_member_with_allowance(&large, &[], 0, options, None, &Allowance::default()).unwrap();
+    let expected = encode_member_with_allowance(
+        &large,
+        &[],
+        &BlockCoding::new(0, options, &Allowance::default()),
+        None,
+    )
+    .unwrap();
     assert_eq!(decode_lz(&expected, 0, large.len()).unwrap(), large);
     assert_each_allocation_refusal(|budget| {
-        encode_member_with_allowance(&large, &[], 0, options, None, budget)
+        encode_member_with_allowance(&large, &[], &BlockCoding::new(0, options, budget), None)
     });
 }
 
@@ -3201,10 +3245,8 @@ fn a_solid_run_filters_each_member_where_it_lies() {
         history,
         &blocks,
         Some(&records),
-        0,
-        options,
+        &BlockCoding::new(0, options, &allowance),
         None,
-        &allowance,
     )
     .unwrap();
     assert_eq!(packed.len(), blocks.len());
@@ -3235,10 +3277,8 @@ fn a_solid_run_filters_each_member_where_it_lies() {
         history,
         &blocks,
         Some(&records[..2]),
-        0,
-        options,
-        None,
-        &allowance
+        &BlockCoding::new(0, options, &allowance),
+        None
     )
     .is_err());
 }
@@ -6482,11 +6522,9 @@ fn pipelined_optimal_parse_matches_the_sequential_walk() {
             encode_lz_member_with_history_and_options(&data, &history, 0, options).unwrap(),
             encode_owned_member(
                 &data,
-                0,
-                options,
                 Some(&filters),
+                &BlockCoding::new(0, options, &Allowance::default()),
                 None,
-                &Allowance::default(),
             )
             .unwrap()
             .into_vec(),
@@ -6605,10 +6643,8 @@ fn no_member_packs_past_the_most_its_size_allows() {
                                 &data[..run.start],
                                 run.start,
                                 last,
-                                version,
-                                options,
+                                &BlockCoding::new(version, options, &allowance),
                                 None,
-                                &allowance,
                             )
                             .unwrap()
                             .len()
