@@ -7,12 +7,10 @@
 //! database.
 //!
 //! Windows has no zone database to read. There the offsets come from the
-//! system's own time zone settings, through chrono's `Local`: the standard and
-//! daylight offsets and the rule for switching between them, for each year, as
-//! Windows reports them. That is the zone Python's `time.localtime` uses there
-//! too. Only the instant-to-offset direction is asked of Windows; the reverse
-//! is worked out here by [`offset_for_local_from`], so it is the same code on
-//! every platform's tests.
+//! system's own time zone settings, through jiff's `TimeZone::system`. Only
+//! the instant-to-offset direction is asked of Windows; the reverse is worked
+//! out here by [`offset_for_local_from`], so it is the same code on every
+//! platform's tests.
 
 #[cfg(not(windows))]
 use crate::tzif::TimeZone;
@@ -87,19 +85,15 @@ fn offset_for_local_from(local_seconds: i64, offset_at: impl Fn(i64) -> i32) -> 
 
 #[cfg(windows)]
 mod system {
-    use chrono::{DateTime, Offset, TimeZone};
+    use jiff::{tz::TimeZone, Timestamp};
 
     /// The offset Windows gives for an instant, in seconds east of UTC.
     ///
     /// Every instant a DOS timestamp can name, 1980 to 2107, is inside
-    /// chrono's range, so the zero fallback is never reached from one.
+    /// jiff's range, so the zero fallback is never reached from one.
     pub(super) fn offset_at(unix_seconds: i64) -> i32 {
-        DateTime::from_timestamp(unix_seconds, 0).map_or(0, |utc| {
-            chrono::Local
-                .offset_from_utc_datetime(&utc.naive_utc())
-                .fix()
-                .local_minus_utc()
-        })
+        Timestamp::from_second(unix_seconds)
+            .map_or(0, |ts| TimeZone::system().to_offset(ts).seconds())
     }
 }
 

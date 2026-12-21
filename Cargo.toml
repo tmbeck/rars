@@ -25,13 +25,13 @@ aes = { version = "0.9", features = ["zeroize"] }
 aho-corasick = "1.1"
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 blake2s_simd = "1.0"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crc32fast = "1.5"
 chardetng = "1.0.0"
 encoding_rs = "0.8.44"
 getrandom = "0.4"
 hmac = "0.13"
 indicatif = "0.18.6"
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 js-sys = "0.3"
 libc = "0.2"
 memchr = "2.8"
