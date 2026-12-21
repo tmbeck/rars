@@ -28,6 +28,10 @@
 mod scratch;
 
 #[cfg(test)]
+#[path = "../tests/support/data.rs"]
+mod test_data;
+
+#[cfg(test)]
 mod test_features;
 
 #[cfg(all(test, feature = "write"))]
