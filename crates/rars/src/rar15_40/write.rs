@@ -4228,7 +4228,7 @@ fn probe_workspace(options: WriterOptions) -> Result<u64> {
 fn probe_packed_len(
     target: ArchiveVersion,
     sample: &[u8],
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<usize> {
     let mut poll = |_| !cancelled();
     // No match reaches past the sample, so no window is sized beyond it.
