@@ -430,7 +430,13 @@ where
     F: FnMut(&ExtractedEntryMeta) -> Result<Box<dyn Write>>,
     E: FnMut(&crate::ArchiveMember, &Error) -> Result<crate::ExtractionErrorAction>,
 {
-    extract_volumes_with_errors_impl(volumes, options, &mut open, Links::Skip, Some(&mut on_error))
+    extract_volumes_with_errors_impl(
+        volumes,
+        options,
+        &mut open,
+        Links::Skip,
+        Some(&mut on_error),
+    )
 }
 
 fn extract_volumes_with_errors_impl(

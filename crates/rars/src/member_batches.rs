@@ -1165,7 +1165,10 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
             }
             None => {
                 let extracted = (|| {
-                    if can_lazy_repair && !repair_attempted && repaired.is_none() && !F::is_split(file)
+                    if can_lazy_repair
+                        && !repair_attempted
+                        && repaired.is_none()
+                        && !F::is_split(file)
                     {
                         if let Some(stage_size) = family
                             .stage_size_for_lazy_repair(file)
@@ -1184,7 +1187,7 @@ pub(crate) fn extract_sequential<'f, 'o, F: Sequential, L: Lane<'f, F>>(
                             }
                             let meta = family.meta(file);
                             if !F::is_directory(&meta) {
-                                family.check(file, &meta, &mut budget, links.mode(), &options)?;
+                                family.check(file, &meta, &budget, links.mode(), &options)?;
                                 options.check_cancelled()?;
                                 let mut staged = Vec::with_capacity(stage_size as usize);
                                 match family.decode_into(file, &mut session, &mut staged) {

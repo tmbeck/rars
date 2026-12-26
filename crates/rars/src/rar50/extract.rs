@@ -1151,7 +1151,14 @@ impl Archive {
     {
         options.check_cancelled()?;
         let mut link = redirection_records(self.files(), redirect);
-        member_batches::parallel(self, options, &mut open, Links::Emit(&mut link), false, None)
+        member_batches::parallel(
+            self,
+            options,
+            &mut open,
+            Links::Emit(&mut link),
+            false,
+            None,
+        )
     }
 }
 
