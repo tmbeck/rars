@@ -1,3 +1,39 @@
+# Apple Silicon baseline (M1 and later): ARMv8.5-A, NEON, CRC, AES, SHA2/SHA3, LSE.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m1"]
+
+# Modern x86_64 baseline (Haswell / Zen and later): AVX2, BMI1/2, FMA, POPCNT, LZCNT, MOVBE.
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# Embedded 64-bit ARM (in-order Cortex-A53/A55 scheduling, compatible with A72/A76+)
+# with NEON and hardware CRC32; leave optional ARMv8.0 Crypto (AES/SHA2) to runtime
+# AT_HWCAP detection so SoCs without Crypto Extensions (e.g. BCM2837/BCM2711) do not SIGILL.
+[target.aarch64-unknown-linux-musl]
+rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=-aes,-sha2"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=-aes,-sha2"]
+
+# Embedded 32-bit ARMv7 hard-float (VFPv4, NEON, hardware integer division).
+[target.armv7-unknown-linux-musleabihf]
+rustflags = ["-C", "target-cpu=cortex-a7"]
+
+[target.armv7-unknown-linux-gnueabihf]
+rustflags = ["-C", "target-cpu=cortex-a7"]
+
 # `getrandom` refuses to guess an entropy source on bare WebAssembly, so the
 # backend has to be named at build time. `crypto.getRandomValues` is the one
 # every host has, and RAR 5 header encryption is what needs it.
