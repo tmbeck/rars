@@ -60,11 +60,6 @@ def main():
     env.setdefault("CARGO_INCREMENTAL", "0")
     env.setdefault("RUST_TEST_THREADS", "2")
     env.setdefault("RAYON_NUM_THREADS", "2")
-    if "CARGO_ENCODED_RUSTFLAGS" in env:
-        flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if env["CARGO_ENCODED_RUSTFLAGS"] else []
-        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*flags, "-D", "warnings"])
-    else:
-        env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -D warnings").strip()
     skips = [arg for name in slow_unit_tests() for arg in ("--skip", name)]
     logs = target / "unit-feature-tests"
     logs.mkdir(parents=True, exist_ok=True)

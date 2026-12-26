@@ -194,7 +194,7 @@ jobs:
 
       - run: ./scripts/release-gate.sh --package-only
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # Every unit and integration test, slow ones included, in three shards.
   # A missing external decoder fails the write matrix rather than skipping it.
@@ -449,7 +449,7 @@ jobs:
           STAGE="${{ env.BIN_NAME }}-${{ needs.verify-tag.outputs.version }}-${{ matrix.label }}"
           mkdir -p "dist/$STAGE"
           cp "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}" "dist/$STAGE/"
-          if [ -f LICENSE ]; then cp LICENSE "dist/$STAGE/"; fi
+          if [ -f COPYING ]; then cp COPYING "dist/$STAGE/"; elif [ -f LICENSE ]; then cp LICENSE "dist/$STAGE/"; fi
           if [ -f README.md ]; then cp README.md "dist/$STAGE/"; fi
           tar -C dist -czf "dist/$STAGE.tar.gz" "$STAGE"
           ls -la dist/
@@ -461,7 +461,8 @@ jobs:
           $stage = "$env:BIN_NAME-${{ needs.verify-tag.outputs.version }}-${{ matrix.label }}"
           New-Item -ItemType Directory -Path "dist\$stage" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\$env:BIN_NAME.exe" "dist\$stage\"
-          if (Test-Path LICENSE)   { Copy-Item LICENSE   "dist\$stage\" }
+          if (Test-Path COPYING)     { Copy-Item COPYING   "dist\$stage\" }
+          elseif (Test-Path LICENSE) { Copy-Item LICENSE   "dist\$stage\" }
           if (Test-Path README.md) { Copy-Item README.md "dist\$stage\" }
           Compress-Archive -Path "dist\$stage" -DestinationPath "dist\$stage.zip"
           Get-ChildItem dist

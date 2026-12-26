@@ -29,10 +29,10 @@ rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=-aes,-sha2"]
 
 # Embedded 32-bit ARMv7 hard-float (VFPv4, NEON, hardware integer division).
 [target.armv7-unknown-linux-musleabihf]
-rustflags = ["-C", "target-cpu=cortex-a7"]
+rustflags = ["-C", "target-cpu=cortex-a15"]
 
 [target.armv7-unknown-linux-gnueabihf]
-rustflags = ["-C", "target-cpu=cortex-a7"]
+rustflags = ["-C", "target-cpu=cortex-a15"]
 
 # `getrandom` refuses to guess an entropy source on bare WebAssembly, so the
 # backend has to be named at build time. `crypto.getRandomValues` is the one
